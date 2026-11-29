@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "brit-build-ref"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "brit-epr",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "brit-cli"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "anstream",
  "anyhow",

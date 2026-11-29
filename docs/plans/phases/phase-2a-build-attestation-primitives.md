@@ -139,8 +139,9 @@ All attestation refs live under `refs/notes/brit/` to stay within git's notes co
 `brit build-ref` command group:
 
 ```
-brit build-ref build put    --step <name> --manifest <cid> --output <cid> [--success] [--hardware <json>]
+brit build-ref build put    --step <name> --manifest <cid> --output <cid> --inputs-hash <hash> [--success] [--hardware <json>] [--commit <rev>] [--json]
 brit build-ref build get    --step <name> [--commit <sha>]
+brit build-ref build find   --step <name> --inputs-hash <hash>
 brit build-ref build list   [--step <pattern>]
 
 brit build-ref deploy put   --step <name> --env <label> --artifact <cid> --endpoint <url> --health <status> [--ttl <sec>]
@@ -160,7 +161,15 @@ Every `put` command:
 2. Signs with the configured agent key
 3. Writes to `.git/brit/objects/`
 4. Updates the corresponding ref
-5. Prints the new CID
+5. Prints the new CID by default
+
+`build put --json` prints one compact JSON line with `cid`, `agentId`, `builtAt`,
+`step`, and `commit`. The `commit` field is the full ID of the commit receiving
+the note.
+
+`build get` includes `cid` in the verified attestation object. `build find` returns
+an array of `{commit, attestation}` rows and includes the same `cid` inside each
+`attestation`. The CID identifies the canonical signed note in both outputs.
 
 ## AppSchema Registration
 

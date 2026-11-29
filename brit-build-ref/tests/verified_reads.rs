@@ -11,9 +11,12 @@ use std::{
 };
 
 use brit_epr::{
-    elohim::attestation::{
-        build::BuildAttestationContentNode,
-        covenant::{decode_covenant_record, CovenantClauseKind},
+    elohim::{
+        attestation::{
+            build::{BuildAttestationContentNode, BuildBody, BuildNote},
+            covenant::{decode_covenant_record, CovenantClauseKind},
+        },
+        refs::{read_verified, Admission},
     },
     engine::{cid::BritCid, content_node::ContentNode, signing::AgentKey},
 };
@@ -102,28 +105,32 @@ fn stderr(out: &Output) -> String {
 }
 
 fn put_build(repo: &Path, step: &str, inputs: &str, success: bool, rev: &str) {
+    put_build_output(repo, step, inputs, success, rev, &[]);
+}
+
+fn put_build_output(repo: &Path, step: &str, inputs: &str, success: bool, rev: &str, flags: &[&str]) -> Output {
     let manifest = BritCid::compute_raw(b"manifest").to_string();
     let output = BritCid::compute_raw(b"output").to_string();
-    let out = brit(
-        repo,
-        &[
-            "build",
-            "put",
-            "--step",
-            step,
-            "--manifest",
-            &manifest,
-            "--output",
-            &output,
-            "--inputs-hash",
-            inputs,
-            "--success",
-            if success { "true" } else { "false" },
-            "--commit",
-            rev,
-        ],
-    );
+    let mut args = vec![
+        "build",
+        "put",
+        "--step",
+        step,
+        "--manifest",
+        &manifest,
+        "--output",
+        &output,
+        "--inputs-hash",
+        inputs,
+        "--success",
+        if success { "true" } else { "false" },
+        "--commit",
+        rev,
+    ];
+    args.extend_from_slice(flags);
+    let out = brit(repo, &args);
     assert!(out.status.success(), "build put: {}", stderr(&out));
+    out
 }
 
 /// The note on `commit` under `notes_ref`, as stored.
@@ -184,13 +191,82 @@ fn signed_build(key: &AgentKey, step: &str, inputs: &str, success: bool) -> Buil
     node
 }
 
+fn verified_build(bytes: &[u8], step: &str) -> BuildNote {
+    match read_verified(bytes, |body: &BuildBody| {
+        if body.step_name == step {
+            Ok(())
+        } else {
+            Err(format!("expected the note for {step}, got {}", body.step_name))
+        }
+    }) {
+        Admission::Verified(note) => note,
+        other => panic!("the build note must verify: {other:?}"),
+    }
+}
+
+#[test]
+fn build_put_bare_prints_the_verified_notes_cid() -> gix_testtools::TestResult {
+    let tmp = repo();
+    let out = put_build_output(tmp.path(), STEP, "closure-1", true, "HEAD", &[]);
+    let stored = git(tmp.path(), &["notes", "--ref", STEP_REF, "show", "HEAD"]);
+    let cid = verified_build(stored.as_bytes(), STEP).compute_cid()?;
+    assert_eq!(
+        stdout(&out),
+        format!("{cid}\n"),
+        "bare put prints exactly one line with the canonical CID of the verified note"
+    );
+    Ok(())
+}
+
+#[test]
+fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::TestResult {
+    let tmp = repo();
+    let repo = tmp.path();
+    let commit_id = git(repo, &["rev-parse", "HEAD"]);
+    commit(repo, "advance HEAD");
+    let out = put_build_output(repo, STEP, "closure-1", true, "HEAD~1", &["--json"]);
+    let line = stdout(&out);
+    assert!(line.ends_with('\n'), "JSON output is newline terminated");
+    assert_eq!(line.lines().count(), 1, "JSON output fits on one line");
+    let receipt: Value = serde_json::from_str(&line)?;
+    let stored = git(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
+    let note = verified_build(stored.as_bytes(), STEP);
+    let body = note.body();
+    let cid = note.compute_cid()?.to_string();
+    assert_eq!(
+        receipt,
+        serde_json::json!({
+            "cid": cid,
+            "agentId": body.agent_id,
+            "builtAt": body.built_at,
+            "step": STEP,
+            "commit": commit_id,
+        }),
+        "put reports the canonical CID used by bare put and the metadata of the attached note"
+    );
+
+    let out = brit(repo, &["build", "get", "--step", STEP, "--commit", &commit_id]);
+    assert!(out.status.success(), "get succeeds: {}", stderr(&out));
+    let attestation: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(attestation["cid"], receipt["cid"], "get identifies the note put wrote");
+
+    let (rows, err) = find(repo, STEP, "closure-1");
+    assert!(err.is_empty(), "find emits no diagnostic: {err}");
+    assert_eq!(
+        rows,
+        [serde_json::json!({"commit": commit_id, "attestation": attestation})],
+        "find identifies the same commit and attestation as get"
+    );
+    Ok(())
+}
+
 // ─── build find ──────────────────────────────────────────────────────────────
 
 /// Captured verbatim from Elohim's `refs/notes/brit/build/gate%3Aorchestrator`,
 /// on commit 293da567277d5b8153c0f5eea3bcad1148dc25b9; note blob
 /// 1bdf5cbe7498f185b9cfad86b79646271dbd30ff. No signing key is needed to read it.
 #[test]
-fn real_epoch_two_gate_note_reads_without_diagnostics() {
+fn real_epoch_two_gate_note_reads_without_diagnostics() -> gix_testtools::TestResult {
     let bytes = include_bytes!("fixtures/epoch2-orchestrator-note.json");
     let stored: Value = serde_json::from_slice(bytes).expect("captured note is JSON");
     assert_eq!(stored["epoch"], 2, "exercise the reported envelope epoch");
@@ -209,6 +285,7 @@ fn real_epoch_two_gate_note_reads_without_diagnostics() {
     for field in ["epoch", "scheme", "key", "sig"] {
         expected[field] = stored[field].clone();
     }
+    expected["cid"] = verified_build(bytes, step).compute_cid()?.to_string().into();
     let out = brit(tmp.path(), &["build", "get", "--step", step, "--commit", &commit_id]);
     assert!(out.status.success(), "get succeeds: {}", stderr(&out));
     assert!(out.stderr.is_empty(), "no unverifiable or held line: {}", stderr(&out));
@@ -221,6 +298,7 @@ fn real_epoch_two_gate_note_reads_without_diagnostics() {
         rows,
         [serde_json::json!({"commit": commit_id, "attestation": expected})]
     );
+    Ok(())
 }
 
 #[test]
@@ -321,6 +399,7 @@ fn find_returns_a_foreign_key_note_under_its_own_agent_id_and_no_standing() {
             "agentId",
             "buildDurationMs",
             "builtAt",
+            "cid",
             "hardwareProfile",
             "inputsHash",
             "manifestCid",
@@ -329,7 +408,7 @@ fn find_returns_a_foreign_key_note_under_its_own_agent_id_and_no_standing() {
             "stepName",
             "success"
         ],
-        "exactly the signed fields: brit emits no trusted/admitted/standing flag"
+        "the legacy fields and the canonical CID"
     );
 }
 
@@ -368,6 +447,7 @@ fn find_rows_carry_the_envelope_view_of_a_new_note() {
             "agentId",
             "buildDurationMs",
             "builtAt",
+            "cid",
             "epoch",
             "hardwareProfile",
             "inputsHash",
@@ -379,7 +459,7 @@ fn find_rows_carry_the_envelope_view_of_a_new_note() {
             "stepName",
             "success"
         ],
-        "the body's signed fields plus the envelope; no verdict flag"
+        "the body's signed fields, envelope metadata, and canonical CID"
     );
     assert_eq!(att["agentId"], stored["body"]["agentId"]);
     assert_eq!(att["sig"], stored["sig"]);

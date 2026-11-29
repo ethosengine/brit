@@ -1,7 +1,8 @@
 //! `build` subcommand — put/get/list build attestation refs.
 
-use std::path::Path;
+use std::{path::Path, process::Command};
 
+use anyhow::Context;
 use brit_epr::{
     elohim::{
         attestation::{
@@ -55,12 +56,15 @@ pub fn put(
     hardware: &str,
     duration_ms: u64,
     commit: &str,
+    json: bool,
 ) -> anyhow::Result<()> {
     let git_dir = crate::git_dir::common_git_dir(repo)?;
     let key_path = crate::git_dir::agent_key_path(repo)?;
     let agent_key = AgentKey::load_or_generate(&key_path)?;
     let store = LocalObjectStore::for_git_dir(&git_dir);
     let refs = BritRefManager::new(repo)?;
+    // Resolve once for the receipt and pin the note to that ID even if the revision moves.
+    let commit_id = json.then(|| resolve_commit(repo, commit)).transpose()?;
 
     let hardware_profile: serde_json::Value =
         serde_json::from_str(hardware).map_err(|e| anyhow::anyhow!("invalid --hardware JSON: {e}"))?;
@@ -110,14 +114,46 @@ pub fn put(
     )?;
 
     let cid = store.put(&note)?;
-
-    refs.put_build_ref(step, commit, BuildNote::Envelope(note))?;
-
-    brit_epr::outln!("{cid}")?;
+    let receipt = commit_id.as_ref().map(|commit_id| {
+        serde_json::json!({
+            "cid": cid.to_string(),
+            "agentId": note.body.agent_id,
+            "builtAt": note.body.built_at,
+            "step": note.body.step_name,
+            "commit": commit_id,
+        })
+    });
+    refs.put_build_ref(step, commit_id.as_deref().unwrap_or(commit), BuildNote::Envelope(note))?;
+    if let Some(receipt) = receipt {
+        brit_epr::outln!("{receipt}")?;
+    } else {
+        brit_epr::outln!("{cid}")?;
+    }
     Ok(())
 }
 
-/// Print the verified build attestation on `commit`, or the miss line (absent or unverifiable).
+fn resolve_commit(repo: &Path, rev: &str) -> anyhow::Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ])
+        .output()
+        .with_context(|| format!("failed to run git rev-parse for {rev}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "cannot resolve commit {rev}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let commit_id = std::str::from_utf8(&output.stdout).context("git rev-parse did not return a UTF-8 commit ID")?;
+    Ok(commit_id.trim().to_owned())
+}
+
+/// Print the verified build attestation with its canonical `cid` on `commit`, or the miss line.
 pub fn get(repo: &Path, step: &str, commit: &str) -> anyhow::Result<()> {
     let refs = BritRefManager::new(repo)?;
     crate::lookup_out::print(
@@ -130,6 +166,7 @@ pub fn get(repo: &Path, step: &str, commit: &str) -> anyhow::Result<()> {
 /// every commit that carried one, as a JSON array of `{commit, attestation}` — `[]` when none.
 /// `attestation` is the note's view ([`brit_epr::elohim::attestation::note::VersionedNote::view`]):
 /// a frozen note as stored; an envelope note as its body plus `epoch`, `scheme`, `key`, `sig`.
+/// Both views also include the canonical `cid` of the verified note.
 /// Each note that failed verification is dropped and named on stderr as
 /// `unverifiable: <commit> <reason>`; each note this reader holds (an epoch or scheme it does not
 /// implement) is dropped and named as `held: <commit> <reason>` — never a row, so never a reuse
@@ -141,7 +178,10 @@ pub fn find(repo: &Path, step: &str, inputs_hash: &str) -> anyhow::Result<()> {
     let rows = scan
         .verified
         .into_iter()
-        .map(|(commit, note)| Ok(serde_json::json!({ "commit": commit, "attestation": note.view()? })))
+        .map(|(commit, note)| {
+            let attestation = crate::lookup_out::view_with_cid(&note)?;
+            Ok(serde_json::json!({ "commit": commit, "attestation": attestation }))
+        })
         .collect::<anyhow::Result<Vec<serde_json::Value>>>()?;
     brit_epr::outln!("{}", serde_json::to_string(&rows)?)?;
     for (commit, reason) in &scan.unverifiable {

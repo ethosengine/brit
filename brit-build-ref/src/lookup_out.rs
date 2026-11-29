@@ -8,15 +8,14 @@ use brit_epr::{
     },
 };
 
-/// Print a lookup's answer: a verified note's view ([`VersionedNote::view`]) as pretty JSON on
-/// stdout. Otherwise `miss` is the first stderr line — the line other tools parse, unchanged
+/// Print a verified note's view with its canonical `cid` as pretty JSON on stdout.
+/// Otherwise `miss` is the first stderr line — the line other tools parse, unchanged
 /// whether nothing is stored, what is stored failed verification, or what is stored is held —
 /// followed by the reason when a stored record was refused or held. Exit 0 either way: a lookup
 /// that git answered is an answer.
 pub fn print<B: NoteBody>(lookup: Lookup<VersionedNote<B>>, miss: &str) -> anyhow::Result<()> {
     match lookup {
-        // Emitted from the typed note, never from the stored bytes.
-        Lookup::Verified(note) => brit_epr::outln!("{}", serde_json::to_string_pretty(&note.view()?)?)?,
+        Lookup::Verified(note) => brit_epr::outln!("{}", serde_json::to_string_pretty(&view_with_cid(&note)?)?)?,
         Lookup::Absent => emit(miss),
         Lookup::Unverifiable { at, reason } => {
             emit(miss);
@@ -28,6 +27,16 @@ pub fn print<B: NoteBody>(lookup: Lookup<VersionedNote<B>>, miss: &str) -> anyho
         }
     }
     Ok(())
+}
+
+/// Add the CID of the typed, verified note to its flat JSON view.
+pub fn view_with_cid<B: NoteBody>(note: &VersionedNote<B>) -> anyhow::Result<serde_json::Value> {
+    let mut view = note.view()?;
+    let fields = view
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("attestation view must be a JSON object"))?;
+    fields.insert("cid".into(), note.compute_cid()?.to_string().into());
+    Ok(view)
 }
 
 /// The one stderr line for a stored record that failed verification.

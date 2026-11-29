@@ -181,6 +181,9 @@ enum BuildCmd {
         /// Git commit revision.
         #[arg(long, default_value = "HEAD")]
         commit: String,
+        /// Print one JSON line with the CID, signer, build time, step, and full commit ID.
+        #[arg(long)]
+        json: bool,
     },
     /// Retrieve a build attestation.
     Get {
@@ -331,6 +334,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 hardware,
                 duration_ms,
                 commit,
+                json,
             } => {
                 let manifest = match (manifest, manifest_path) {
                     (Some(cid), _) => build_cmd::ManifestSource::Cid(cid),
@@ -352,6 +356,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     &hardware,
                     duration_ms,
                     &commit,
+                    json,
                 )
             }
             BuildCmd::Get { step, commit } => build_cmd::get(&repo, &step, &commit),

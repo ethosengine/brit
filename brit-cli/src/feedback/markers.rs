@@ -233,7 +233,7 @@ fn create_marker(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io
     };
     let _lock = lock_file(&directory.with_extension("lock"))?;
     if !marker_directory_has_space(&directory)? {
-        let cutoff = SystemTime::now() - MARKER_MAX_AGE;
+        let cutoff = marker_cutoff(SystemTime::now());
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let path = entry.path();
@@ -250,6 +250,11 @@ fn create_marker(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io
         }
     }
     write(parent)
+}
+
+fn marker_cutoff(now: SystemTime) -> SystemTime {
+    // Some platforms can represent times before the Unix epoch.
+    now.checked_sub(MARKER_MAX_AGE).unwrap_or(UNIX_EPOCH).max(UNIX_EPOCH)
 }
 
 fn marker_directory_has_space(directory: &Path) -> io::Result<bool> {
@@ -435,6 +440,16 @@ mod tests {
     use gix_testtools::TestResult;
 
     use super::*;
+
+    #[test]
+    fn marker_cutoff_at_the_epoch() {
+        assert_eq!(marker_cutoff(UNIX_EPOCH), UNIX_EPOCH, "pruning starts at the epoch");
+        assert_eq!(
+            marker_cutoff(UNIX_EPOCH + MARKER_MAX_AGE + Duration::from_secs(1)),
+            UNIX_EPOCH + Duration::from_secs(1),
+            "markers get the full retention interval"
+        );
+    }
 
     #[test]
     fn xdg_directory_prefers_absolute_xdg_then_absolute_home() {
