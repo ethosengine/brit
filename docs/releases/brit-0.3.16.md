@@ -38,5 +38,6 @@ curve25519-dalek release named in RUSTSEC-2026-0620.
 | `brit-cli` | 0.3.15 | 0.3.16 |
 | `brit-epr` | 0.2.7 | 0.2.8 |
 | `brit-build-ref` | 0.1.15 | 0.1.16 |
+| `brit-graph` | 0.2.10 | 0.2.11 (packaged Cargo.lock only) |
 
 Each crate in the table declares `rust-version = "1.100"`.
