@@ -18,6 +18,9 @@ curve25519-dalek release named in RUSTSEC-2026-0620.
 - **Temporary epoch 2 opt-down.** Set `build put --epoch 2` or `BRIT_BUILD_EPOCH=2` on writers
   while upgrading every reader to 0.3.16. Then drop the opt-down on writers to resume writing
   epoch 3, the default. The opt-down will be removed in a later release.
+- **Build writers preserve newer notes.** `build put` refuses to replace a note with a higher
+  epoch on the same step and commit. Releases before 0.3.16 still overwrite unconditionally,
+  so older writer sessions can still downgrade an existing note.
 - **ed25519-dalek 3.** brit-epr signs and verifies with ed25519-dalek 3.0.0 on curve25519-dalek
   5.1.0. brit-epr sets a curve25519-dalek floor of 5.1 so downstream builds also exclude 5.0.0.
   Signatures are byte-identical: the RFC 8032 vector, fixed-seed vectors, frozen @2 notes

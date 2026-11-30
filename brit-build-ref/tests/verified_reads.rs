@@ -32,7 +32,7 @@ fn bin() -> PathBuf {
         .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_brit-build-ref")), PathBuf::from)
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
+fn git_bytes(repo: &Path, args: &[&str]) -> Vec<u8> {
     let out = gix_testtools::git_command(repo)
         .arg("-C")
         .arg(repo)
@@ -45,7 +45,11 @@ fn git(repo: &Path, args: &[&str]) -> String {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout)
+    out.stdout
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_bytes(repo, args))
         .expect("git output is UTF-8")
         .trim()
         .to_string()
@@ -326,6 +330,61 @@ fn build_put_epoch_two_preserves_the_wire_and_output_contracts() -> gix_testtool
     );
     assert_eq!(stderr(&out), EPOCH_2_WARNING, "JSON mode keeps the warning on stderr");
     Ok(())
+}
+
+#[test]
+fn build_put_refuses_to_replace_a_newer_epoch() -> gix_testtools::TestResult {
+    let tmp = repo();
+    let repo = tmp.path();
+    let commit_id = git(repo, &["rev-parse", "HEAD"]);
+    put_build(repo, STEP, "original", true, &commit_id);
+    let raw_note = || git_bytes(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
+    let before = raw_note();
+    let objects = git(repo, &["count-objects"]);
+    let store = brit_epr::engine::object_store::LocalObjectStore::for_git_dir(&repo.join(".git"));
+    let mut stored_before = store.list()?;
+    stored_before.sort_unstable();
+
+    let out = run_build_put(
+        &mut brit_command(repo),
+        STEP,
+        "replacement",
+        false,
+        "HEAD",
+        &["--epoch", "2"],
+    );
+    assert_eq!(out.status.code(), Some(1), "downgrade fails: {}", stderr(&out));
+    assert!(out.stdout.is_empty(), "a refused put prints no receipt");
+    assert_eq!(
+        stderr(&out),
+        format!("brit build put: refusing to replace a brit.build@3 note on {commit_id} with brit.build@2; the existing note is newer\n"),
+        "the refusal is the only diagnostic"
+    );
+    assert_eq!(raw_note(), before, "the raw note bytes are unchanged");
+    assert_eq!(git(repo, &["count-objects"]), objects, "refusal creates no Git objects");
+    let mut stored_after = store.list()?;
+    stored_after.sort_unstable();
+    assert_eq!(stored_after, stored_before, "refusal stores no attestation");
+
+    let out = brit(repo, &["build", "get", "--step", STEP, "--commit", &commit_id]);
+    assert!(out.status.success() && out.stderr.is_empty(), "get: {}", stderr(&out));
+    let view: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(view["epoch"], 3, "get still returns the newer view");
+    assert_eq!(view["commit"], commit_id, "the newer view binds the commit");
+    assert_eq!(view["inputsHash"], "original", "the original attestation survives");
+    Ok(())
+}
+
+#[test]
+fn build_put_allows_equal_epochs_and_upgrades() {
+    let tmp = repo();
+    let repo = tmp.path();
+    for (epoch, inputs) in [(2, "first @2"), (2, "second @2"), (3, "upgrade"), (3, "second @3")] {
+        put_build_output(repo, STEP, inputs, true, "HEAD", &["--epoch", &epoch.to_string()]);
+        let stored = note(repo, STEP_REF, "HEAD");
+        assert_eq!(stored["epoch"], epoch, "put stores the requested epoch");
+        assert_eq!(stored["body"]["inputsHash"], inputs, "put stores the replacement");
+    }
 }
 
 #[test]

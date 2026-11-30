@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use brit_epr::elohim::attestation::covenant::CovenantClauseKind;
+use brit_epr::elohim::{attestation::covenant::CovenantClauseKind, refs::RefError};
 use clap::{Parser, Subcommand, ValueEnum};
 
 mod build_cmd;
@@ -319,6 +319,10 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // A reader that closed stdout early ends the command quietly, never with a panic or a report.
         Err(error) => {
+            if let Some(refusal @ RefError::NewerEpochPresent { .. }) = error.downcast_ref::<RefError>() {
+                brit_epr::diagnostic::emit(format_args!("brit build put: {refusal}"));
+                return std::process::ExitCode::FAILURE;
+            }
             if let Some(code) = brit_epr::diagnostic::exit_for(error.as_ref(), read_only) {
                 return code;
             }

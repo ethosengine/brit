@@ -32,7 +32,7 @@ use crate::{
         build::{BuildBody, BuildNote},
         covenant::{decode_covenant_record, CovenantClause, CovenantClauseKind, CovenantRecord},
         deploy::{DeployBody, DeployNote},
-        note::{decode_note, Decoded, NoteBody, VersionedNote},
+        note::{decode_note, peek_epoch, Decoded, NoteBody, VersionedNote},
         validation::{ValidationBody, ValidationNote},
     },
     engine::signing::AgentKeyError,
@@ -388,6 +388,21 @@ fn read_build_step(bytes: &[u8], step_name: &str) -> Admission<BuildNote> {
     read_verified(bytes, |n: &BuildBody| bound("stepName", &n.step_name, step_name))
 }
 
+struct PreparedBuildNote {
+    node: BuildNote,
+    bytes: Vec<u8>,
+}
+
+impl PreparedBuildNote {
+    fn new(ref_name: &str, step_name: &str, node: BuildNote) -> Result<Self, RefError> {
+        // A note's bytes as `git notes add -m` has always stored them: the JSON, then a newline.
+        let mut bytes = record_bytes(ref_name, &node)?;
+        bytes.push(b'\n');
+        admissible(ref_name, &node, read_build_step(&bytes, step_name).verified_or_reason())?;
+        Ok(Self { node, bytes })
+    }
+}
+
 fn misplaced_build(note: &BuildNote, commit: &str) -> Option<MisplacedAttestation> {
     match note {
         BuildNote::Next(note) if note.body.commit != commit => Some(MisplacedAttestation {
@@ -507,30 +522,84 @@ impl BritRefManager {
     /// Write a build attestation as a git note on `commit_rev`.
     ///
     /// The node must pass the read this ref gets: strict decode, signature, step binding and
-    /// (from epoch 3) commit binding. The note is published against
+    /// (from epoch 3) commit binding. An existing note with a newer epoch is refused with
+    /// [`RefError::NewerEpochPresent`]. The note is published against
     /// the notes head it was built on. A race lost to a note on another commit is rebuilt on the
     /// new head (at most three publications); a race lost to a change of this commit's
     /// own note is refused with [`RefError::Concurrent`], unless that change wrote these same bytes.
     pub fn put_build_ref(&self, step_name: &str, commit_rev: &str, node: impl Into<BuildNote>) -> Result<(), RefError> {
-        let node: BuildNote = node.into();
         let ref_name = Self::build_ref(step_name);
-        // A note's bytes as `git notes add -m` has always stored them: the JSON, then a newline.
-        let mut bytes = record_bytes(&ref_name, &node)?;
-        bytes.push(b'\n');
-        admissible(
-            &ref_name,
-            &node,
-            read_build_step(&bytes, step_name).verified_or_reason(),
-        )?;
-        let commit_sha = self.resolve_rev(commit_rev)?;
-        if let Some(reason) = misplaced_build(&node, &commit_sha) {
-            return Err(RefError::WouldNotVerify {
-                ref_name,
-                reason: format!("misplaced-attestation: {commit_sha} {reason}"),
-            });
+        let prepared = PreparedBuildNote::new(&ref_name, step_name, node.into())?;
+        self.put_prepared_build_ref(&ref_name, step_name, commit_rev, prepared.node.epoch(), |_| {
+            Ok((prepared, ()))
+        })
+    }
+
+    /// Like [`Self::put_build_ref`], with a callback to prepare the note and any associated
+    /// content only after checking the epoch on the notes head used for publication.
+    ///
+    /// The callback receives the resolved commit ID and must return a note of the requested
+    /// epoch along with a value to return after successful publication.
+    pub fn put_build_ref_with<T, E: From<RefError>>(
+        &self,
+        step_name: &str,
+        commit_rev: &str,
+        writing: u16,
+        prepare: impl FnOnce(&str) -> Result<(BuildNote, T), E>,
+    ) -> Result<T, E> {
+        let ref_name = Self::build_ref(step_name);
+        self.put_prepared_build_ref(&ref_name, step_name, commit_rev, writing, |commit_id| {
+            let (node, result) = prepare(commit_id)?;
+            if node.epoch() != writing {
+                return Err(RefError::WouldNotVerify {
+                    ref_name: ref_name.clone(),
+                    reason: format!("prepared epoch {} differs from requested epoch {writing}", node.epoch()),
+                }
+                .into());
+            }
+            Ok((PreparedBuildNote::new(&ref_name, step_name, node)?, result))
+        })
+    }
+
+    fn put_prepared_build_ref<T, E: From<RefError>>(
+        &self,
+        ref_name: &str,
+        step_name: &str,
+        commit_rev: &str,
+        writing: u16,
+        prepare: impl FnOnce(&str) -> Result<(PreparedBuildNote, T), E>,
+    ) -> Result<T, E> {
+        let commit_id = self.resolve_rev(commit_rev)?;
+        let head = self.ref_oid(ref_name)?;
+        let entry = match &head {
+            Some(head) => self.note_entry(head, &commit_id)?,
+            None => None,
+        };
+        if let Some(blob) = &entry {
+            let stored = self
+                .cat_blobs(vec![blob.clone()])?
+                .remove(0)
+                .map_err(RefError::GitFailed)?;
+            if let Some(existing) = peek_epoch(&stored).ok().filter(|epoch| *epoch > writing) {
+                return Err(RefError::NewerEpochPresent {
+                    commit_id,
+                    existing,
+                    writing,
+                }
+                .into());
+            }
         }
-        let read = |b: &[u8]| read_build(b, step_name, &commit_sha).verified_or_reason();
-        self.write_note(&ref_name, &commit_sha, &bytes, read, &node)
+        let (PreparedBuildNote { node, bytes }, result) = prepare(&commit_id)?;
+        if let Some(reason) = misplaced_build(&node, &commit_id) {
+            return Err(RefError::WouldNotVerify {
+                ref_name: ref_name.to_string(),
+                reason: format!("misplaced-attestation: {commit_id} {reason}"),
+            }
+            .into());
+        }
+        let read = |b: &[u8]| read_build(b, step_name, &commit_id).verified_or_reason();
+        self.write_note(ref_name, &commit_id, &bytes, read, &node, (head, entry))?;
+        Ok(result)
     }
 
     /// The build attestation noted on `commit_rev` for `step_name`.
@@ -1025,7 +1094,8 @@ impl BritRefManager {
     }
 
     /// Note `bytes` on `commit_sha` under `ref_name`, published against the notes head it was
-    /// built on, then read back from the published head through `read`.
+    /// built on, then read back from the published head through `read`. The initial notes head
+    /// and entry are the ones already checked by the caller.
     fn write_note<T: PartialEq>(
         &self,
         ref_name: &str,
@@ -1033,22 +1103,18 @@ impl BritRefManager {
         bytes: &[u8],
         read: impl Fn(&[u8]) -> Result<T, String>,
         node: &T,
+        (mut head, mut entry): (Option<String>, Option<String>),
     ) -> Result<(), RefError> {
         let zero = self.zero_oid()?;
         let blob = self.hash_object(bytes)?;
         self.sweep_scratch()?;
         // This commit's note as the first read saw it: absent, or a blob. Any later read that
         // finds it otherwise means another writer changed this very note.
-        let mut entry_seen: Option<Option<String>> = None;
+        let entry_seen = entry.clone();
         let mut published_against = zero.clone();
         let mut last_failure = String::new();
         let mut attempts = 0;
         loop {
-            let head = self.ref_oid(ref_name)?;
-            let entry = match &head {
-                Some(head) => self.note_entry(head, commit_sha)?,
-                None => None,
-            };
             if let (Some(head), Some(entry)) = (&head, &entry) {
                 if *entry == blob {
                     // These bytes are already the note: nothing to publish.
@@ -1056,7 +1122,7 @@ impl BritRefManager {
                 }
             }
             let observed = head.clone().unwrap_or_else(|| zero.clone());
-            let changed = entry_seen.as_ref().is_some_and(|seen| *seen != entry);
+            let changed = entry_seen != entry;
             if changed || attempts == MAX_ATTEMPTS {
                 if !changed && observed == published_against && !held_by_another_writer(&last_failure) {
                     return Err(RefError::GitFailed(format!(
@@ -1070,7 +1136,6 @@ impl BritRefManager {
                     attempts,
                 });
             }
-            entry_seen.get_or_insert(entry);
             attempts += 1;
 
             let scratch = Scratch::create(self, head.as_deref(), &zero)?;
@@ -1106,7 +1171,14 @@ impl BritRefManager {
                     return self.read_back_note(ref_name, &new, commit_sha, &blob, &read, node);
                 }
                 // Lost, or the ref was locked: the next pass re-reads the head and decides.
-                Err(stderr) => last_failure = stderr,
+                Err(stderr) => {
+                    last_failure = stderr;
+                    head = self.ref_oid(ref_name)?;
+                    entry = match &head {
+                        Some(head) => self.note_entry(head, commit_sha)?,
+                        None => None,
+                    };
+                }
             }
         }
     }
@@ -1498,13 +1570,23 @@ pub enum RefError {
     /// JSON serialization or deserialization failed.
     #[error("JSON error: {0}")]
     Json(serde_json::Error),
-    /// The record would not pass the verified read, so it is not written. No git command ran.
+    /// The record would not pass the verified read, so it is not written.
     #[error("refusing to write {ref_name}: {reason}")]
     WouldNotVerify {
         /// The ref the record was for.
         ref_name: String,
         /// Why the verified read would refuse it.
         reason: String,
+    },
+    /// The existing build note declares a newer epoch than the one being written.
+    #[error("refusing to replace a brit.build@{existing} note on {commit_id} with brit.build@{writing}; the existing note is newer")]
+    NewerEpochPresent {
+        /// The commit the note is attached to.
+        commit_id: String,
+        /// The epoch of the existing note.
+        existing: u16,
+        /// The requested epoch.
+        writing: u16,
     },
     /// Another writer moved the ref underneath this one and the write was not retried onto it.
     #[error("REFUSED concurrent update: ref={ref_name} expected={expected} observed={observed} attempts={attempts}")]

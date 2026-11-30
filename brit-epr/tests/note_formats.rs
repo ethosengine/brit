@@ -14,10 +14,10 @@ use std::path::Path;
 use brit_epr::{
     elohim::{
         attestation::{
-            build::{BuildAttestationContentNode, BuildBody, BuildNote},
+            build::{BuildAttestationContentNode, BuildBody, BuildBodyV3, BuildNote},
             note::{decode_note, Decoded, EnvelopeNote, HeldReason, NoteBody, VersionedNote},
         },
-        refs::{admit, read_verified, Admission, BritRefManager, Lookup},
+        refs::{admit, read_verified, Admission, BritRefManager, Lookup, RefError},
     },
     engine::{
         cid::BritCid,
@@ -73,6 +73,32 @@ fn body(agent_id: &str) -> BuildBody {
         build_duration_ms: 1200,
         built_at: "2026-11-06T00:00:00Z".to_string(),
         success: true,
+    }
+}
+
+fn build_at_commit(key: &AgentKey, commit_id: &str) -> BuildBodyV3 {
+    let BuildBody {
+        manifest_cid,
+        step_name,
+        inputs_hash,
+        output_cid,
+        agent_id,
+        hardware_profile,
+        build_duration_ms,
+        built_at,
+        success,
+    } = body(&key.agent_id());
+    BuildBodyV3 {
+        commit: commit_id.to_owned(),
+        manifest_cid,
+        step_name,
+        inputs_hash,
+        output_cid,
+        agent_id,
+        hardware_profile,
+        build_duration_ms,
+        built_at,
+        success,
     }
 }
 
@@ -433,6 +459,79 @@ fn note_raw(dir: &Path, notes_ref: &str, commit: &str, bytes: &[u8]) {
     std::fs::write(&path, bytes).unwrap();
     let blob = git(dir, &["hash-object", "-w", path.to_str().unwrap()]);
     git(dir, &["notes", "--ref", notes_ref, "add", "-f", "-C", &blob, commit]);
+}
+
+#[test]
+fn a_held_build_epoch_blocks_an_older_writer() -> gix_testtools::TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let tmp = TempDir::new()?;
+    let repo = tmp.path();
+    git(repo, &["init", "-q", "--initial-branch=main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "build"]);
+    let commit_id = git(repo, &["rev-parse", "HEAD"]);
+    let notes_ref = "refs/notes/brit/build/gate%3Aelohim-epr";
+    note_raw(repo, notes_ref, &commit_id, br#"{"epoch":9}"#);
+    let notes_head = git(repo, &["rev-parse", notes_ref]);
+
+    let key = seeded_key(&tmp, "key", 42);
+    let note = EnvelopeNote::sign(build_at_commit(&key, &commit_id), &key)?;
+    let refs = BritRefManager::new(repo)?;
+    assert!(
+        matches!(
+            refs.put_build_ref(FROZEN_STEP, &commit_id, BuildNote::Next(note.clone())),
+            Err(RefError::NewerEpochPresent {
+                existing: 9,
+                writing: 3,
+                ..
+            })
+        ),
+        "a held epoch is still enough to refuse replacement"
+    );
+    assert_eq!(
+        git(repo, &["rev-parse", notes_ref]),
+        notes_head,
+        "the notes ref stays put"
+    );
+
+    note_raw(repo, notes_ref, &commit_id, b"unparseable note");
+    refs.put_build_ref(FROZEN_STEP, &commit_id, BuildNote::Next(note.clone()))?;
+    assert!(
+        matches!(refs.get_build_ref(FROZEN_STEP, &commit_id)?, Lookup::Verified(BuildNote::Next(found)) if found == note),
+        "a writer can replace bytes whose epoch cannot be read"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_older_writer_cannot_publish_over_a_newer_note_that_arrives_while_preparing() -> gix_testtools::TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let tmp = TempDir::new()?;
+    let repo = tmp.path();
+    git(repo, &["init", "-q", "--initial-branch=main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "build"]);
+    let key = seeded_key(&tmp, "key", 42);
+    let old = EnvelopeNote::sign(body(&key.agent_id()), &key)?;
+    let refs = BritRefManager::new(repo)?;
+    let mut winner = None;
+    let outcome = refs.put_build_ref_with(FROZEN_STEP, "HEAD", 2, |commit_id| {
+        let newer = EnvelopeNote::sign(build_at_commit(&key, commit_id), &key).expect("fixture signs");
+        refs.put_build_ref(FROZEN_STEP, commit_id, BuildNote::Next(newer.clone()))?;
+        winner = Some(newer);
+        Ok((BuildNote::Envelope(old), ()))
+    });
+    assert!(
+        matches!(outcome, Err(RefError::Concurrent { .. })),
+        "publishing against the pre-check snapshot must lose to the newer note"
+    );
+    assert!(
+        matches!(refs.get_build_ref(FROZEN_STEP, "HEAD")?, Lookup::Verified(BuildNote::Next(note)) if Some(&note) == winner.as_ref()),
+        "the verified newer note survives the lost race"
+    );
+    Ok(())
 }
 
 #[test]

@@ -6,8 +6,8 @@ use anyhow::Context;
 use brit_epr::{
     elohim::{
         attestation::{
-            build::{BuildBodyV3, BuildNote},
-            note::EnvelopeNote,
+            build::{BuildBody, BuildBodyV3, BuildNote},
+            note::{EnvelopeBody, EnvelopeNote},
         },
         refs::BritRefManager,
     },
@@ -61,78 +61,84 @@ pub fn put(
     epoch: BuildEpoch,
     json: bool,
 ) -> anyhow::Result<()> {
-    let git_dir = crate::git_dir::common_git_dir(repo)?;
-    let key_path = crate::git_dir::agent_key_path(repo)?;
-    let agent_key = AgentKey::load_or_generate(&key_path)?;
-    let store = LocalObjectStore::for_git_dir(&git_dir);
     let refs = BritRefManager::new(repo)?;
     // Pin the signature and attachment to the same full ID even if the revision moves.
     let commit_id = resolve_commit(repo, commit)?;
-
-    let hardware_profile: serde_json::Value =
-        serde_json::from_str(hardware).map_err(|e| anyhow::anyhow!("invalid --hardware JSON: {e}"))?;
-
-    let manifest_cid: brit_epr::engine::cid::BritCid = match manifest {
-        ManifestSource::Cid(cid) => cid
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid --manifest CID: {e:?}"))?,
-        ManifestSource::File(path) => {
-            // A manifest file is payload bytes: the byte profile (`bafkr4i…`).
-            std::fs::File::open(&path)
-                .and_then(brit_epr::engine::cid::BritCid::compute_bytes_reader)
-                .map_err(|e| anyhow::anyhow!("cannot read --manifest-path {}: {e}", path.display()))?
-        }
+    let writing = match epoch {
+        BuildEpoch::Two => BuildBody::EPOCH,
+        BuildEpoch::Three => BuildBodyV3::EPOCH,
     };
-    let output_cid: brit_epr::engine::cid::BritCid = match output {
-        OutputSource::Cid(cid) => cid
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid --output CID: {e:?}"))?,
-        OutputSource::VerdictJson(json) => {
-            let verdict: serde_json::Value =
-                serde_json::from_str(&json).map_err(|e| anyhow::anyhow!("invalid --output-json: {e}"))?;
-            store.put(&GateVerdictContentNode {
-                step_name: step.to_string(),
-                verdict,
-            })?
-        }
-    };
+    let (cid, receipt) = refs.put_build_ref_with(step, &commit_id, writing, |commit_id| -> anyhow::Result<_> {
+        let git_dir = crate::git_dir::common_git_dir(repo)?;
+        let key_path = crate::git_dir::agent_key_path(repo)?;
+        let agent_key = AgentKey::load_or_generate(&key_path)?;
+        let store = LocalObjectStore::for_git_dir(&git_dir);
 
-    let built_at = chrono::Utc::now().to_rfc3339();
+        let hardware_profile: serde_json::Value =
+            serde_json::from_str(hardware).map_err(|e| anyhow::anyhow!("invalid --hardware JSON: {e}"))?;
 
-    let body = BuildBodyV3 {
-        commit: commit_id.clone(),
-        manifest_cid,
-        step_name: step.to_string(),
-        inputs_hash: inputs_hash.to_string(),
-        output_cid,
-        agent_id: agent_key.agent_id(),
-        hardware_profile,
-        build_duration_ms: duration_ms,
-        built_at,
-        success,
-    };
-    let (cid, note) = match epoch {
-        BuildEpoch::Two => {
-            let note = EnvelopeNote::sign(body.into(), &agent_key)?;
-            (store.put(&note)?, BuildNote::Envelope(note))
-        }
-        BuildEpoch::Three => {
-            let note = EnvelopeNote::sign(body, &agent_key)?;
-            (store.put(&note)?, BuildNote::Next(note))
-        }
-    };
+        let manifest_cid: brit_epr::engine::cid::BritCid = match manifest {
+            ManifestSource::Cid(cid) => cid
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid --manifest CID: {e:?}"))?,
+            ManifestSource::File(path) => {
+                // A manifest file is payload bytes: the byte profile (`bafkr4i…`).
+                std::fs::File::open(&path)
+                    .and_then(brit_epr::engine::cid::BritCid::compute_bytes_reader)
+                    .map_err(|e| anyhow::anyhow!("cannot read --manifest-path {}: {e}", path.display()))?
+            }
+        };
+        let output_cid: brit_epr::engine::cid::BritCid = match output {
+            OutputSource::Cid(cid) => cid
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid --output CID: {e:?}"))?,
+            OutputSource::VerdictJson(json) => {
+                let verdict: serde_json::Value =
+                    serde_json::from_str(&json).map_err(|e| anyhow::anyhow!("invalid --output-json: {e}"))?;
+                store.put(&GateVerdictContentNode {
+                    step_name: step.to_string(),
+                    verdict,
+                })?
+            }
+        };
 
-    let receipt = json.then(|| {
-        let body = note.body();
-        serde_json::json!({
-            "cid": cid.to_string(),
-            "agentId": body.agent_id,
-            "builtAt": body.built_at,
-            "step": body.step_name,
-            "commit": commit_id,
-        })
-    });
-    refs.put_build_ref(step, &commit_id, note)?;
+        let built_at = chrono::Utc::now().to_rfc3339();
+
+        let body = BuildBodyV3 {
+            commit: commit_id.to_owned(),
+            manifest_cid,
+            step_name: step.to_string(),
+            inputs_hash: inputs_hash.to_string(),
+            output_cid,
+            agent_id: agent_key.agent_id(),
+            hardware_profile,
+            build_duration_ms: duration_ms,
+            built_at,
+            success,
+        };
+        let (cid, note) = match epoch {
+            BuildEpoch::Two => {
+                let note = EnvelopeNote::sign(body.into(), &agent_key)?;
+                (store.put(&note)?, BuildNote::Envelope(note))
+            }
+            BuildEpoch::Three => {
+                let note = EnvelopeNote::sign(body, &agent_key)?;
+                (store.put(&note)?, BuildNote::Next(note))
+            }
+        };
+
+        let receipt = json.then(|| {
+            let body = note.body();
+            serde_json::json!({
+                "cid": cid.to_string(),
+                "agentId": body.agent_id,
+                "builtAt": body.built_at,
+                "step": body.step_name,
+                "commit": commit_id,
+            })
+        });
+        Ok((note, (cid, receipt)))
+    })?;
     if matches!(epoch, BuildEpoch::Two) {
         eprintln!(
             "brit build put: writing brit.build@2 by request (--epoch 2 / BRIT_BUILD_EPOCH=2); this opt-down is temporary and will be removed in a later release"

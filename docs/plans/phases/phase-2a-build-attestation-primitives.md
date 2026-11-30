@@ -177,6 +177,7 @@ the big-endian 16-bit domain length, the domain (`brit:build@3:`), the big-endia
 DAG-CBOR body.
 
 Use `build put --epoch 2` or `BRIT_BUILD_EPOCH=2` temporarily to write `brit.build@2` while upgrading readers, then drop the opt-down to resume writing epoch 3.
+`build put` refuses to replace a higher-epoch note on the same step and commit. Writers older than 0.3.16 still overwrite unconditionally.
 
 `build get` includes `cid` in the verified attestation object. `build find` returns
 an array of `{commit, attestation}` rows and includes the same `cid` inside each

@@ -338,19 +338,22 @@ struct EpochPeek {
     epoch: Option<serde_json::Value>,
 }
 
+pub(crate) fn peek_epoch(bytes: &[u8]) -> Result<u16, String> {
+    let peek: EpochPeek = serde_json::from_slice(bytes).map_err(|e| format!("does not decode: {e}"))?;
+    match peek.epoch {
+        None => Ok(LEGACY_NOTE_EPOCH),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("does not decode: epoch {value} is not a u16")),
+    }
+}
+
 /// Decode a stored note's JSON strictly, dispatching on its `epoch` key (see the module docs).
 /// The bytes are parsed as stored: never repaired, never read through a lossy conversion. `Err`
 /// is why the bytes are not a note.
 pub fn decode_note<B: NoteBody>(bytes: &[u8]) -> Result<Decoded<B>, String> {
-    let peek: EpochPeek = serde_json::from_slice(bytes).map_err(|e| format!("does not decode: {e}"))?;
-    let epoch = match peek.epoch {
-        None => LEGACY_NOTE_EPOCH,
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| format!("does not decode: epoch {value} is not a u16"))?,
-    };
-    match epoch {
+    match peek_epoch(bytes)? {
         LEGACY_NOTE_EPOCH => serde_json::from_slice::<B::Legacy>(bytes)
             .map(|node| Decoded::Note(VersionedNote::Legacy(node)))
             .map_err(|e| format!("does not decode: {e}")),
