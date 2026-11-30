@@ -6,7 +6,7 @@ use anyhow::Context;
 use brit_epr::{
     elohim::{
         attestation::{
-            build::{BuildBody, BuildNote},
+            build::{BuildBodyV3, BuildNote},
             note::EnvelopeNote,
         },
         refs::BritRefManager,
@@ -63,8 +63,8 @@ pub fn put(
     let agent_key = AgentKey::load_or_generate(&key_path)?;
     let store = LocalObjectStore::for_git_dir(&git_dir);
     let refs = BritRefManager::new(repo)?;
-    // Resolve once for the receipt and pin the note to that ID even if the revision moves.
-    let commit_id = json.then(|| resolve_commit(repo, commit)).transpose()?;
+    // Pin the signature and attachment to the same full ID even if the revision moves.
+    let commit_id = resolve_commit(repo, commit)?;
 
     let hardware_profile: serde_json::Value =
         serde_json::from_str(hardware).map_err(|e| anyhow::anyhow!("invalid --hardware JSON: {e}"))?;
@@ -96,10 +96,9 @@ pub fn put(
 
     let built_at = chrono::Utc::now().to_rfc3339();
 
-    // New notes are written in the envelope format (`brit.build@2`); historical notes keep
-    // their frozen format and are never re-encoded.
     let note = EnvelopeNote::sign(
-        BuildBody {
+        BuildBodyV3 {
+            commit: commit_id.clone(),
             manifest_cid,
             step_name: step.to_string(),
             inputs_hash: inputs_hash.to_string(),
@@ -114,16 +113,16 @@ pub fn put(
     )?;
 
     let cid = store.put(&note)?;
-    let receipt = commit_id.as_ref().map(|commit_id| {
+    let receipt = json.then(|| {
         serde_json::json!({
             "cid": cid.to_string(),
             "agentId": note.body.agent_id,
             "builtAt": note.body.built_at,
             "step": note.body.step_name,
-            "commit": commit_id,
+            "commit": note.body.commit,
         })
     });
-    refs.put_build_ref(step, commit_id.as_deref().unwrap_or(commit), BuildNote::Envelope(note))?;
+    refs.put_build_ref(step, &commit_id, BuildNote::Next(note))?;
     if let Some(receipt) = receipt {
         brit_epr::outln!("{receipt}")?;
     } else {
@@ -169,9 +168,9 @@ pub fn get(repo: &Path, step: &str, commit: &str) -> anyhow::Result<()> {
 /// Both views also include the canonical `cid` of the verified note.
 /// Each note that failed verification is dropped and named on stderr as
 /// `unverifiable: <commit> <reason>`; each note this reader holds (an epoch or scheme it does not
-/// implement) is dropped and named as `held: <commit> <reason>` — never a row, so never a reuse
-/// candidate. Exit 0 either way: an absent attestation is an answer, not a failure; a git read
-/// that fails is a failure.
+/// implement) is dropped and named as `held: <commit> <reason>`. A note attached to a different
+/// commit than it signed is dropped and named as `misplaced-attestation: <commit> <reason>`.
+/// Exit 0 when Git answers the scan.
 pub fn find(repo: &Path, step: &str, inputs_hash: &str) -> anyhow::Result<()> {
     let refs = BritRefManager::new(repo)?;
     let scan = refs.find_build_by_inputs(step, inputs_hash)?;
@@ -189,6 +188,9 @@ pub fn find(repo: &Path, step: &str, inputs_hash: &str) -> anyhow::Result<()> {
     }
     for (commit, reason) in &scan.held {
         crate::lookup_out::held(commit, *reason);
+    }
+    for (commit, reason) in &scan.misplaced {
+        crate::lookup_out::misplaced_attestation(commit, reason);
     }
     Ok(())
 }

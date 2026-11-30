@@ -145,6 +145,9 @@ pub fn show(repo: &Path, cid: &str, output_json: bool) -> anyhow::Result<()> {
             anyhow::bail!("no covenant clause with cid {cid}: unverifiable: {at} {reason}")
         }
         Lookup::Held { at, reason } => anyhow::bail!("no covenant clause with cid {cid}: held: {at} {reason}"),
+        Lookup::MisplacedAttestation { at, reason } => {
+            anyhow::bail!("no covenant clause with cid {cid}: misplaced-attestation: {at} {reason}")
+        }
     };
     if output_json {
         brit_epr::outln!("{}", serde_json::to_string(&row)?)?;

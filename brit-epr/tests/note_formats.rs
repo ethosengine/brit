@@ -288,7 +288,7 @@ fn note_with_unknown_epoch_is_held() {
     let note = EnvelopeNote::sign(body(&key.agent_id()), &key).unwrap();
     let stored = serde_json::to_value(&note).unwrap();
 
-    for epoch in [0u16, 3, 9, u16::MAX] {
+    for epoch in [0u16, 4, 9, u16::MAX] {
         let mut v = stored.clone();
         v["epoch"] = json!(epoch);
         assert_eq!(
@@ -301,8 +301,8 @@ fn note_with_unknown_epoch_is_held() {
     }
     // An epoch whose shape is unknown is still held, never decoded: its body is not read.
     assert_eq!(
-        decode_note::<BuildBody>(&json_bytes(&json!({ "epoch": 3, "anything": [1, 2, 3] }))),
-        Ok(Decoded::Held(HeldReason::Epoch(3)))
+        decode_note::<BuildBody>(&json_bytes(&json!({ "epoch": 4, "anything": [1, 2, 3] }))),
+        Ok(Decoded::Held(HeldReason::Epoch(4)))
     );
     // A struct's own epoch check holds too, whoever built it.
     let mut odd = note;
@@ -464,7 +464,7 @@ fn held_notes_are_never_reuse_candidates() {
     v["scheme"] = json!(HYBRID_SCHEME);
     note_raw(repo, notes_ref, &held_scheme, &json_bytes(&v));
     let mut v = serde_json::to_value(&note).unwrap();
-    v["epoch"] = json!(3);
+    v["epoch"] = json!(4);
     note_raw(repo, notes_ref, &held_epoch, &json_bytes(&v));
     let mut held = serde_json::from_value::<EnvelopeNote<BuildBody>>(serde_json::to_value(&note).unwrap()).unwrap();
     held.scheme = HYBRID_SCHEME;
@@ -485,7 +485,7 @@ fn held_notes_are_never_reuse_candidates() {
     held.sort();
     let mut expected = vec![
         (held_scheme.clone(), HeldReason::Scheme(HYBRID_SCHEME)),
-        (held_epoch.clone(), HeldReason::Epoch(3)),
+        (held_epoch.clone(), HeldReason::Epoch(4)),
     ];
     expected.sort();
     assert_eq!(held, expected);

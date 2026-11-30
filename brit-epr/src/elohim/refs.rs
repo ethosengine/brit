@@ -7,15 +7,16 @@
 //! admitted or standing flag. Whether that key is a recognized device, and whether its holder had
 //! standing, is the reader's to decide.
 //!
-//! Each read is an [`Admission`]: `Verified`, `Invalid`, or `Held` — a note framed in an epoch
+//! Each read is an [`Admission`]. `Held` describes a note framed in an epoch
 //! or signature scheme this reader does not implement (see
 //! [`crate::elohim::attestation::note`]). Held is typed all the way out ([`Lookup::Held`],
 //! [`Scan::held`]); it is never folded into the invalid, and a held note confers no effect.
+//! A build note with a valid signature can be misplaced if it names a different commit.
 //!
 //! Absence is established, never inferred: a record is absent only when git answered the lookup
 //! and nothing is stored there. A git subprocess that fails is an error, not a miss.
 //!
-//! Every write refuses what the verified read would refuse, before any git command runs. It then
+//! Every write refuses what the verified read would refuse, before publishing. It then
 //! publishes only against the prior it read (`git update-ref <ref> <new> <old>`), never over
 //! whatever is there by then, and is `Ok` only once what it published reads back, verified and
 //! equal to what it wrote: a write acknowledgement is not evidence.
@@ -59,6 +60,14 @@ const MAX_ATTEMPTS: u32 = 3;
 /// field naming a signer would be an unverified identity claim beside it.
 const NOTES_IDENT: (&str, &str) = ("brit", "notes@brit.invalid");
 
+/// A verified build signature names a different commit from the note's attachment.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("signed commit {signed_commit}")]
+pub struct MisplacedAttestation {
+    /// The commit named in the signed build body.
+    pub signed_commit: String,
+}
+
 /// The answer to a lookup at one known place.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lookup<T> {
@@ -79,6 +88,13 @@ pub enum Lookup<T> {
         /// The frame this reader does not implement.
         reason: HeldReason,
     },
+    /// The note's signature verifies, but it is attached to a different commit.
+    MisplacedAttestation {
+        /// The commit the note is attached to.
+        at: String,
+        /// The signed commitment.
+        reason: MisplacedAttestation,
+    },
     /// The record decodes strictly, verifies against its own signer and binds to where it was found.
     Verified(T),
 }
@@ -93,6 +109,8 @@ pub struct Scan<T> {
     /// `(where, reason)` for each stored record this reader holds (an epoch or scheme it does not
     /// implement). Never verified, never selected, never a reuse candidate.
     pub held: Vec<(String, HeldReason)>,
+    /// `(attached commit, reason)` for each note attached to a different commit than it signed.
+    pub misplaced: Vec<(String, MisplacedAttestation)>,
 }
 
 impl<T> Default for Scan<T> {
@@ -101,6 +119,7 @@ impl<T> Default for Scan<T> {
             verified: Vec::new(),
             unverifiable: Vec::new(),
             held: Vec::new(),
+            misplaced: Vec::new(),
         }
     }
 }
@@ -123,6 +142,11 @@ pub enum Admission<T> {
         /// Why it was refused.
         reason: String,
     },
+    /// Its signature verifies, but the attached commit differs from the signed commit.
+    MisplacedAttestation {
+        /// The signed commitment.
+        reason: MisplacedAttestation,
+    },
 }
 
 impl<T> Admission<T> {
@@ -133,6 +157,7 @@ impl<T> Admission<T> {
             Self::Verified(node) => Ok(node),
             Self::Held { reason } => Err(format!("held: {reason}")),
             Self::Invalid { reason } => Err(reason),
+            Self::MisplacedAttestation { reason } => Err(format!("misplaced-attestation: {reason}")),
         }
     }
 
@@ -142,6 +167,7 @@ impl<T> Admission<T> {
             Self::Verified(node) => Lookup::Verified(node),
             Self::Held { reason } => Lookup::Held { at, reason },
             Self::Invalid { reason } => Lookup::Unverifiable { at, reason },
+            Self::MisplacedAttestation { reason } => Lookup::MisplacedAttestation { at, reason },
         }
     }
 }
@@ -149,6 +175,8 @@ impl<T> Admission<T> {
 /// Decode `bytes` strictly as a note of kind `B` (dispatching on its epoch), verify its
 /// signature against the signer it names, then check `bind` against what it attests — that it
 /// belongs where it was found.
+/// The callback sees the fields common to all epochs. Build ref reads also bind the signed
+/// commit using the note's attachment.
 ///
 /// The bytes are parsed as stored: never repaired, never read through a lossy UTF-8 conversion.
 pub fn read_verified<B: NoteBody>(
@@ -355,9 +383,28 @@ impl Drop for Scratch<'_> {
 /// Deletes of one scratch ref before `sweep_scratch` is left to remove it once stale.
 const SCRATCH_DELETE_ATTEMPTS: u32 = 8;
 
-/// A build note: verified, and bound to the step whose ref it was found under.
-fn read_build(bytes: &[u8], step_name: &str) -> Admission<BuildNote> {
+/// Verify a build note and bind the step before checking the attachment.
+fn read_build_step(bytes: &[u8], step_name: &str) -> Admission<BuildNote> {
     read_verified(bytes, |n: &BuildBody| bound("stepName", &n.step_name, step_name))
+}
+
+fn misplaced_build(note: &BuildNote, commit: &str) -> Option<MisplacedAttestation> {
+    match note {
+        BuildNote::Next(note) if note.body.commit != commit => Some(MisplacedAttestation {
+            signed_commit: note.body.commit.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn read_build(bytes: &[u8], step_name: &str, commit: &str) -> Admission<BuildNote> {
+    let admission = read_build_step(bytes, step_name);
+    if let Admission::Verified(note) = &admission {
+        if let Some(reason) = misplaced_build(note, commit) {
+            return Admission::MisplacedAttestation { reason };
+        }
+    }
+    admission
 }
 
 /// A deploy attestation: verified, and bound to the step and environment of its ref.
@@ -409,6 +456,7 @@ fn read_covenant(bytes: &[u8], session_segment: &str, cid_segment: &str) -> Admi
         Admission::Verified(clause) => Admission::Verified(CovenantRecord { cid, clause }),
         Admission::Held { reason } => Admission::Held { reason },
         Admission::Invalid { reason } => Admission::Invalid { reason },
+        Admission::MisplacedAttestation { reason } => Admission::MisplacedAttestation { reason },
     }
 }
 
@@ -458,27 +506,36 @@ impl BritRefManager {
 
     /// Write a build attestation as a git note on `commit_rev`.
     ///
-    /// The node must pass the read this ref gets — strict decode, its signature, `stepName ==
-    /// step_name` — or nothing is written and no git command runs. The note is published against
+    /// The node must pass the read this ref gets: strict decode, signature, step binding and
+    /// (from epoch 3) commit binding. The note is published against
     /// the notes head it was built on. A race lost to a note on another commit is rebuilt on the
     /// new head (at most three publications); a race lost to a change of this commit's
     /// own note is refused with [`RefError::Concurrent`], unless that change wrote these same bytes.
     pub fn put_build_ref(&self, step_name: &str, commit_rev: &str, node: impl Into<BuildNote>) -> Result<(), RefError> {
         let node: BuildNote = node.into();
         let ref_name = Self::build_ref(step_name);
-        let read = |b: &[u8]| read_build(b, step_name).verified_or_reason();
         // A note's bytes as `git notes add -m` has always stored them: the JSON, then a newline.
         let mut bytes = record_bytes(&ref_name, &node)?;
         bytes.push(b'\n');
-        admissible(&ref_name, &node, read(&bytes))?;
+        admissible(
+            &ref_name,
+            &node,
+            read_build_step(&bytes, step_name).verified_or_reason(),
+        )?;
         let commit_sha = self.resolve_rev(commit_rev)?;
+        if let Some(reason) = misplaced_build(&node, &commit_sha) {
+            return Err(RefError::WouldNotVerify {
+                ref_name,
+                reason: format!("misplaced-attestation: {commit_sha} {reason}"),
+            });
+        }
+        let read = |b: &[u8]| read_build(b, step_name, &commit_sha).verified_or_reason();
         self.write_note(&ref_name, &commit_sha, &bytes, read, &node)
     }
 
     /// The build attestation noted on `commit_rev` for `step_name`.
     ///
-    /// A note binds to its step: its `stepName` must be `step_name`. The note does not sign the
-    /// commit it annotates — that association is the notes tree's, not the signer's.
+    /// Every note binds to its step. Epoch 3 also signs the commit and must be attached to it.
     pub fn get_build_ref(&self, step_name: &str, commit_rev: &str) -> Result<Lookup<BuildNote>, RefError> {
         let commit_sha = self.resolve_rev(commit_rev)?;
         let Some((note, _)) = self
@@ -490,7 +547,7 @@ impl BritRefManager {
         };
         let body = self.cat_blobs(vec![note])?.remove(0);
         Ok(match body {
-            Ok(bytes) => read_build(&bytes, step_name).into_lookup(commit_sha),
+            Ok(bytes) => read_build(&bytes, step_name, &commit_sha).into_lookup(commit_sha),
             Err(reason) => Lookup::Unverifiable { at: commit_sha, reason },
         })
     }
@@ -501,10 +558,8 @@ impl BritRefManager {
     }
 
     /// Every verified build attestation under this step's notes ref whose `inputsHash` equals
-    /// `inputs_hash`, as `(commit_sha, note)` in `git notes list` order, plus every note under
-    /// the ref that failed verification and every note this reader holds (an epoch or scheme it
-    /// does not implement), whatever closure either claims. A held note is never in `verified`:
-    /// it is never a reuse candidate.
+    /// `inputs_hash`, as `(commit_sha, note)` in `git notes list` order. The scan also reports
+    /// every unverifiable, misplaced, or held note on the ref regardless of its claimed closure.
     ///
     /// The notes are keyed by commit, but the question a gate asks is "has this exact input
     /// closure already been built?" — and that answer must not depend on which commit carried
@@ -516,7 +571,7 @@ impl BritRefManager {
         let mut scan = Scan::default();
         for ((_, commit), body) in pairs.into_iter().zip(bodies) {
             let admission = match body {
-                Ok(bytes) => read_build(&bytes, step_name),
+                Ok(bytes) => read_build(&bytes, step_name, &commit),
                 Err(reason) => Admission::Invalid { reason },
             };
             match admission {
@@ -526,6 +581,7 @@ impl BritRefManager {
                 Admission::Verified(_) => {}
                 Admission::Held { reason } => scan.held.push((commit, reason)),
                 Admission::Invalid { reason } => scan.unverifiable.push((commit, reason)),
+                Admission::MisplacedAttestation { reason } => scan.misplaced.push((commit, reason)),
             }
         }
         Ok(scan)
@@ -844,6 +900,7 @@ impl BritRefManager {
                 Admission::Verified(record) => scan.verified.push((name, record)),
                 Admission::Held { reason } => scan.held.push((name, reason)),
                 Admission::Invalid { reason } => scan.unverifiable.push((name, reason)),
+                Admission::MisplacedAttestation { reason } => scan.misplaced.push((name, reason)),
             }
         }
         Ok(scan)

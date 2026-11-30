@@ -281,6 +281,7 @@ pub struct CovenantClauseBody {
 }
 
 impl NoteBody for CovenantClauseBody {
+    type Next = Self;
     type Legacy = CovenantClauseContentNode;
     const FORMAT: &'static str = "brit.covenant@2";
     const DOMAIN: &'static [u8] = b"brit:covenant@2:";

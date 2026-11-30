@@ -42,7 +42,7 @@ pub use engine::{
 pub mod attestation {
     pub use crate::elohim::{
         attestation::{
-            build::{BuildAttestationContentNode, BuildBody, BuildNote},
+            build::{BuildAttestationContentNode, BuildBody, BuildBodyV3, BuildNote},
             deploy::{DeployAttestationContentNode, DeployBody, DeployNote, HealthStatus},
             note::{EnvelopeNote, HeldReason, NoteBody, VersionedNote},
             validation::{ValidationAttestationContentNode, ValidationBody, ValidationNote, ValidationResult},

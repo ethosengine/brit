@@ -127,7 +127,7 @@ All attestation refs live under `refs/notes/brit/` to stay within git's notes co
 
 | Ref | Contents |
 |---|---|
-| `refs/notes/brit/build/{stepName}` | JSON: `{commit: {attestationCid, outputCid, agentId, builtAt}}` — most recent build attestation per commit |
+| `refs/notes/brit/build/{stepName}` | One signed JSON Git note per annotated commit |
 | `refs/notes/brit/deploy/{stepName}/{env}` | JSON: `{artifactCid, attestationCid, healthStatus, attestedAt, livenessTtlSec}` |
 | `refs/notes/brit/validate/{stepName}/{checkName}` | JSON: `{artifactCid, attestationCid, result, validatedAt, ttlSec}` |
 | `refs/notes/brit/reach/{stepName}` | JSON: `{artifactCid, computedReach, contributingAttestations: [...]}` — derived, rebuildable from above |
@@ -165,11 +165,25 @@ Every `put` command:
 
 `build put --json` prints one compact JSON line with `cid`, `agentId`, `builtAt`,
 `step`, and `commit`. The `commit` field is the full ID of the commit receiving
-the note.
+the note and matches the ID in the signed body.
+
+New build notes use the `brit.build@3` JSON envelope with `epoch: 3`, the Ed25519
+`scheme: 0`, multikey bytes in `key`, signature bytes in `sig`, and the signed
+`body`. The body has the `brit.build@2` fields plus the camelCase field `commit`,
+the full hexadecimal Git object ID in the repository's hash format.
+The signature transcript is unchanged in layout from epoch 2. In order it carries
+the big-endian 16-bit domain length, the domain (`brit:build@3:`), the big-endian
+16-bit epoch, scheme and key length, the multikey bytes, and the canonical
+DAG-CBOR body.
 
 `build get` includes `cid` in the verified attestation object. `build find` returns
 an array of `{commit, attestation}` rows and includes the same `cid` inside each
 `attestation`. The CID identifies the canonical signed note in both outputs.
+For epoch 3, the attestation view also includes the signed `commit`. After signature
+verification both reads require it to match the note's Git attachment. When it
+differs, the commands exclude the attestation and report `misplaced-attestation:`
+on stderr with both commit IDs. Epoch 1 and 2 notes continue to verify using
+their original formats, which do not carry a signed commit.
 
 ## AppSchema Registration
 

@@ -93,6 +93,7 @@ pub struct DeployBody {
 }
 
 impl NoteBody for DeployBody {
+    type Next = Self;
     type Legacy = DeployAttestationContentNode;
     const FORMAT: &'static str = "brit.deploy@2";
     const DOMAIN: &'static [u8] = b"brit:deploy@2:";

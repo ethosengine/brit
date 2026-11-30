@@ -4,7 +4,7 @@ use brit_epr::{
     diagnostic::emit,
     elohim::{
         attestation::note::{NoteBody, VersionedNote},
-        refs::{HeldReason, Lookup},
+        refs::{HeldReason, Lookup, MisplacedAttestation},
     },
 };
 
@@ -24,6 +24,10 @@ pub fn print<B: NoteBody>(lookup: Lookup<VersionedNote<B>>, miss: &str) -> anyho
         Lookup::Held { at, reason } => {
             emit(miss);
             held(&at, reason);
+        }
+        Lookup::MisplacedAttestation { at, reason } => {
+            emit(miss);
+            misplaced_attestation(&at, &reason);
         }
     }
     Ok(())
@@ -49,4 +53,12 @@ pub fn unverifiable(at: &str, reason: &str) {
 /// `unverifiable:` line — it is neither authentic nor forged here.
 pub fn held(at: &str, reason: HeldReason) {
     emit(format_args!("held: {at} {reason}"));
+}
+
+/// The stderr line for a build note attached to a different commit than it signed.
+pub fn misplaced_attestation(at: &str, reason: &MisplacedAttestation) {
+    emit(format_args!(
+        "misplaced-attestation: {at} {}",
+        reason.to_string().replace('\n', " ")
+    ));
 }

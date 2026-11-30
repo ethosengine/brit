@@ -16,7 +16,7 @@ use brit_epr::{
             build::{BuildAttestationContentNode, BuildBody, BuildNote},
             covenant::{decode_covenant_record, CovenantClauseKind},
         },
-        refs::{read_verified, Admission},
+        refs::{read_verified, Admission, BritRefManager, Lookup},
     },
     engine::{cid::BritCid, content_node::ContentNode, signing::AgentKey},
 };
@@ -230,6 +230,12 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
     assert_eq!(line.lines().count(), 1, "JSON output fits on one line");
     let receipt: Value = serde_json::from_str(&line)?;
     let stored = git(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
+    let wire: Value = serde_json::from_str(&stored)?;
+    assert_eq!(wire["epoch"], 3, "put writes epoch 3");
+    assert_eq!(
+        wire["body"]["commit"], receipt["commit"],
+        "the receipt names the signed commit"
+    );
     let note = verified_build(stored.as_bytes(), STEP);
     let body = note.body();
     let cid = note.compute_cid()?.to_string();
@@ -249,6 +255,7 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
     assert!(out.status.success(), "get succeeds: {}", stderr(&out));
     let attestation: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(attestation["cid"], receipt["cid"], "get identifies the note put wrote");
+    assert_eq!(attestation["commit"], commit_id, "get exposes the signed commit");
 
     let (rows, err) = find(repo, STEP, "closure-1");
     assert!(err.is_empty(), "find emits no diagnostic: {err}");
@@ -257,6 +264,54 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
         [serde_json::json!({"commit": commit_id, "attestation": attestation})],
         "find identifies the same commit and attestation as get"
     );
+    Ok(())
+}
+
+#[test]
+fn copied_build_note_is_misplaced_only_when_it_signs_the_commit() -> gix_testtools::TestResult {
+    let tmp = repo();
+    let repo = tmp.path();
+    let source = git(repo, &["rev-parse", "HEAD"]);
+    let target = commit(repo, "same input closure");
+    let refs = BritRefManager::new(repo)?;
+    put_build(repo, STEP, "closure-1", true, &source);
+    git(repo, &["notes", "--ref", STEP_REF, "copy", &source, &target]);
+    let misplaced = refs.get_build_ref(STEP, &target)?;
+    assert!(
+        matches!(misplaced, Lookup::MisplacedAttestation { ref at, ref reason }
+            if at == &target && reason.signed_commit == source),
+        "the copied signed note is misplaced: {misplaced:?}"
+    );
+
+    let out = brit(repo, &["build", "get", "--step", STEP, "--commit", &target]);
+    assert!(
+        out.status.success() && out.stdout.is_empty(),
+        "get returns no attestation"
+    );
+    let expected = format!("misplaced-attestation: {target} signed commit {source}");
+    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
+    let (rows, err) = find(repo, STEP, "closure-1");
+    assert_eq!(rows.len(), 1, "only the original attachment is returned");
+    assert_eq!(rows[0]["commit"], source);
+    assert_eq!(err.trim(), expected);
+
+    let old = include_bytes!("fixtures/epoch2-orchestrator-note.json");
+    let old_wire: Value = serde_json::from_slice(old)?;
+    let old_step = "gate:orchestrator";
+    let old_ref = "refs/notes/brit/build/gate%3Aorchestrator";
+    write_note_bytes(repo, old_ref, &source, old);
+    git(repo, &["notes", "--ref", old_ref, "copy", &source, &target]);
+    let out = brit(repo, &["build", "get", "--step", old_step, "--commit", &target]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", stderr(&out));
+    let old_view: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(old_view["epoch"], 2, "the copied epoch-2 note still verifies");
+    assert!(old_view.get("commit").is_none(), "an epoch-2 body names no commit");
+    let inputs = old_wire["body"]["inputsHash"]
+        .as_str()
+        .expect("fixture records its inputs");
+    let (rows, err) = find(repo, old_step, inputs);
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(rows.len(), 2, "both locations of the epoch-2 note verify");
     Ok(())
 }
 
@@ -307,7 +362,7 @@ fn find_drops_a_note_whose_success_was_flipped() {
     let red = commit(tmp.path(), "red");
     put_build(tmp.path(), STEP, "closure-1", false, &red);
     let mut v = note(tmp.path(), STEP_REF, &red);
-    assert_eq!(v["epoch"], 2, "a new note is written in the envelope format");
+    assert_eq!(v["epoch"], 3, "a new build note is written in the epoch-3 envelope");
     body_mut(&mut v)["success"] = Value::Bool(true);
     write_note(tmp.path(), STEP_REF, &red, &v);
 
@@ -428,11 +483,11 @@ fn find_rows_carry_the_envelope_view_of_a_new_note() {
     assert_eq!(
         stored_keys,
         ["body", "epoch", "key", "scheme", "sig"],
-        "stored in the @2 format"
+        "stored in the @3 format"
     );
     assert_eq!(
         (stored["epoch"].as_u64(), stored["scheme"].as_u64()),
-        (Some(2), Some(0))
+        (Some(3), Some(0))
     );
 
     let (rows, err) = find(tmp.path(), STEP, "closure-1");
@@ -448,6 +503,7 @@ fn find_rows_carry_the_envelope_view_of_a_new_note() {
             "buildDurationMs",
             "builtAt",
             "cid",
+            "commit",
             "epoch",
             "hardwareProfile",
             "inputsHash",
@@ -480,7 +536,7 @@ fn find_and_get_report_held_notes_apart_and_never_as_rows() {
     write_note(tmp.path(), STEP_REF, &s, &v);
     let e = commit(tmp.path(), "unknown epoch");
     let mut v = stored;
-    v["epoch"] = Value::from(3);
+    v["epoch"] = Value::from(4);
     write_note(tmp.path(), STEP_REF, &e, &v);
 
     let (rows, err) = find(tmp.path(), STEP, "closure-1");
@@ -495,7 +551,7 @@ fn find_and_get_report_held_notes_apart_and_never_as_rows() {
         "{err}"
     );
     assert!(
-        held.iter().any(|l| l.starts_with(&format!("held: {e} note epoch 3 "))),
+        held.iter().any(|l| l.starts_with(&format!("held: {e} note epoch 4 "))),
         "{err}"
     );
 

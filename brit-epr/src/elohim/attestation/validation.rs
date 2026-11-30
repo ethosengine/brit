@@ -90,6 +90,7 @@ pub struct ValidationBody {
 }
 
 impl NoteBody for ValidationBody {
+    type Next = Self;
     type Legacy = ValidationAttestationContentNode;
     const FORMAT: &'static str = "brit.validate@2";
     const DOMAIN: &'static [u8] = b"brit:validate@2:";
