@@ -59,12 +59,15 @@ impl AgentKey {
 
     /// Generate a new keypair and atomically publish its 32-byte seed.
     pub fn generate(key_path: &Path) -> Result<Self, AgentKeyError> {
-        let mut rng = rand::thread_rng();
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut seed)
+            .map_err(|err| AgentKeyError::Io(std::io::Error::other(err)))?;
+        let signing_key = SigningKey::from_bytes(&seed);
         if let Some(parent) = key_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(AgentKeyError::Io)?;
         }
-        let temp_path = create_temp_seed_file(key_path, &signing_key.to_bytes(), &mut rng)?;
+        let temp_path = create_temp_seed_file(key_path, &seed, &mut rand::thread_rng())?;
         match fs::hard_link(&temp_path, key_path) {
             Ok(()) => {
                 let sync_result = fsync_parent_dir(key_path);

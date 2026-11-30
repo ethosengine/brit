@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "brit-epr"
-version = "0.2.7"
+version = "0.2.8"
 description = "Elohim Protocol primitives (pillar trailers, dispatch trait, validation) for brit — an expansion of gitoxide with covenant semantics"
 repository = "https://github.com/ethosengine/brit"
 authors = ["Matthew Dowell <matthew@ethosengine.com>"]
@@ -41,7 +41,7 @@ elohim-address = { version = "0.1", registry = "elohim" }
 # The signature envelope (scheme + multikey + transcript v1) the `@2` note formats carry.
 elohim-epr = { version = "0.2", optional = true, registry = "elohim" }
 serde_bytes = { version = "0.11", optional = true }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 rand = "0.8"
 hex = "0.4"
 
