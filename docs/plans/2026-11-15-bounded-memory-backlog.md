@@ -251,6 +251,16 @@ Batch 2 closed the fallbacks that peer sessions ranked as the most frequent sour
 - [ ] The repository-guard wait for `worktree add` is Linux-only; other hosts still refuse at once.
 - [ ] Six `gitoxide-core` `organize` tests fail inside Codex's sandbox, because a `.git` directory under its `TMPDIR` makes fixtures look nested. They pass outside it. The tests should not depend on what lies above `TMPDIR`.
 
+## Pin moves (shem 2026-11-29)
+
+Each time a landing moves the `elohim/brit` gitlink, every lane pays these Git fallbacks. Three sessions hit them on the 0.3.15 pin. A pin move is where brit-as-daily-driver leaks most, so rank these together.
+
+- [ ] `brit rebase origin/dev` refuses and changes nothing when the rebase changes a gitlink: "gitlink elohim/brit is changed by this rebase; affected gitlinks are unsupported by brit rebase … git rebase is the fallback" (two sessions).
+- [ ] `brit switch <branch>` refuses when a gitlink differs between the two branches (one session).
+- [ ] `brit submodule update --init elohim/brit` cannot fetch a pin reachable only by tag ("upload-pack: not our ref"). Every fresh worktree needs `brit fetch <url> refs/tags/brit-vX:refs/tags/brit-vX` inside the submodule, then a detached checkout by Git. Fetch the pinned commit by id, or the tags that contain it, before giving up.
+- [ ] No detached checkout of a commit in an existing checkout: `worktree add --detach` and `clone --revision` detach, but `switch` has no `--detach <rev>`, so the step above finishes in Git.
+- [ ] Staging a gitlink refuses with "Selected nested repositories and submodules require Git" on 0.3.4; `add --gitlink` (0.3.5) is the cure, so this is pin lag, not a gap.
+
 ## Usage feedback across commands
 
 - [ ] `Tests pass` can report success after a hosted macOS matrix member is cancelled without acquiring a runner (CI 44117076422 and 44117418305, attempt 2); expose that missing coverage while distinguishing provider capacity from code/test failures.
