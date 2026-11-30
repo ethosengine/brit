@@ -261,6 +261,11 @@ Each time a landing moves the `elohim/brit` gitlink, every lane pays these Git f
 - [ ] No detached checkout of a commit in an existing checkout: `worktree add --detach` and `clone --revision` detach, but `switch` has no `--detach <rev>`, so the step above finishes in Git.
 - [ ] Staging a gitlink refuses with "Selected nested repositories and submodules require Git" on 0.3.4; `add --gitlink` (0.3.5) is the cure, so this is pin lag, not a gap.
 
+## Feedback contract (shem 2026-11-29)
+
+- [ ] Target 0.3.17: brit's CI checks `brit feedback claims --json` against the frozen SDK schema `elohim/sdk/schemas/v1/manifest/producer-declaration.schema.json` (sha256 `34ddd66772b23c7f74a25aad0f69a8a0d336e182b6b2938dd4cfdf7cabc733e6`, elohim commit `6dc3c80d`). Vendor it byte-for-byte with its hash pinned in a test, and change it only when the SDK changes it. Write a cure entry only for a real fix; none is known among the 72 claims as of 0.3.16.
+- [ ] `brit --version` reads `brit <CARGO_PKG_VERSION>`, then `source HEAD: <40-hex>`, `source state: …`, `frontend presets: …`. No test pins that layout (`cli_surface.rs` checks only that the fields are contained in the output). A local build between releases prints the last bumped version, so the version line alone does not name a release, and `source state` is the same constant in every build. Pin the layout in a test, and say in the release notes that a release is named by its archive's `binary_sha256` (BUILD-INFO.txt), with the version and source HEAD as labels.
+
 ## Usage feedback across commands
 
 - [ ] `Tests pass` can report success after a hosted macOS matrix member is cancelled without acquiring a runner (CI 44117076422 and 44117418305, attempt 2); expose that missing coverage while distinguishing provider capacity from code/test failures.
