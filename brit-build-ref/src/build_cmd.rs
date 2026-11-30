@@ -139,11 +139,6 @@ pub fn put(
         });
         Ok((note, (cid, receipt)))
     })?;
-    if matches!(epoch, BuildEpoch::Two) {
-        eprintln!(
-            "brit build put: writing brit.build@2 by request (--epoch 2 / BRIT_BUILD_EPOCH=2); this opt-down is temporary and will be removed in a later release"
-        );
-    }
     if let Some(receipt) = receipt {
         brit_epr::outln!("{receipt}")?;
     } else {

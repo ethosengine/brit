@@ -165,9 +165,14 @@ Every `put` command:
 
 `build put --json` prints one compact JSON line with `cid`, `agentId`, `builtAt`,
 `step`, and `commit`. The `commit` field is the full ID of the commit receiving
-the note and matches the ID in the epoch 3 signed body.
+the note. For epoch 3, it matches the ID in the signed body.
 
-By default, new build notes use the `brit.build@3` JSON envelope with `epoch: 3`, the Ed25519
+Brit 0.3.16 defaults to `brit.build@2`, with the same wire format and bare CID output as
+0.3.15. Use `build put --epoch 3` or `BRIT_BUILD_EPOCH=3` to opt in to epoch 3. The flag takes
+precedence over the environment. Once the consumer confirms every reader supports epoch 3,
+a later release will make it the default. The following release will remove epoch 2 writing.
+
+The `brit.build@3` JSON envelope has `epoch: 3`, the Ed25519
 `scheme: 0`, multikey bytes in `key`, signature bytes in `sig`, and the signed
 `body`. The body has the `brit.build@2` fields plus the camelCase field `commit`,
 the full hexadecimal Git object ID in the repository's hash format.
@@ -176,8 +181,9 @@ the big-endian 16-bit domain length, the domain (`brit:build@3:`), the big-endia
 16-bit epoch, scheme and key length, the multikey bytes, and the canonical
 DAG-CBOR body.
 
-Use `build put --epoch 2` or `BRIT_BUILD_EPOCH=2` temporarily to write `brit.build@2` while upgrading readers, then drop the opt-down to resume writing epoch 3.
-`build put` refuses to replace a higher-epoch note on the same step and commit. Writers older than 0.3.16 still overwrite unconditionally.
+`build put` refuses to replace a higher-epoch note on the same step and commit. It exits
+with status 3, reports the refusal on stderr, and leaves stdout empty in both bare and
+JSON modes. Writers older than 0.3.16 still overwrite unconditionally.
 
 `build get` includes `cid` in the verified attestation object. `build find` returns
 an array of `{commit, attestation}` rows and includes the same `cid` inside each
@@ -185,7 +191,9 @@ an array of `{commit, attestation}` rows and includes the same `cid` inside each
 For epoch 3, the attestation view also includes the signed `commit`. After signature
 verification both reads require it to match the note's Git attachment. When it
 differs, the commands exclude the attestation and report `misplaced-attestation:`
-on stderr with both commit IDs. Epoch 1 and 2 notes continue to verify using
+on stderr with both commit IDs. This protection applies only to epoch 3 notes, starting
+with the notes a writer creates after opting in. Readers older than 0.3.16 hold epoch 3
+notes as unsupported. Epoch 1 and 2 notes continue to verify using
 their original formats, which do not carry a signed commit.
 
 ## AppSchema Registration

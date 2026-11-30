@@ -1,25 +1,27 @@
 # Brit 0.3.16
 
-Brit 0.3.16 signs the commit a build attestation is for, and moves brit's own signing off the
+Brit 0.3.16 can sign the commit a build attestation is for and moves brit's own signing off the
 curve25519-dalek release named in RUSTSEC-2026-0620.
 
 ## What 0.3.16 contains
 
-- **`brit.build@3`: the attested commit is signed.** A `brit.build@2` body did not carry its commit,
-  so a valid attestation copied onto another commit with the same inputs still verified there.
-  `build put` now writes epoch 3 by default, whose signed body carries the full commit id. A verified read
+- **`build put` defaults to epoch 2.** The default writes the same `brit.build@2` format as
+  0.3.15 and prints the bare CID line. Use `build put --epoch 3` or `BRIT_BUILD_EPOCH=3` to
+  write `brit.build@3`. The flag takes precedence over the environment. Once the consumer
+  confirms every reader supports epoch 3, a later release will make it the default. The
+  following release will remove epoch 2 writing.
+- **`brit.build@3` signs the attested commit.** Its signed body carries the full commit ID. A verified read
   (`build get`, `build find`, and the reuse scans) compares that commit with the commit the note
   is attached to, and refuses a mismatch as a misplaced attestation: `build get` and `build find`
   print `misplaced-attestation: <attached> signed commit <signed>` on stderr and return no row
-  for it. `brit.build@2` and older notes verify exactly as before.
+  for it. Re-placement protection applies only to epoch 3 notes, starting with the notes a
+  writer creates after opting in. `brit.build@2` and older notes verify exactly as before.
 - **A reader older than 0.3.16 holds a `brit.build@3` note.** It neither verifies nor refuses it:
   `build get` prints its miss line and `held: <commit> note epoch 3 is not implemented by this
   reader`, and `build find` omits the note. Update every reader before relying on @3 notes.
-- **Temporary epoch 2 opt-down.** Set `build put --epoch 2` or `BRIT_BUILD_EPOCH=2` on writers
-  while upgrading every reader to 0.3.16. Then drop the opt-down on writers to resume writing
-  epoch 3, the default. The opt-down will be removed in a later release.
 - **Build writers preserve newer notes.** `build put` refuses to replace a note with a higher
-  epoch on the same step and commit. Releases before 0.3.16 still overwrite unconditionally,
+  epoch on the same step and commit. It exits with status 3, prints the refusal on stderr,
+  and leaves stdout empty in both bare and JSON modes. Releases before 0.3.16 still overwrite unconditionally,
   so older writer sessions can still downgrade an existing note.
 - **ed25519-dalek 3.** brit-epr signs and verifies with ed25519-dalek 3.0.0 on curve25519-dalek
   5.1.0. brit-epr sets a curve25519-dalek floor of 5.1 so downstream builds also exclude 5.0.0.

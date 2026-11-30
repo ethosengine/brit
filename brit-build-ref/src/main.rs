@@ -151,6 +151,9 @@ enum BuildEpoch {
 #[derive(Subcommand)]
 enum BuildCmd {
     /// Record a build attestation.
+    #[command(
+        after_help = "Exit status:\n  0  Note written\n  3  A newer-epoch note stands at this commit and nothing was written\n  2  Usage error\n  1  Any other failure"
+    )]
     Put {
         /// Pipeline step name.
         #[arg(long)]
@@ -189,8 +192,11 @@ enum BuildCmd {
         /// Git commit revision.
         #[arg(long, default_value = "HEAD")]
         commit: String,
-        /// Build note epoch (default: 3). Epoch 2 lets readers upgrade before writers and will be removed in a later release.
-        #[arg(long, value_enum, default_value = "3", env = "BRIT_BUILD_EPOCH")]
+        /// Build note epoch. This release defaults to 2. Use `--epoch 3` or `BRIT_BUILD_EPOCH=3`
+        /// to write brit.build@3, which signs the commit. Readers refuse an epoch-3 note attached
+        /// to a different commit. The default will become 3 in a later release, with epoch 2
+        /// writing removed in the release after that.
+        #[arg(long, value_enum, default_value = "2", env = "BRIT_BUILD_EPOCH")]
         epoch: BuildEpoch,
         /// Print one JSON line with the CID, signer, build time, step, and full commit ID.
         #[arg(long)]
@@ -321,7 +327,7 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             if let Some(refusal @ RefError::NewerEpochPresent { .. }) = error.downcast_ref::<RefError>() {
                 brit_epr::diagnostic::emit(format_args!("brit build put: {refusal}"));
-                return std::process::ExitCode::FAILURE;
+                return std::process::ExitCode::from(3);
             }
             if let Some(code) = brit_epr::diagnostic::exit_for(error.as_ref(), read_only) {
                 return code;

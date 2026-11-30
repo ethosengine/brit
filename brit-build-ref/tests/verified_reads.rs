@@ -24,7 +24,6 @@ use serde_json::Value;
 
 const STEP: &str = "gate:elohim-storage";
 const STEP_REF: &str = "refs/notes/brit/build/gate%3Aelohim-storage";
-const EPOCH_2_WARNING: &str = "brit build put: writing brit.build@2 by request (--epoch 2 / BRIT_BUILD_EPOCH=2); this opt-down is temporary and will be removed in a later release\n";
 
 fn bin() -> PathBuf {
     std::env::var_os("BRIT_BUILD_REF_BIN")
@@ -219,10 +218,19 @@ fn verified_build(bytes: &[u8], step: &str) -> BuildNote {
 }
 
 #[test]
-fn build_put_bare_prints_the_verified_notes_cid() -> gix_testtools::TestResult {
+fn build_put_defaults_to_epoch_two_and_prints_only_the_verified_notes_cid() -> gix_testtools::TestResult {
     let tmp = repo();
     let out = put_build_output(tmp.path(), STEP, "closure-1", true, "HEAD", &[]);
     let stored = git(tmp.path(), &["notes", "--ref", STEP_REF, "show", "HEAD"]);
+    let wire: Value = serde_json::from_str(&stored)?;
+    assert_eq!(wire["epoch"], 2, "the default writes the epoch-2 envelope");
+    assert!(wire.get("commit").is_none(), "the envelope omits commit");
+    assert!(wire["body"].get("commit").is_none(), "the epoch-2 body omits commit");
+    assert!(
+        out.stderr.is_empty(),
+        "default put is silent on stderr: {}",
+        stderr(&out)
+    );
     let cid = verified_build(stored.as_bytes(), STEP).compute_cid()?;
     assert_eq!(
         stdout(&out),
@@ -238,7 +246,12 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
     let repo = tmp.path();
     let commit_id = git(repo, &["rev-parse", "HEAD"]);
     commit(repo, "advance HEAD");
-    let out = put_build_output(repo, STEP, "closure-1", true, "HEAD~1", &["--json"]);
+    let out = put_build_output(repo, STEP, "closure-1", true, "HEAD~1", &["--epoch", "3", "--json"]);
+    assert!(
+        out.stderr.is_empty(),
+        "epoch-3 put is silent on stderr: {}",
+        stderr(&out)
+    );
     let line = stdout(&out);
     assert!(line.ends_with('\n'), "JSON output is newline terminated");
     assert_eq!(line.lines().count(), 1, "JSON output fits on one line");
@@ -246,10 +259,7 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
     let stored = git(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
     let wire: Value = serde_json::from_str(&stored)?;
     assert_eq!(wire["epoch"], 3, "put writes epoch 3");
-    assert_eq!(
-        wire["body"]["commit"], commit_id,
-        "the default epoch signs the full commit ID"
-    );
+    assert_eq!(wire["body"]["commit"], commit_id, "epoch 3 signs the full commit ID");
     let note = verified_build(stored.as_bytes(), STEP);
     let body = note.body();
     let cid = note.compute_cid()?.to_string();
@@ -290,11 +300,15 @@ fn build_put_epoch_two_preserves_the_wire_and_output_contracts() -> gix_testtool
     let out = put_build_output(repo, STEP, "closure-1", true, "HEAD~1", &["--epoch", "2"]);
     let stored = git(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
     let wire: Value = serde_json::from_str(&stored)?;
-    assert_eq!(wire["epoch"], 2, "the opt-down writes the epoch-2 envelope");
+    assert_eq!(wire["epoch"], 2, "the flag selects the epoch-2 envelope");
     assert!(wire["body"].get("commit").is_none(), "the epoch-2 body omits commit");
     let cid = verified_build(stored.as_bytes(), STEP).compute_cid()?.to_string();
     assert_eq!(stdout(&out), format!("{cid}\n"), "bare put prints exactly the CID line");
-    assert_eq!(stderr(&out), EPOCH_2_WARNING, "put warns once about the opt-down");
+    assert!(
+        out.stderr.is_empty(),
+        "epoch-2 put is silent on stderr: {}",
+        stderr(&out)
+    );
 
     let out = brit(repo, &["build", "get", "--step", STEP, "--commit", &commit_id]);
     assert!(out.status.success() && out.stderr.is_empty(), "get: {}", stderr(&out));
@@ -328,7 +342,11 @@ fn build_put_epoch_two_preserves_the_wire_and_output_contracts() -> gix_testtool
         }),
         "the epoch-2 JSON receipt still contains all five fields and the resolved commit ID"
     );
-    assert_eq!(stderr(&out), EPOCH_2_WARNING, "JSON mode keeps the warning on stderr");
+    assert!(
+        out.stderr.is_empty(),
+        "epoch-2 JSON put is silent on stderr: {}",
+        stderr(&out)
+    );
     Ok(())
 }
 
@@ -337,7 +355,7 @@ fn build_put_refuses_to_replace_a_newer_epoch() -> gix_testtools::TestResult {
     let tmp = repo();
     let repo = tmp.path();
     let commit_id = git(repo, &["rev-parse", "HEAD"]);
-    put_build(repo, STEP, "original", true, &commit_id);
+    put_build_output(repo, STEP, "original", true, &commit_id, &["--epoch", "3"]);
     let raw_note = || git_bytes(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
     let before = raw_note();
     let objects = git(repo, &["count-objects"]);
@@ -345,22 +363,17 @@ fn build_put_refuses_to_replace_a_newer_epoch() -> gix_testtools::TestResult {
     let mut stored_before = store.list()?;
     stored_before.sort_unstable();
 
-    let out = run_build_put(
-        &mut brit_command(repo),
-        STEP,
-        "replacement",
-        false,
-        "HEAD",
-        &["--epoch", "2"],
-    );
-    assert_eq!(out.status.code(), Some(1), "downgrade fails: {}", stderr(&out));
-    assert!(out.stdout.is_empty(), "a refused put prints no receipt");
-    assert_eq!(
-        stderr(&out),
-        format!("brit build put: refusing to replace a brit.build@3 note on {commit_id} with brit.build@2; the existing note is newer\n"),
-        "the refusal is the only diagnostic"
-    );
-    assert_eq!(raw_note(), before, "the raw note bytes are unchanged");
+    for flags in [&[][..], &["--json"][..]] {
+        let out = run_build_put(&mut brit_command(repo), STEP, "replacement", false, "HEAD", flags);
+        assert_eq!(out.status.code(), Some(3), "downgrade {flags:?}: {}", stderr(&out));
+        assert!(out.stdout.is_empty(), "a refused put {flags:?} prints no receipt");
+        assert_eq!(
+            stderr(&out),
+            format!("brit build put: refusing to replace a brit.build@3 note on {commit_id} with brit.build@2; the existing note is newer\n"),
+            "the refusal is the only diagnostic in {flags:?} mode"
+        );
+        assert_eq!(raw_note(), before, "the raw note bytes are unchanged after {flags:?}");
+    }
     assert_eq!(git(repo, &["count-objects"]), objects, "refusal creates no Git objects");
     let mut stored_after = store.list()?;
     stored_after.sort_unstable();
@@ -376,24 +389,40 @@ fn build_put_refuses_to_replace_a_newer_epoch() -> gix_testtools::TestResult {
 }
 
 #[test]
-fn build_put_allows_equal_epochs_and_upgrades() {
+fn build_put_allows_equal_epochs_and_upgrades_with_different_signers() -> gix_testtools::TestResult {
     let tmp = repo();
     let repo = tmp.path();
+    let key_path = repo.join(".git/brit/agent-key");
+    let mut previous_signer = None;
     for (epoch, inputs) in [(2, "first @2"), (2, "second @2"), (3, "upgrade"), (3, "second @3")] {
-        put_build_output(repo, STEP, inputs, true, "HEAD", &["--epoch", &epoch.to_string()]);
-        let stored = note(repo, STEP_REF, "HEAD");
-        assert_eq!(stored["epoch"], epoch, "put stores the requested epoch");
-        assert_eq!(stored["body"]["inputsHash"], inputs, "put stores the replacement");
+        let key = AgentKey::generate(&key_path)?;
+        let signer = key.agent_id();
+        assert_ne!(
+            previous_signer.as_ref(),
+            Some(&signer),
+            "each writer uses a different key"
+        );
+        let out = put_build_output(repo, STEP, inputs, true, "HEAD", &["--epoch", &epoch.to_string()]);
+        assert_eq!(out.status.code(), Some(0), "the write by a new signer succeeds");
+        let stored = git(repo, &["notes", "--ref", STEP_REF, "show", "HEAD"]);
+        let wire: Value = serde_json::from_str(&stored)?;
+        assert_eq!(wire["epoch"], epoch, "put stores the requested epoch");
+        let note = verified_build(stored.as_bytes(), STEP);
+        assert_eq!(note.body().agent_id, signer, "the new signer's note stands");
+        assert_eq!(note.body().inputs_hash, inputs, "put stores the replacement");
+        previous_signer = Some(signer);
+        std::fs::remove_file(&key_path)?;
     }
+    Ok(())
 }
 
 #[test]
 fn build_put_epoch_flag_overrides_the_environment() {
     let tmp = repo();
     let repo = tmp.path();
-    for (flags, epoch, warning) in [(&[][..], 2, EPOCH_2_WARNING), (&["--epoch", "3"][..], 3, "")] {
+    for (flags, epoch) in [(&["--epoch", "2"][..], 2), (&[][..], 3)] {
         let out = run_build_put(
-            brit_command(repo).env("BRIT_BUILD_EPOCH", "2"),
+            brit_command(repo).env("BRIT_BUILD_EPOCH", "3"),
             STEP,
             "closure-1",
             true,
@@ -404,10 +433,39 @@ fn build_put_epoch_flag_overrides_the_environment() {
         assert_eq!(
             note(repo, STEP_REF, "HEAD")["epoch"],
             epoch,
-            "the flag takes precedence over the environment"
+            "the environment selects epoch 3 unless overridden by the flag"
         );
-        assert_eq!(stderr(&out), warning, "the warning follows the selected epoch");
+        assert!(
+            out.stderr.is_empty(),
+            "put {flags:?} is silent on stderr: {}",
+            stderr(&out)
+        );
     }
+}
+
+#[test]
+fn build_put_help_documents_exit_statuses() {
+    let tmp = repo();
+    let out = brit(tmp.path(), &["build", "put", "--help"]);
+    assert_eq!(out.status.code(), Some(0), "help succeeds: {}", stderr(&out));
+    let help = stdout(&out);
+    for line in [
+        "Exit status:",
+        "0  Note written",
+        "3  A newer-epoch note stands at this commit and nothing was written",
+        "2  Usage error",
+        "1  Any other failure",
+    ] {
+        assert!(help.contains(line), "build put help includes {line:?}");
+    }
+}
+
+#[test]
+fn build_put_reports_other_failures_with_exit_one() {
+    let tmp = repo();
+    let out = run_build_put(&mut brit_command(tmp.path()), STEP, "closure-1", true, "missing", &[]);
+    assert_eq!(out.status.code(), Some(1), "unresolvable commit: {}", stderr(&out));
+    assert!(out.stdout.is_empty(), "a failed put prints no receipt");
 }
 
 #[test]
@@ -447,7 +505,7 @@ fn copied_build_note_is_misplaced_only_when_it_signs_the_commit() -> gix_testtoo
     let source = git(repo, &["rev-parse", "HEAD"]);
     let target = commit(repo, "same input closure");
     let refs = BritRefManager::new(repo)?;
-    put_build(repo, STEP, "closure-1", true, &source);
+    put_build_output(repo, STEP, "closure-1", true, &source, &["--epoch", "3"]);
     git(repo, &["notes", "--ref", STEP_REF, "copy", &source, &target]);
     let misplaced = refs.get_build_ref(STEP, &target)?;
     assert!(
@@ -535,7 +593,7 @@ fn find_drops_a_note_whose_success_was_flipped() {
     let red = commit(tmp.path(), "red");
     put_build(tmp.path(), STEP, "closure-1", false, &red);
     let mut v = note(tmp.path(), STEP_REF, &red);
-    assert_eq!(v["epoch"], 3, "a new build note is written in the epoch-3 envelope");
+    assert_eq!(v["epoch"], 2, "the default writes the epoch-2 envelope");
     body_mut(&mut v)["success"] = Value::Bool(true);
     write_note(tmp.path(), STEP_REF, &red, &v);
 
@@ -644,7 +702,7 @@ fn find_returns_a_foreign_key_note_under_its_own_agent_id_and_no_standing() {
 fn find_rows_carry_the_envelope_view_of_a_new_note() {
     let tmp = repo();
     let c = commit(tmp.path(), "c");
-    put_build(tmp.path(), STEP, "closure-1", true, &c);
+    put_build_output(tmp.path(), STEP, "closure-1", true, &c, &["--epoch", "3"]);
     let stored = note(tmp.path(), STEP_REF, &c);
     let mut stored_keys: Vec<&str> = stored
         .as_object()
