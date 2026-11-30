@@ -1,0 +1,33 @@
+# Brit 0.3.16
+
+Brit 0.3.16 signs the commit a build attestation is for, and moves brit's own signing off the
+curve25519-dalek release named in RUSTSEC-2026-0620.
+
+## What 0.3.16 contains
+
+- **`brit.build@3`: the attested commit is signed.** A `brit.build@2` body did not carry its commit,
+  so a valid attestation copied onto another commit with the same inputs still verified there.
+  `build put` now writes epoch 3, whose signed body carries the full commit id. A verified read
+  (`build get`, `build find`, and the reuse scans) compares that commit with the commit the note
+  is attached to, and refuses a mismatch as a misplaced attestation: `build get` and `build find`
+  print `misplaced-attestation: <attached> signed commit <signed>` on stderr and return no row
+  for it. `brit.build@2` and older notes verify exactly as before.
+- **A reader older than 0.3.16 holds a `brit.build@3` note.** It neither verifies nor refuses it:
+  `build get` prints its miss line and `held: <commit> note epoch 3 is not implemented by this
+  reader`, and `build find` omits the note. Update every reader before relying on @3 notes.
+- **ed25519-dalek 3.** brit-epr signs and verifies with ed25519-dalek 3.0.0 on curve25519-dalek
+  5.1.0. Signatures are byte-identical: the RFC 8032 vector, fixed-seed vectors, frozen @2 notes
+  and a real CI note recorded on ed25519-dalek 2 pass unedited. Key files and strict
+  verification are unchanged. The lock still carries curve25519-dalek 4.1.3 through
+  `elohim-epr` 0.2.0, so the advisory stays open until an `elohim-epr` release on
+  ed25519-dalek 3 is taken.
+
+## Allocated versions
+
+| Crate | 0.3.15 release | 0.3.16 release |
+| --- | --- | --- |
+| `brit-cli` | 0.3.15 | 0.3.16 |
+| `brit-epr` | 0.2.7 | 0.2.8 |
+| `brit-build-ref` | 0.1.15 | 0.1.16 |
+
+Each crate in the table declares `rust-version = "1.100"`.
