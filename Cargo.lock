@@ -509,6 +509,7 @@ version = "0.2.8"
 dependencies = [
  "blake3",
  "cid",
+ "curve25519-dalek 5.1.0",
  "ed25519-dalek 3.0.0",
  "elohim-address",
  "elohim-epr",

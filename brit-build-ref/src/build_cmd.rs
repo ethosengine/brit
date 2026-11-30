@@ -14,6 +14,8 @@ use brit_epr::{
     engine::{content_node::ContentNode, object_store::LocalObjectStore, signing::AgentKey},
 };
 
+use crate::BuildEpoch;
+
 /// Where the manifest CID comes from: given, or derived from the manifest file's bytes.
 pub enum ManifestSource {
     Cid(String),
@@ -56,6 +58,7 @@ pub fn put(
     hardware: &str,
     duration_ms: u64,
     commit: &str,
+    epoch: BuildEpoch,
     json: bool,
 ) -> anyhow::Result<()> {
     let git_dir = crate::git_dir::common_git_dir(repo)?;
@@ -96,33 +99,45 @@ pub fn put(
 
     let built_at = chrono::Utc::now().to_rfc3339();
 
-    let note = EnvelopeNote::sign(
-        BuildBodyV3 {
-            commit: commit_id.clone(),
-            manifest_cid,
-            step_name: step.to_string(),
-            inputs_hash: inputs_hash.to_string(),
-            output_cid,
-            agent_id: agent_key.agent_id(),
-            hardware_profile,
-            build_duration_ms: duration_ms,
-            built_at,
-            success,
-        },
-        &agent_key,
-    )?;
+    let body = BuildBodyV3 {
+        commit: commit_id.clone(),
+        manifest_cid,
+        step_name: step.to_string(),
+        inputs_hash: inputs_hash.to_string(),
+        output_cid,
+        agent_id: agent_key.agent_id(),
+        hardware_profile,
+        build_duration_ms: duration_ms,
+        built_at,
+        success,
+    };
+    let (cid, note) = match epoch {
+        BuildEpoch::Two => {
+            let note = EnvelopeNote::sign(body.into(), &agent_key)?;
+            (store.put(&note)?, BuildNote::Envelope(note))
+        }
+        BuildEpoch::Three => {
+            let note = EnvelopeNote::sign(body, &agent_key)?;
+            (store.put(&note)?, BuildNote::Next(note))
+        }
+    };
 
-    let cid = store.put(&note)?;
     let receipt = json.then(|| {
+        let body = note.body();
         serde_json::json!({
             "cid": cid.to_string(),
-            "agentId": note.body.agent_id,
-            "builtAt": note.body.built_at,
-            "step": note.body.step_name,
-            "commit": note.body.commit,
+            "agentId": body.agent_id,
+            "builtAt": body.built_at,
+            "step": body.step_name,
+            "commit": commit_id,
         })
     });
-    refs.put_build_ref(step, &commit_id, BuildNote::Next(note))?;
+    refs.put_build_ref(step, &commit_id, note)?;
+    if matches!(epoch, BuildEpoch::Two) {
+        eprintln!(
+            "brit build put: writing brit.build@2 by request (--epoch 2 / BRIT_BUILD_EPOCH=2); this opt-down is temporary and will be removed in a later release"
+        );
+    }
     if let Some(receipt) = receipt {
         brit_epr::outln!("{receipt}")?;
     } else {

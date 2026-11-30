@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use brit_epr::elohim::attestation::covenant::CovenantClauseKind;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 mod build_cmd;
 mod covenant_cmd;
@@ -140,6 +140,14 @@ enum MetaCmd {
 
 // ─── Build subcommands ────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, ValueEnum)]
+enum BuildEpoch {
+    #[value(name = "2")]
+    Two,
+    #[value(name = "3")]
+    Three,
+}
+
 #[derive(Subcommand)]
 enum BuildCmd {
     /// Record a build attestation.
@@ -181,6 +189,9 @@ enum BuildCmd {
         /// Git commit revision.
         #[arg(long, default_value = "HEAD")]
         commit: String,
+        /// Build note epoch (default: 3). Epoch 2 lets readers upgrade before writers and will be removed in a later release.
+        #[arg(long, value_enum, default_value = "3", env = "BRIT_BUILD_EPOCH")]
+        epoch: BuildEpoch,
         /// Print one JSON line with the CID, signer, build time, step, and full commit ID.
         #[arg(long)]
         json: bool,
@@ -334,6 +345,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 hardware,
                 duration_ms,
                 commit,
+                epoch,
                 json,
             } => {
                 let manifest = match (manifest, manifest_path) {
@@ -356,6 +368,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     &hardware,
                     duration_ms,
                     &commit,
+                    epoch,
                     json,
                 )
             }

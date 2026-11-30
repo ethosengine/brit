@@ -42,6 +42,8 @@ elohim-address = { version = "0.1", registry = "elohim" }
 elohim-epr = { version = "0.2", optional = true, registry = "elohim" }
 serde_bytes = { version = "0.11", optional = true }
 ed25519-dalek = "3"
+# Version floor only, to rule out releases affected by RUSTSEC-2026-0620 on the 5.x path.
+curve25519-dalek = { version = "5.1", default-features = false }
 rand = "0.8"
 hex = "0.4"
 
@@ -76,4 +78,5 @@ required-features = ["elohim-protocol"]
 
 [package.metadata.cargo-machete]
 # `serde_bytes` is used only through `#[serde(with = "serde_bytes")]` on the @2 envelope
-ignored = ["serde_bytes"]
+# `curve25519-dalek` is a version floor for `ed25519-dalek`.
+ignored = ["serde_bytes", "curve25519-dalek"]

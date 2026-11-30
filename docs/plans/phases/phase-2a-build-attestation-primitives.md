@@ -165,9 +165,9 @@ Every `put` command:
 
 `build put --json` prints one compact JSON line with `cid`, `agentId`, `builtAt`,
 `step`, and `commit`. The `commit` field is the full ID of the commit receiving
-the note and matches the ID in the signed body.
+the note and matches the ID in the epoch 3 signed body.
 
-New build notes use the `brit.build@3` JSON envelope with `epoch: 3`, the Ed25519
+By default, new build notes use the `brit.build@3` JSON envelope with `epoch: 3`, the Ed25519
 `scheme: 0`, multikey bytes in `key`, signature bytes in `sig`, and the signed
 `body`. The body has the `brit.build@2` fields plus the camelCase field `commit`,
 the full hexadecimal Git object ID in the repository's hash format.
@@ -175,6 +175,8 @@ The signature transcript is unchanged in layout from epoch 2. In order it carrie
 the big-endian 16-bit domain length, the domain (`brit:build@3:`), the big-endian
 16-bit epoch, scheme and key length, the multikey bytes, and the canonical
 DAG-CBOR body.
+
+Use `build put --epoch 2` or `BRIT_BUILD_EPOCH=2` temporarily to write `brit.build@2` while upgrading readers, then drop the opt-down to resume writing epoch 3.
 
 `build get` includes `cid` in the verified attestation object. `build find` returns
 an array of `{commit, attestation}` rows and includes the same `cid` inside each

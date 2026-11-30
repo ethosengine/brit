@@ -7,7 +7,7 @@ curve25519-dalek release named in RUSTSEC-2026-0620.
 
 - **`brit.build@3`: the attested commit is signed.** A `brit.build@2` body did not carry its commit,
   so a valid attestation copied onto another commit with the same inputs still verified there.
-  `build put` now writes epoch 3, whose signed body carries the full commit id. A verified read
+  `build put` now writes epoch 3 by default, whose signed body carries the full commit id. A verified read
   (`build get`, `build find`, and the reuse scans) compares that commit with the commit the note
   is attached to, and refuses a mismatch as a misplaced attestation: `build get` and `build find`
   print `misplaced-attestation: <attached> signed commit <signed>` on stderr and return no row
@@ -15,8 +15,12 @@ curve25519-dalek release named in RUSTSEC-2026-0620.
 - **A reader older than 0.3.16 holds a `brit.build@3` note.** It neither verifies nor refuses it:
   `build get` prints its miss line and `held: <commit> note epoch 3 is not implemented by this
   reader`, and `build find` omits the note. Update every reader before relying on @3 notes.
+- **Temporary epoch 2 opt-down.** Set `build put --epoch 2` or `BRIT_BUILD_EPOCH=2` on writers
+  while upgrading every reader to 0.3.16. Then drop the opt-down on writers to resume writing
+  epoch 3, the default. The opt-down will be removed in a later release.
 - **ed25519-dalek 3.** brit-epr signs and verifies with ed25519-dalek 3.0.0 on curve25519-dalek
-  5.1.0. Signatures are byte-identical: the RFC 8032 vector, fixed-seed vectors, frozen @2 notes
+  5.1.0. brit-epr sets a curve25519-dalek floor of 5.1 so downstream builds also exclude 5.0.0.
+  Signatures are byte-identical: the RFC 8032 vector, fixed-seed vectors, frozen @2 notes
   and a real CI note recorded on ed25519-dalek 2 pass unedited. Key files and strict
   verification are unchanged. The lock still carries curve25519-dalek 4.1.3 through
   `elohim-epr` 0.2.0, so the advisory stays open until an `elohim-epr` release on

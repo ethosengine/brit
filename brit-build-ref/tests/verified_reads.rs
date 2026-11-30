@@ -24,6 +24,7 @@ use serde_json::Value;
 
 const STEP: &str = "gate:elohim-storage";
 const STEP_REF: &str = "refs/notes/brit/build/gate%3Aelohim-storage";
+const EPOCH_2_WARNING: &str = "brit build put: writing brit.build@2 by request (--epoch 2 / BRIT_BUILD_EPOCH=2); this opt-down is temporary and will be removed in a later release\n";
 
 fn bin() -> PathBuf {
     std::env::var_os("BRIT_BUILD_REF_BIN")
@@ -87,13 +88,16 @@ fn commit(repo: &Path, message: &str) -> String {
 }
 
 fn brit(repo: &Path, args: &[&str]) -> Output {
+    brit_command(repo).args(args).output().expect("brit-build-ref runs")
+}
+
+fn brit_command(repo: &Path) -> Command {
     let mut command = Command::new(bin());
     gix_testtools::configure_git_environment(&mut command, repo)
+        .env_remove("BRIT_BUILD_EPOCH")
         .arg("--repo")
-        .arg(repo)
-        .args(args)
-        .output()
-        .expect("brit-build-ref runs")
+        .arg(repo);
+    command
 }
 
 fn stdout(out: &Output) -> String {
@@ -109,28 +113,34 @@ fn put_build(repo: &Path, step: &str, inputs: &str, success: bool, rev: &str) {
 }
 
 fn put_build_output(repo: &Path, step: &str, inputs: &str, success: bool, rev: &str, flags: &[&str]) -> Output {
-    let manifest = BritCid::compute_raw(b"manifest").to_string();
-    let output = BritCid::compute_raw(b"output").to_string();
-    let mut args = vec![
-        "build",
-        "put",
-        "--step",
-        step,
-        "--manifest",
-        &manifest,
-        "--output",
-        &output,
-        "--inputs-hash",
-        inputs,
-        "--success",
-        if success { "true" } else { "false" },
-        "--commit",
-        rev,
-    ];
-    args.extend_from_slice(flags);
-    let out = brit(repo, &args);
+    let out = run_build_put(&mut brit_command(repo), step, inputs, success, rev, flags);
     assert!(out.status.success(), "build put: {}", stderr(&out));
     out
+}
+
+fn run_build_put(command: &mut Command, step: &str, inputs: &str, success: bool, rev: &str, flags: &[&str]) -> Output {
+    let manifest = BritCid::compute_raw(b"manifest").to_string();
+    let output = BritCid::compute_raw(b"output").to_string();
+    command
+        .args([
+            "build",
+            "put",
+            "--step",
+            step,
+            "--manifest",
+            &manifest,
+            "--output",
+            &output,
+            "--inputs-hash",
+            inputs,
+            "--success",
+            if success { "true" } else { "false" },
+            "--commit",
+            rev,
+        ])
+        .args(flags)
+        .output()
+        .expect("brit-build-ref runs")
 }
 
 /// The note on `commit` under `notes_ref`, as stored.
@@ -233,8 +243,8 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
     let wire: Value = serde_json::from_str(&stored)?;
     assert_eq!(wire["epoch"], 3, "put writes epoch 3");
     assert_eq!(
-        wire["body"]["commit"], receipt["commit"],
-        "the receipt names the signed commit"
+        wire["body"]["commit"], commit_id,
+        "the default epoch signs the full commit ID"
     );
     let note = verified_build(stored.as_bytes(), STEP);
     let body = note.body();
@@ -265,6 +275,110 @@ fn build_put_json_reports_the_same_cid_as_verified_reads() -> gix_testtools::Tes
         "find identifies the same commit and attestation as get"
     );
     Ok(())
+}
+
+#[test]
+fn build_put_epoch_two_preserves_the_wire_and_output_contracts() -> gix_testtools::TestResult {
+    let tmp = repo();
+    let repo = tmp.path();
+    let commit_id = git(repo, &["rev-parse", "HEAD"]);
+    commit(repo, "advance HEAD");
+    let out = put_build_output(repo, STEP, "closure-1", true, "HEAD~1", &["--epoch", "2"]);
+    let stored = git(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
+    let wire: Value = serde_json::from_str(&stored)?;
+    assert_eq!(wire["epoch"], 2, "the opt-down writes the epoch-2 envelope");
+    assert!(wire["body"].get("commit").is_none(), "the epoch-2 body omits commit");
+    let cid = verified_build(stored.as_bytes(), STEP).compute_cid()?.to_string();
+    assert_eq!(stdout(&out), format!("{cid}\n"), "bare put prints exactly the CID line");
+    assert_eq!(stderr(&out), EPOCH_2_WARNING, "put warns once about the opt-down");
+
+    let out = brit(repo, &["build", "get", "--step", STEP, "--commit", &commit_id]);
+    assert!(out.status.success() && out.stderr.is_empty(), "get: {}", stderr(&out));
+    let attestation: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(attestation["cid"], cid, "get returns the verified note");
+    let (rows, err) = find(repo, STEP, "closure-1");
+    assert!(err.is_empty(), "find emits no diagnostic: {err}");
+    assert_eq!(
+        rows,
+        [serde_json::json!({"commit": commit_id, "attestation": attestation})],
+        "find returns the same verified note"
+    );
+
+    let out = put_build_output(repo, STEP, "closure-1", true, "HEAD~1", &["--epoch", "2", "--json"]);
+    let stored = git(repo, &["notes", "--ref", STEP_REF, "show", &commit_id]);
+    let note = verified_build(stored.as_bytes(), STEP);
+    let body = note.body();
+    let line = stdout(&out);
+    assert!(
+        line.ends_with('\n') && line.lines().count() == 1,
+        "JSON output is exactly one line"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&line)?,
+        serde_json::json!({
+            "cid": note.compute_cid()?.to_string(),
+            "agentId": body.agent_id,
+            "builtAt": body.built_at,
+            "step": STEP,
+            "commit": commit_id,
+        }),
+        "the epoch-2 JSON receipt still contains all five fields and the resolved commit ID"
+    );
+    assert_eq!(stderr(&out), EPOCH_2_WARNING, "JSON mode keeps the warning on stderr");
+    Ok(())
+}
+
+#[test]
+fn build_put_epoch_flag_overrides_the_environment() {
+    let tmp = repo();
+    let repo = tmp.path();
+    for (flags, epoch, warning) in [(&[][..], 2, EPOCH_2_WARNING), (&["--epoch", "3"][..], 3, "")] {
+        let out = run_build_put(
+            brit_command(repo).env("BRIT_BUILD_EPOCH", "2"),
+            STEP,
+            "closure-1",
+            true,
+            "HEAD",
+            flags,
+        );
+        assert!(out.status.success(), "build put {flags:?}: {}", stderr(&out));
+        assert_eq!(
+            note(repo, STEP_REF, "HEAD")["epoch"],
+            epoch,
+            "the flag takes precedence over the environment"
+        );
+        assert_eq!(stderr(&out), warning, "the warning follows the selected epoch");
+    }
+}
+
+#[test]
+fn build_put_rejects_invalid_epochs_without_writes() {
+    let tmp = repo();
+    let repo = tmp.path();
+    let objects = git(repo, &["count-objects"]);
+    for (value, flags) in [
+        (None, &["--epoch", "4"][..]),
+        (Some("1"), &[][..]),
+        (None, &["--epoch", "junk"][..]),
+    ] {
+        let mut command = brit_command(repo);
+        if let Some(value) = value {
+            command.env("BRIT_BUILD_EPOCH", value);
+        }
+        let out = run_build_put(&mut command, STEP, "closure-1", true, "HEAD", flags);
+        assert_eq!(out.status.code(), Some(2), "invalid epoch: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("--epoch"),
+            "the error identifies the epoch option"
+        );
+        assert!(out.stdout.is_empty(), "an invalid epoch prints no receipt");
+        assert!(
+            git(repo, &["for-each-ref", "refs/notes/brit/build/"]).is_empty(),
+            "no build refs were written"
+        );
+        assert_eq!(git(repo, &["count-objects"]), objects, "no Git objects were written");
+        assert!(!repo.join(".git/brit").exists(), "no brit state was written");
+    }
 }
 
 #[test]
