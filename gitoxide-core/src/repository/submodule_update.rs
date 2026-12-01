@@ -218,23 +218,43 @@ where
     P: NestedProgress,
     P::SubProgress: 'static,
 {
-    use gix::remote::{Direction, ref_map::Options};
+    use gix::remote::{Direction, fetch::Tags, ref_map::Options};
 
-    if repo.try_find_header(commit_id)?.is_none() {
-        let mut remote = repo.find_fetch_remote(None)?;
-        remote
+    if repo.try_find_header(commit_id)?.is_some() {
+        return Ok(());
+    }
+    let mut remote = repo.find_fetch_remote(None)?;
+    remote
+        .connect(Direction::Fetch)?
+        .prepare_fetch(&mut *progress, Options::default())?
+        .receive(&mut *progress, &IS_INTERRUPTED)?;
+    if repo.try_find_header(commit_id)?.is_some() {
+        return Ok(());
+    }
+
+    remote = remote.with_fetch_tags(Tags::None);
+    // Not forced, as with `git fetch --tags`: a local tag that differs is kept.
+    remote.replace_refspecs(["refs/tags/*:refs/tags/*"], Direction::Fetch)?;
+    {
+        let tags = remote
             .connect(Direction::Fetch)?
-            .prepare_fetch(&mut *progress, Options::default())?
-            .receive(&mut *progress, &IS_INTERRUPTED)?;
-        if repo.try_find_header(commit_id)?.is_none() {
-            let pin = commit_id.to_string();
-            remote.replace_refspecs([pin.as_bytes().as_bstr()], Direction::Fetch)?;
-            remote
-                .connect(Direction::Fetch)?
-                .prepare_fetch(&mut *progress, Options::default())?
-                .receive(progress, &IS_INTERRUPTED)?;
+            .prepare_fetch(&mut *progress, Options::default())?;
+        // A remote with no tags can still serve the requested object by ID.
+        if !tags.ref_map().mappings.is_empty() {
+            tags.receive(&mut *progress, &IS_INTERRUPTED)?;
         }
     }
+    if repo.try_find_header(commit_id)?.is_some() {
+        return Ok(());
+    }
+
+    let pin = commit_id.to_string();
+    remote.replace_refspecs([pin.as_bytes().as_bstr()], Direction::Fetch)?;
+    remote
+        .connect(Direction::Fetch)
+        .and_then(|connection| connection.prepare_fetch(&mut *progress, Options::default()))
+        .and_then(|fetch| fetch.receive(progress, &IS_INTERRUPTED))
+        .or_raise(|| message!("No ref the remote serves contains pinned commit {commit_id}"))?;
     Ok(())
 }
 

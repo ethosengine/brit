@@ -1307,8 +1307,7 @@ fn execute_locked(
     let pin_moves: BTreeSet<_> = changed
         .iter()
         .filter(|&name| {
-            integrating
-                && source_entries.get(name).is_some_and(|(mode, _)| *mode == Mode::COMMIT)
+            source_entries.get(name).is_some_and(|(mode, _)| *mode == Mode::COMMIT)
                 && destination_entries
                     .get(name)
                     .is_some_and(|(mode, _)| *mode == Mode::COMMIT)

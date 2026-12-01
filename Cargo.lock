@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "brit-cli"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "anstream",
  "anyhow",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide-core"
-version = "0.64.11"
+version = "0.64.12"
 dependencies = [
  "anyhow",
  "async-io",

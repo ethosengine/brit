@@ -256,8 +256,8 @@ Batch 2 closed the fallbacks that peer sessions ranked as the most frequent sour
 Each time a landing moves the `elohim/brit` gitlink, every lane pays these Git fallbacks. Three sessions hit them on the 0.3.15 pin. A pin move is where brit-as-daily-driver leaks most, so rank these together.
 
 - [ ] `brit rebase origin/dev` refuses and changes nothing when the rebase changes a gitlink: "gitlink elohim/brit is changed by this rebase; affected gitlinks are unsupported by brit rebase … git rebase is the fallback" (two sessions).
-- [ ] `brit switch <branch>` refuses when a gitlink differs between the two branches (one session).
-- [ ] `brit submodule update --init elohim/brit` cannot fetch a pin reachable only by tag ("upload-pack: not our ref"). Every fresh worktree needs `brit fetch <url> refs/tags/brit-vX:refs/tags/brit-vX` inside the submodule, then a detached checkout by Git. Fetch the pinned commit by id, or the tags that contain it, before giving up.
+- [x] `brit switch <branch>` refuses when a gitlink differs between the two branches (0.3.18). Switching updates the index pin in place and leaves the nested checkout alone.
+- [x] `brit submodule update --init elohim/brit` cannot fetch a pin reachable only by tag ("upload-pack: not our ref") (0.3.18). Submodule update fetches tags before falling back to a fetch by object ID.
 - [ ] No detached checkout of a commit in an existing checkout: `worktree add --detach` and `clone --revision` detach, but `switch` has no `--detach <rev>`, so the step above finishes in Git.
 - [ ] Staging a gitlink refuses with "Selected nested repositories and submodules require Git" on 0.3.4; `add --gitlink` (0.3.5) is the cure, so this is pin lag, not a gap.
 

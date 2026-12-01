@@ -141,6 +141,121 @@ mod linux {
     }
 
     #[test]
+    fn moved_gitlink_switches_the_pin_without_touching_the_submodule() -> gix_testtools::TestResult {
+        let child = TestRepo::new("switch-submodule")?;
+        let first_commit_id = child.commit_file("tracked", "first\n")?;
+        let next_commit_id = child.commit_file("tracked", "next\n")?;
+        let child_path = child.path().to_str().expect("UTF-8 fixture path");
+        let parent = TestRepo::new("switch-gitlink")?;
+        let root = parent.path();
+        let stage_pin = |commit_id: &str| {
+            git(
+                root,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{commit_id},submodule"),
+                ],
+            )
+        };
+        stage_pin(&first_commit_id)?;
+        parent.commit_file(
+            ".gitmodules",
+            &format!(
+                "[submodule \"child\"]
+    path = submodule
+    url = {child_path}
+"
+            ),
+        )?;
+        git(root, &["switch", "-c", "destination"])?;
+        stage_pin(&next_commit_id)?;
+        git(root, &["commit", "-m", "Move submodule pin"])?;
+        git(root, &["switch", "-c", "removed", "main"])?;
+        git(root, &["update-index", "--force-remove", "submodule"])?;
+        git(root, &["commit", "-m", "Remove gitlink"])?;
+        git(root, &["switch", "-c", "regular-file"])?;
+        fs::remove_dir(root.join("submodule"))?;
+        parent.commit_file("submodule", "regular file\n")?;
+        git(root, &["switch", "main"])?;
+
+        git(root, &["clone", child_path, "submodule"])?;
+        let checkout = root.join("submodule");
+        git(&checkout, &["switch", "--detach", &first_commit_id])?;
+        let child_head = fs::read(checkout.join(".git/HEAD"))?;
+        let child_index = index(&checkout)?;
+        let gitmodules = fs::read(root.join(".gitmodules"))?;
+        let checkout_unchanged = || -> Result<()> {
+            assert_eq!(
+                fs::read(checkout.join(".git/HEAD"))?,
+                child_head,
+                "the nested HEAD stays at the first pin"
+            );
+            assert_eq!(index(&checkout)?, child_index, "the nested index is untouched");
+            assert_eq!(
+                fs::read(checkout.join("tracked"))?,
+                b"first\n",
+                "the nested file is untouched"
+            );
+            assert_eq!(
+                fs::read(root.join(".gitmodules"))?,
+                gitmodules,
+                "the parent worktree is untouched"
+            );
+            Ok(())
+        };
+
+        for (branch, commit_id, status) in [
+            ("destination", &next_commit_id, b" M submodule\n".as_slice()),
+            ("main", &first_commit_id, b"".as_slice()),
+        ] {
+            success(root, &["switch", branch])?;
+            assert_eq!(
+                git(root, &["ls-files", "-s", "--", "submodule"])?,
+                format!("160000 {commit_id} 0\tsubmodule\n").as_bytes(),
+                "the index holds the destination's gitlink"
+            );
+            checkout_unchanged()?;
+            let git_status = git(root, &["--no-optional-locks", "status", "--porcelain"])?;
+            assert_eq!(
+                git_status, status,
+                "Git sees the nested checkout differ from the pin only on destination"
+            );
+            assert_eq!(
+                success(root, &["status", "--porcelain"])?.stdout,
+                git_status,
+                "Brit and Git report the same submodule status"
+            );
+        }
+
+        let head = git(root, &["rev-parse", "HEAD"])?;
+        let head_ref = fs::read(root.join(".git/HEAD"))?;
+        for (branch, diagnostic) in [
+            ("removed", "affected gitlink or unsupported mode: submodule"),
+            ("regular-file", "affected gitlink or unsupported mode: submodule"),
+            ("destination", "staged changes overlap switch: submodule"),
+        ] {
+            if branch == "destination" {
+                stage_pin(&next_commit_id)?;
+            }
+            let before = index(root)?;
+            let refused = run(root, true, &["switch", branch])?;
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "switch to {branch} must refuse");
+            assert!(stderr.contains(diagnostic), "switch to {branch}: {stderr}");
+            unchanged(root, &before, &head)?;
+            assert_eq!(
+                fs::read(root.join(".git/HEAD"))?,
+                head_ref,
+                "the original branch stays checked out"
+            );
+            checkout_unchanged()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn full_local_ref_and_unrelated_staged_unstaged_private_files_survive() -> Result<()> {
         let actual = fixture("switch-neighbors")?;
         let oracle = fixture("switch-neighbors-oracle")?;
