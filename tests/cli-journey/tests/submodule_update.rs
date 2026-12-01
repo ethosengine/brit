@@ -160,11 +160,17 @@ fn unreachable_pin_refuses_without_changing_the_parent_checkout() -> gix_testtoo
         "{}",
         result.stderr
     );
+    // The server may close the connection before its refusal is read, which surfaces as an
+    // IO error (seen as "Broken pipe" on linux-arm and macOS runners); either way the
+    // transport error stays in the source chain under the pin message.
     assert!(
         result
             .stderr
-            .contains(&format!("upload-pack: not our ref {missing_commit_id}")),
-        "the upload-pack error remains in the source chain: {}",
+            .contains(&format!("upload-pack: not our ref {missing_commit_id}"))
+            || result
+                .stderr
+                .contains("An IO error occurred when talking to the server"),
+        "the transport error remains in the source chain: {}",
         result.stderr
     );
     assert_eq!(parent.head_id()?, head, "the parent HEAD is untouched");
