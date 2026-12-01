@@ -494,6 +494,7 @@ dependencies = [
  "petgraph",
  "rakia-brit",
  "rakia-core",
+ "regex",
  "rustix",
  "serde",
  "serde_json",

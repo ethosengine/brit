@@ -19,6 +19,9 @@ Brit 0.3.17 adds a machine-readable identity for tool stores probing a candidate
 - **The release archive's `binary_sha256` in `BUILD-INFO.txt` names the release.**
   The version and source HEAD are labels. A local build between releases reports
   the last bumped version.
+- **CI checks `brit feedback claims --json` against the vendored SDK producer-declaration schema.**
+  The schema comes from elohim commit `6dc3c80d` and has SHA-256
+  `34ddd66772b23c7f74a25aad0f69a8a0d336e182b6b2938dd4cfdf7cabc733e6`.
 
 ## Allocated versions
 
