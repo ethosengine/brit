@@ -28,6 +28,31 @@ const VERSION_DETAIL: &str = concat!(
     env!("BRIT_FEATURES"),
 );
 
+fn write_version_json(mut out: impl Write) -> Result<()> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Version {
+        id: &'static str,
+        version: &'static str,
+        source_commit: &'static str,
+        source_state: &'static str,
+        frontend_presets: Vec<&'static str>,
+    }
+
+    serde_json::to_writer(
+        &mut out,
+        &Version {
+            id: "brit",
+            version: env!("CARGO_PKG_VERSION"),
+            source_commit: env!("BRIT_GIT_SHA"),
+            source_state: env!("BRIT_SOURCE_STATE"),
+            frontend_presets: env!("BRIT_FEATURES").split_terminator(',').collect(),
+        },
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
 #[derive(Parser)]
 #[command(
     name = "rakia",
@@ -316,7 +341,11 @@ fn typed_spelling(command: &clap::Command, id: &str, args: &[std::ffi::OsString]
 
 /// Print the long help of the subcommand `matches` selected, for a spelling whose own parser met
 /// `--help` among arguments it takes verbatim (like `rev-parse HEAD --help`), and exit with clap's status.
-fn subcommand_help(command: &clap::Command, matches: &clap::ArgMatches) -> error::CliError {
+fn subcommand_help(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+    capture: &mut feedback::Capture,
+) -> error::CliError {
     let mut argv = vec!["brit".to_owned()];
     let mut current = matches;
     while let Some((name, sub)) = current.subcommand() {
@@ -324,13 +353,15 @@ fn subcommand_help(command: &clap::Command, matches: &clap::ArgMatches) -> error
         current = sub;
     }
     argv.push("--help".to_owned());
-    match command.clone().try_get_matches_from(argv) {
+    let code = match command.clone().try_get_matches_from(argv) {
         Err(help) => {
             let _ = help.print();
-            error::CliError::ContextExit(help.exit_code())
+            help.exit_code()
         }
-        Ok(_) => error::CliError::ContextExit(0),
-    }
+        Ok(_) => 0,
+    };
+    capture.skip = code == 0;
+    error::CliError::ContextExit(code)
 }
 
 fn normalize_log_counts(args: &mut [std::ffi::OsString], index: usize) {
@@ -521,17 +552,24 @@ fn exit_status(outcome: &Result<()>, read_only: bool, reader_closed: bool) -> (i
     }
 }
 
-fn print_parse_error(error: &clap::Error, capture: &mut feedback::Capture) {
-    if error.kind() != clap::error::ErrorKind::InvalidSubcommand {
-        let _ = error.print();
-        return;
+fn parse_exit(error: &clap::Error, capture: &mut feedback::Capture) -> error::CliError {
+    let code = error.exit_code();
+    if code == 0 {
+        capture.skip = true;
+    } else {
+        capture.outcome = Some("refused");
     }
-    let claim = feedback::claims::UNKNOWN_CAPABILITY;
-    capture.claim = claim;
-    let rendered = error.render().ansi().to_string();
-    let (line, rest) = rendered.split_once('\n').unwrap_or((&rendered, ""));
-    let mut stderr = anstream::AutoStream::auto(std::io::stderr().lock());
-    let _ = write!(stderr, "{line} [fb {}]\n{rest}", claim.id());
+    if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
+        let claim = feedback::claims::UNKNOWN_CAPABILITY;
+        capture.claim = claim;
+        let rendered = error.render().ansi().to_string();
+        let (line, rest) = rendered.split_once('\n').unwrap_or((&rendered, ""));
+        let mut stderr = anstream::AutoStream::auto(std::io::stderr().lock());
+        let _ = write!(stderr, "{line} [fb {}]\n{rest}", claim.id());
+    } else {
+        let _ = error.print();
+    }
+    error::CliError::ContextExit(code)
 }
 
 fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_only: &mut bool) -> Result<()> {
@@ -543,13 +581,20 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
         brit_epr::diagnostic::emit("warning: rakia is deprecated; use `brit build` with the same arguments");
         capture.operation("build");
         plumbing::configure_mutation_guards(None, &public_command()).map_err(|err| error::CliError::Git(err.into()))?;
-        let cli = Cli::try_parse_from(args).map_err(|error| {
-            let code = error.exit_code();
-            capture.outcome = Some(if code == 0 { "passed" } else { "refused" });
-            print_parse_error(&error, capture);
-            error::CliError::ContextExit(code)
-        })?;
+        let cli = Cli::try_parse_from(args).map_err(|error| parse_exit(&error, capture))?;
         return run_build(cli.command);
+    }
+
+    // Clap exits as soon as it sees `--version`. Recognize only standalone JSON requests here.
+    if matches!(
+        args.as_slice(),
+        [_, first, second]
+            if (second == "--json" && (first == "--version" || first == "-V"))
+                || (first == "--json" && (second == "--version" || second == "-V"))
+    ) {
+        capture.skip = true;
+        *read_only = true;
+        return write_version_json(gitoxide::shared::closed_reader::Watch(std::io::stdout().lock()));
     }
 
     // Locate the command after global options before checking whether it needs a bridge.
@@ -607,10 +652,7 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
             capture.outcome = Some("refused");
             return error::CliError::ContextExit(128);
         }
-        let code = error.exit_code();
-        capture.outcome = Some(if code == 0 { "passed" } else { "refused" });
-        print_parse_error(&error, capture);
-        error::CliError::ContextExit(code)
+        parse_exit(&error, capture)
     })?;
     if matches.subcommand_name() == Some("feedback") {
         capture.skip = true;
@@ -668,7 +710,7 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
     } else {
         let mut args = plumbing::Args::from_arg_matches(&matches).map_err(|e| {
             if e.kind() == clap::error::ErrorKind::DisplayHelp {
-                return subcommand_help(&command, &matches);
+                return subcommand_help(&command, &matches, capture);
             }
             error::CliError::Args(e.to_string())
         })?;

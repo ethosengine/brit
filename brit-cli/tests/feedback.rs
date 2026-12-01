@@ -88,6 +88,8 @@ fn history_keeps_numeric_paths_after_the_option_terminator() {
 fn capture_is_structured_correlated_and_subordinate_to_the_command() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = gix_testtools::tempfile::tempdir().expect("fixture");
+    gix_testtools::git(fixture.path(), "init").expect("init");
+    gix_testtools::git(fixture.path(), "commit --allow-empty -m fixture").expect("commit");
     let bin = fixture.path().join("bin");
     std::fs::create_dir(&bin).expect("bin");
     let recorder = bin.join("epr");
@@ -116,10 +118,11 @@ exit 47
     )
     .expect("recorder");
     std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o700)).expect("executable");
-    let captured = fixture.path().join("args");
     for (index, (args, operation, outcome, code)) in [
-        (&["--version"][..], "other", "passed", 0),
+        (&["rev-parse", "HEAD"][..], "other", "passed", 0),
         (&["stash", "SECRET_ARGUMENT"][..], "bridge", "bridge-declared", 2),
+        (&["log", "--unknown-x"][..], "log", "refused", 2),
+        (&[][..], "other", "refused", 2),
         (&["log", "--unknown-secret-option"][..], "log", "refused", 2),
         (&["-r", ".", "log", "--unknown-secret-option"][..], "log", "refused", 2),
         (
@@ -132,6 +135,7 @@ exit 47
     .into_iter()
     .enumerate()
     {
+        let captured = fixture.path().join(format!("args-{index}"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
         gix_testtools::configure_git_environment(&mut command, fixture.path());
         let out = command
@@ -150,7 +154,7 @@ exit 47
         assert_eq!(out.status.code(), Some(code), "capture failure preserves exit");
         let captured = std::fs::read_to_string(&captured).expect("captured argv");
         assert!(captured.contains(&format!("--operation\n{operation}\n")), "{captured}");
-        assert!(captured.contains(outcome));
+        assert!(captured.contains(&format!("--outcome\n{outcome}\n")), "{captured}");
         assert!(captured.contains("same-invocation"));
         assert!(!captured.contains("SECRET_ARGUMENT"));
         assert!(!captured.contains("unknown-secret-option"));
@@ -176,6 +180,8 @@ fn absent_or_stalled_recorder_cannot_change_command_results() {
         time::{Duration, Instant},
     };
     let fixture = gix_testtools::tempfile::tempdir().expect("fixture");
+    gix_testtools::git(fixture.path(), "init").expect("init");
+    gix_testtools::git(fixture.path(), "commit --allow-empty -m fixture").expect("commit");
     let bin = fixture.path().join("bin");
     std::fs::create_dir(&bin).expect("bin");
     for stalled in [false, true] {
@@ -184,7 +190,7 @@ fn absent_or_stalled_recorder_cannot_change_command_results() {
             std::fs::write(&recorder, "#!/bin/sh\nexec /bin/sleep 30\n").expect("stalled recorder");
             std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o700)).expect("executable");
         }
-        for (args, code) in [(&["--version"][..], 0), (&["log", "--invalid-private"][..], 2)] {
+        for (args, code) in [(&["rev-parse", "HEAD"][..], 0), (&["log", "--invalid-private"][..], 2)] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
             gix_testtools::configure_git_environment(&mut command, fixture.path());
             let start = Instant::now();
@@ -280,6 +286,57 @@ mod markers {
     }
 
     #[test]
+    fn help_and_version_displays_skip_feedback() -> TestResult {
+        let fixture = Fixture::new()?;
+        let argv = fixture.root.path().join("recorder-argv");
+        let command = |args: &[&str]| -> TestResult {
+            let out = fixture
+                .command("display")
+                .env("FEEDBACK_TEST_ARGS", &argv)
+                .args(args)
+                .output()?;
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            for path in ["recorder-argv", "calls", "state", "cache"] {
+                assert!(
+                    !fixture.root.path().join(path).exists(),
+                    "{args:?} created {path} during a display"
+                );
+            }
+            Ok(())
+        };
+        fixture.recorder(
+            r#"printf '%s\n' "$@" > "$FEEDBACK_TEST_ARGS"
+exit 0
+"#,
+        )?;
+        for args in [
+            &["-V"][..],
+            &["--version"][..],
+            &["--version", "--json"][..],
+            &["--json", "--version"][..],
+            &["-V", "--json"][..],
+            &["-h"][..],
+            &["--help"][..],
+            &["help"][..],
+            &["log", "--help"][..],
+            &["log", "-h"][..],
+            &["build", "--help"][..],
+            &["rev-parse", "HEAD", "--help"][..],
+        ] {
+            command(args)?;
+        }
+        fixture.recorder("exec /bin/sleep 30\n")?;
+        let start = Instant::now();
+        command(&["--version"])?;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "version must finish well before the recorder timeout: {:?}",
+            start.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn relative_home_does_not_create_local_capture_files() -> TestResult {
         let fixture = Fixture::new()?;
         let cwd = fixture.root.path().join("cwd");
@@ -291,7 +348,7 @@ mod markers {
             .env("EPR_BIN_RECORD", "feedback-test")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_CACHE_HOME")
-            .arg("--version")
+            .args(["rev-parse", "HEAD"])
             .output()?;
         assert!(out.status.success(), "capture preserves the command result: {out:?}");
         assert!(
@@ -313,7 +370,7 @@ mod markers {
             fs::write(spool.join(format!("{index}.json")), b"{}")?;
         }
 
-        let first = fixture.run("first", &["--version"], 0)?;
+        let first = fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(
             String::from_utf8(first.stderr)?,
             full_spool_notice("timeout"),
@@ -333,7 +390,7 @@ mod markers {
         assert_eq!(fs::read_dir(&spool)?.count(), 256, "no new gap enters the full spool");
 
         fixture.recorder("# a different recorder identity\nexit 0\n")?;
-        fixture.run("first", &["--version"], 0)?;
+        fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 2, "a replacement recorder can capture at capacity");
         Ok(())
     }
@@ -350,12 +407,12 @@ mod markers {
         let quiet = fixture
             .command("first")
             .env("BRIT_QUIET", "1")
-            .arg("--version")
+            .args(["rev-parse", "HEAD"])
             .output()?;
         assert!(quiet.status.success(), "capture preserves the command result");
         assert!(quiet.stderr.is_empty(), "quiet mode suppresses the full-spool notice");
 
-        let visible = fixture.run("first", &["--version"], 0)?;
+        let visible = fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(
             String::from_utf8(visible.stderr)?,
             full_spool_notice("refused"),
@@ -378,10 +435,10 @@ mod markers {
         fixture.recorder("exit 47\n")?;
         let spool = fixture.root.path().join("state/brit/feedback-spool");
 
-        fixture.run("first", &["--version"], 0)?;
+        fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 1);
         assert_eq!(fs::read_dir(&spool)?.count(), 1, "the refusal is kept for epr");
-        fixture.run("first", &["--version"], 0)?;
+        fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 1, "the refused claim is not retried in the session");
         let other = fixture.run("first", &["status", "--no-write"], 0)?;
         assert_eq!(fixture.calls()?, 2, "a refusal does not silence other claims");
@@ -544,6 +601,12 @@ mod markers {
             .lines()
             .find_map(|line| line.strip_prefix("source HEAD: "))
             .expect("source SHA");
+        let output = fixture
+            .command("unrecorded")
+            .env("FEEDBACK_TEST_ARGS", &captured)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
         let identity = if source == "unavailable" {
             let digest = gix::hash::bytes_of_file(
                 Path::new(env!("CARGO_BIN_EXE_brit")),
@@ -571,18 +634,18 @@ mod markers {
     fn timed_out_recorder_is_skipped_until_its_identity_or_session_changes() -> TestResult {
         let fixture = Fixture::new()?;
         fixture.recorder("exec /bin/sleep 30\n")?;
-        fixture.run("first", &["--version"], 0)?;
+        fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 1, "one timed out spawn");
         let spool = fixture.root.path().join("state/brit/feedback-spool");
         let baseline = Instant::now();
         fixture
             .command("first")
             .env_remove("EPR_FEEDBACK_ROOT")
-            .args(["status", "--help"])
+            .args(["status", "--no-write"])
             .output()?;
         let baseline = baseline.elapsed();
         let start = Instant::now();
-        let repeat = fixture.run("first", &["status", "--help"], 0)?;
+        let repeat = fixture.run("first", &["status", "--no-write"], 0)?;
         assert!(
             start.elapsed().saturating_sub(baseline) < Duration::from_millis(200),
             "a skipped recorder adds under 200 ms: {:?} including the command",
@@ -592,7 +655,7 @@ mod markers {
         assert_eq!(fixture.calls()?, 1, "another claim cannot spawn the unchanged recorder");
         assert_eq!(fs::read_dir(&spool)?.count(), 1, "the same identity has one record");
 
-        fixture.run("second", &["--version"], 0)?;
+        fixture.run("second", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 2, "a different session retries the same recorder");
         assert_eq!(fs::read_dir(&spool)?.count(), 2, "each session records its own timeout");
 
@@ -600,12 +663,12 @@ mod markers {
         fixture.recorder(&format!("printf '%s\\n' '{diagnostic}' more >&2\nexit 47\n"))?;
         let recorder = fixture.root.path().join("bin/epr").canonicalize()?;
         let metadata = fs::metadata(&recorder)?;
-        let changed = fixture.run("first", &["--version"], 0)?;
+        let changed = fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert!(
             changed.stderr.is_empty(),
             "changing recorder identity keeps the session notice spent"
         );
-        fixture.run("first", &["--version"], 0)?;
+        fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 3, "the changed identity retries once");
 
         let files = fs::read_dir(&spool)?.collect::<Result<Vec<_>, _>>()?;
