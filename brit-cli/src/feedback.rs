@@ -114,9 +114,16 @@ impl Capture {
         } else {
             None
         };
+        let root_scope = markers::root_scope(session, root);
         let recorder = Recorder::resolve();
-        let spool = recorder.spool_file(session);
+        let mut spool = recorder.spool_file(session);
         let full_spool = spool.as_deref().and_then(markers::full_spool_marker);
+        // A legacy timeout can occupy the session-wide filename until EPR drains it.
+        // Use a second filename if a later spawn failure needs that slot.
+        let alternate_spool = recorder
+            .found()
+            .then(|| recorder.spool_file(&format!("{session}\0unavailable")))
+            .flatten();
         // A recorder that refuses one record still records others, so a refusal is kept under a
         // key that also names the claim: it stops retries of that claim only, never the session.
         let claim_spool = recorder.spool_file(&format!("{session}\0{}", claim.id()));
@@ -126,44 +133,72 @@ impl Capture {
             .into_iter()
             .flatten()
             .filter(|path| path.is_file())
-            .find_map(|path| markers::read_gap(path))
+            .filter_map(|path| markers::read_gap(path))
+            .find(|gap| !matches!(gap.cause, RecorderCause::Timeout))
         {
-            self.report_full_spool(session, gap.cause);
+            self.report_gap(&root_scope, gap.cause, true);
             return;
         }
-        for path in [&spool, &claim_spool].into_iter().flatten() {
+        // Earlier versions could leave session-wide timeout entries. Leave them for EPR
+        // to drain and use only the root-scoped cache marker to enforce a timeout backoff.
+        let mut legacy_timeout = false;
+        for path in [&spool, &alternate_spool, &claim_spool].into_iter().flatten() {
             if path.is_file() {
-                if let Some(gap) = markers::read_gap(path) {
-                    self.report_gap(session, gap.cause);
+                match markers::read_gap(path) {
+                    Some(gap) if matches!(gap.cause, RecorderCause::Timeout) => {
+                        legacy_timeout |= spool.as_ref() == Some(path);
+                        continue;
+                    }
+                    Some(gap) => self.report_gap(&root_scope, gap.cause, false),
+                    None => {}
                 }
                 return;
             }
         }
-        match self.record(root, claim, outcome, emitter, &recorder) {
+        if legacy_timeout {
+            spool = alternate_spool;
+        }
+        let timeout_scope = format!("timeout-{root_scope}");
+        let timeout_marker = recorder.timeout_marker(&timeout_scope);
+        if let Some(backoff) = timeout_marker.as_deref().and_then(markers::active_timeout) {
+            self.report_gap(&root_scope, RecorderCause::Timeout, backoff.spool_full);
+            return;
+        }
+
+        let result = self.record(root, claim, outcome, emitter, &recorder);
+        if !matches!(&result, Err(gap) if matches!(gap.cause, RecorderCause::Timeout)) {
+            if let Some(path) = &timeout_marker {
+                let _ = markers::clear_timeout(path);
+            }
+        }
+        match result {
             Ok(()) => {
                 if let Some(path) = success {
                     let _ = markers::mark(&path);
                 }
             }
             Err(gap) => {
-                let (spool, full_marker) = if matches!(gap.cause, RecorderCause::Refused) {
-                    (claim_spool, full_claim_spool)
-                } else {
-                    (spool, full_spool)
+                let (spool, full_marker) = match gap.cause {
+                    RecorderCause::Timeout => (recorder.spool_file(&timeout_scope), None),
+                    RecorderCause::Refused => (claim_spool, full_claim_spool),
+                    _ => (spool, full_spool),
                 };
-                if spool.is_some_and(|path| {
+                let spool_full = spool.is_some_and(|path| {
                     matches!(
                         markers::write_gap(&path, &recorder, gap.cause, emitter, session, gap.stderr.as_deref()),
                         Ok(GapWrite::Full)
                     )
-                }) {
+                });
+                if matches!(gap.cause, RecorderCause::Timeout) {
+                    if let Some(path) = &timeout_marker {
+                        let _ = markers::mark_timeout(path, spool_full);
+                    }
+                } else if spool_full {
                     if let Some(path) = full_marker {
                         let _ = markers::mark_full_spool(&path, gap.cause);
                     }
-                    self.report_full_spool(session, gap.cause);
-                    return;
                 }
-                self.report_gap(session, gap.cause);
+                self.report_gap(&root_scope, gap.cause, spool_full);
             }
         }
     }
@@ -172,27 +207,20 @@ impl Capture {
         !self.quiet && std::env::var_os("BRIT_QUIET").is_none_or(|value| value != "1")
     }
 
-    fn report_gap(&self, session: &str, cause: RecorderCause) {
-        if self.gap_is_visible() && markers::claim_notice(session) {
-            brit_epr::diagnostic::emit_with_claim(
-                format_args!(
-                    "brit: feedback capture gap: {}; command result unchanged",
-                    cause.as_str()
-                ),
-                cause.claim().id(),
-            );
-        }
-    }
-
-    fn report_full_spool(&self, session: &str, cause: RecorderCause) {
-        if self.gap_is_visible() && markers::claim_notice(&format!("{session}.spool-full")) {
-            brit_epr::diagnostic::emit_with_claim(
-                format_args!(
+    fn report_gap(&self, root_scope: &str, cause: RecorderCause, spool_full: bool) {
+        if self.gap_is_visible() && markers::claim_notice(&format!("{root_scope}.{}", cause.as_str())) {
+            let emit = |message| brit_epr::diagnostic::emit_with_claim(message, cause.claim().id());
+            if spool_full {
+                emit(format_args!(
                     "brit: feedback spool full ({} entries); recorder gaps are not kept until epr drains it; command result unchanged",
                     markers::SPOOL_MAX_ENTRIES
-                ),
-                cause.claim().id(),
-            );
+                ));
+            } else {
+                emit(format_args!(
+                    "brit: feedback capture gap: {}; command result unchanged",
+                    cause.as_str()
+                ));
+            }
         }
     }
 

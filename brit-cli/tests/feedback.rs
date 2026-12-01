@@ -225,9 +225,9 @@ mod markers {
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
-        path::Path,
+        path::{Path, PathBuf},
         process::{Command, Output},
-        time::{Duration, Instant, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     use gix_testtools::{tempfile, TestResult};
@@ -360,10 +360,13 @@ exit 0
     }
 
     #[test]
-    fn full_feedback_spool_reports_once_and_skips_further_recorder_spawns() -> TestResult {
+    fn full_feedback_spool_reports_once_and_retries_after_backoff() -> TestResult {
         let fixture = Fixture::new()?;
-        // A recorder that never answers is unavailable for the session; a refusal is not.
-        fixture.recorder("exec /bin/sleep 5\n")?;
+        fixture.recorder(
+            "if [ -f allow-capture ]; then exit 0; fi
+exec /bin/sleep 30
+",
+        )?;
         let spool = fixture.root.path().join("state/brit/feedback-spool");
         fs::create_dir_all(&spool)?;
         for index in 0..256 {
@@ -376,22 +379,36 @@ exit 0
             full_spool_notice("timeout"),
             "the initial full-spool notice carries the actual gap cause"
         );
-        assert_eq!(
-            fixture.calls()?,
-            1,
-            "the initial failure identifies the unavailable recorder"
-        );
+        assert_eq!(fixture.calls()?, 1, "the first capture times out");
         let repeat = fixture.run("first", &["status", "--no-write"], 0)?;
         assert!(
             repeat.stderr.is_empty(),
             "the suppressed recorder stays quiet: {repeat:?}"
         );
-        assert_eq!(fixture.calls()?, 1, "other claims also skip the unavailable recorder");
+        assert_eq!(fixture.calls()?, 1, "other claims share the timeout backoff");
         assert_eq!(fs::read_dir(&spool)?.count(), 256, "no new gap enters the full spool");
 
-        fixture.recorder("# a different recorder identity\nexit 0\n")?;
-        fixture.run("first", &["rev-parse", "HEAD"], 0)?;
-        assert_eq!(fixture.calls()?, 2, "a replacement recorder can capture at capacity");
+        backdate_timeout(&timeout_marker(&fixture)?, 35)?;
+        fs::write(fixture.root.path().join("allow-capture"), b"")?;
+        let recovered = fixture.run("first", &["rev-parse", "HEAD"], 0)?;
+        assert!(recovered.stderr.is_empty(), "recovery at capacity is quiet");
+        assert_eq!(fixture.calls()?, 2, "the same recorder can retry at capacity");
+        Ok(())
+    }
+
+    fn timeout_marker(fixture: &Fixture) -> TestResult<PathBuf> {
+        let mut markers = fs::read_dir(fixture.root.path().join("cache/brit/feedback-markers"))?
+            .filter_map(|entry| match entry {
+                Ok(entry) if !entry.file_name().as_encoded_bytes().starts_with(b"timeout-") => None,
+                result => Some(result.map(|entry| entry.path())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(markers.len(), 1, "one timeout marker for this recorder and root");
+        Ok(markers.remove(0))
+    }
+
+    fn backdate_timeout(marker: &Path, seconds: u64) -> TestResult {
+        fs::File::open(marker)?.set_modified(SystemTime::now() - Duration::from_secs(seconds))?;
         Ok(())
     }
 
@@ -631,28 +648,188 @@ exit 0
     }
 
     #[test]
-    fn timed_out_recorder_is_skipped_until_its_identity_or_session_changes() -> TestResult {
+    fn timed_out_recorder_backs_off_and_success_resets_the_delay() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder(
+            "if [ -f allow-capture ]; then exit 0; fi
+exec /bin/sleep 30
+",
+        )?;
+        let command = ["rev-parse", "HEAD"];
+        let other_claim = ["status", "--no-write"];
+        let first = fixture.run("first", &command, 0)?;
+        let notice = String::from_utf8(first.stderr)?;
+        assert_eq!(
+            notice.matches("[fb epr/recorder-unavailable:timeout]").count(),
+            1,
+            "one notice on the first timeout"
+        );
+        assert_eq!(fixture.calls()?, 1, "one timed out spawn");
+        let spool = fixture.root.path().join("state/brit/feedback-spool");
+        let mut entries = fs::read_dir(&spool)?;
+        let gap = entries.next().expect("one timeout gap")?.path();
+        assert!(entries.next().is_none(), "one pending gap");
+        let gap_bytes = fs::read(&gap)?;
+        let marker = timeout_marker(&fixture)?;
+
+        let start = Instant::now();
+        let repeat = fixture.run("first", &other_claim, 0)?;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a skipped recorder returns promptly"
+        );
+        assert!(repeat.stderr.is_empty(), "the timeout notice was already shown");
+        assert_eq!(fixture.calls()?, 1, "another claim shares the backoff");
+
+        backdate_timeout(&marker, 35)?;
+        let retry = fixture.run("first", &command, 0)?;
+        assert_eq!(fixture.calls()?, 2, "the first backoff expired after 30 seconds");
+        assert!(retry.stderr.is_empty(), "a repeated timeout stays quiet");
+        backdate_timeout(&marker, 35)?;
+        fixture.run("first", &other_claim, 0)?;
+        assert_eq!(fixture.calls()?, 2, "35 seconds is inside the doubled backoff");
+
+        backdate_timeout(&marker, 65)?;
+        let allow_capture = fixture.root.path().join("allow-capture");
+        fs::write(&allow_capture, b"")?;
+        fixture.run("first", &command, 0)?;
+        assert_eq!(fixture.calls()?, 3, "the recorder can recover after 60 seconds");
+        assert!(!marker.exists(), "success clears the retry state");
+        assert_eq!(
+            fs::read(&gap)?,
+            gap_bytes,
+            "the immutable gap is still available to epr"
+        );
+
+        fs::remove_file(&allow_capture)?;
+        let later = fixture.run("first", &other_claim, 0)?;
+        assert_eq!(fixture.calls()?, 4, "the pending gap cannot suppress a different claim");
+        assert!(later.stderr.is_empty(), "success does not reset the notice");
+        backdate_timeout(&marker, 35)?;
+        fs::write(&allow_capture, b"")?;
+        fixture.run("first", &other_claim, 0)?;
+        assert_eq!(fixture.calls()?, 5, "the next timeout starts at 30 seconds again");
+        assert!(!marker.exists(), "success clears the new retry state");
+        assert_eq!(
+            fs::read_dir(&spool)?.count(),
+            1,
+            "retries coalesce until epr drains the gap"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_timeouts_and_notices_are_scoped_by_feedback_root() -> TestResult {
+        let fixture = Fixture::new()?;
+        let other_root = fixture.root.path().join("other");
+        fs::create_dir(&other_root)?;
+        fixture.recorder(
+            "for arg do root=$arg; done
+if [ -f \"$root/allow-capture\" ]; then exit 0; fi
+exec /bin/sleep 30
+",
+        )?;
+        let command = ["rev-parse", "HEAD"];
+        let first = fixture.run("first", &command, 0)?;
+        assert!(String::from_utf8(first.stderr)?.contains("[fb epr/recorder-unavailable:timeout]"));
+        let alias = fixture
+            .command("first")
+            .env("EPR_FEEDBACK_ROOT", ".")
+            .args(command)
+            .output()?;
+        assert!(
+            alias.status.success() && alias.stderr.is_empty(),
+            "an alias shares the root backoff"
+        );
+        assert_eq!(fixture.calls()?, 1, "a relative path names the same feedback root");
+
+        let other = |args: &[&str]| {
+            fixture
+                .command("first")
+                .env("EPR_FEEDBACK_ROOT", &other_root)
+                .args(args)
+                .output()
+        };
+        let allow_capture = other_root.join("allow-capture");
+        fs::write(&allow_capture, b"")?;
+        let captured = other(&command)?;
+        assert!(
+            captured.status.success() && captured.stderr.is_empty(),
+            "root B can capture"
+        );
+        assert_eq!(fixture.calls()?, 2, "root A's backoff does not block capture in root B");
+
+        fs::remove_file(&allow_capture)?;
+        let timed_out = other(&["status", "--no-write"])?;
+        assert!(timed_out.status.success(), "a timeout leaves the command result intact");
+        assert!(
+            String::from_utf8(timed_out.stderr)?.contains("[fb epr/recorder-unavailable:timeout]"),
+            "another root can spawn and report its own timeout"
+        );
+        assert_eq!(fixture.calls()?, 3, "root B can also record its own timeout");
+        let spool = fixture.root.path().join("state/brit/feedback-spool");
+        assert_eq!(fs::read_dir(&spool)?.count(), 2, "each root has its own gap file");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_timeout_gap_stays_drainable_and_does_not_hide_spawn_failures() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder("exit 0\n")?;
+        let recorder = fixture.root.path().join("bin/epr");
+        let interpreter = fixture.root.path().join("interpreter");
+        let body = fs::read_to_string(&recorder)?;
+        let (_, body) = body.split_once('\n').expect("recorder has a shebang");
+        fs::write(&recorder, format!("#!{}\n{body}", interpreter.display()))?;
+
+        let command = ["rev-parse", "HEAD"];
+        fixture.run("first", &command, 0)?;
+        let spool = fixture.root.path().join("state/brit/feedback-spool");
+        let legacy_path = fs::read_dir(&spool)?.next().expect("one session-wide failure")?.path();
+        let mut legacy: Value = serde_json::from_slice(&fs::read(&legacy_path)?)?;
+        assert_eq!(legacy["cause"], "spawn-failed", "the executable has no interpreter");
+        legacy["cause"] = "timeout".into();
+        legacy["claim"] = "epr/recorder-unavailable:timeout".into();
+        let legacy_bytes = serde_json::to_vec(&legacy)?;
+        fs::write(&legacy_path, &legacy_bytes)?;
+
+        fixture.run("first", &command, 0)?;
+        assert_eq!(
+            fs::read(&legacy_path)?,
+            legacy_bytes,
+            "the old gap stays available to EPR"
+        );
+        assert_eq!(
+            fs::read_dir(&spool)?.count(),
+            2,
+            "the new spawn failure has its own record"
+        );
+        fs::remove_file(&legacy_path)?;
+
+        std::os::unix::fs::symlink("/bin/sh", &interpreter)?;
+        fixture.run("first", &command, 0)?;
+        assert!(
+            !fixture.root.path().join("calls").exists(),
+            "the spawn failure still suppresses capture"
+        );
+        let failure = fs::read_dir(&spool)?.next().expect("one remaining gap")?.path();
+        fs::remove_file(failure)?;
+        fixture.run("first", &command, 0)?;
+        assert_eq!(
+            fixture.calls()?,
+            1,
+            "the same recorder retries after its spawn failure is drained"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_spool_v1_keeps_its_wire_format_across_sessions_and_recorder_identities() -> TestResult {
         let fixture = Fixture::new()?;
         fixture.recorder("exec /bin/sleep 30\n")?;
         fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 1, "one timed out spawn");
         let spool = fixture.root.path().join("state/brit/feedback-spool");
-        let baseline = Instant::now();
-        fixture
-            .command("first")
-            .env_remove("EPR_FEEDBACK_ROOT")
-            .args(["status", "--no-write"])
-            .output()?;
-        let baseline = baseline.elapsed();
-        let start = Instant::now();
-        let repeat = fixture.run("first", &["status", "--no-write"], 0)?;
-        assert!(
-            start.elapsed().saturating_sub(baseline) < Duration::from_millis(200),
-            "a skipped recorder adds under 200 ms: {:?} including the command",
-            start.elapsed()
-        );
-        assert!(repeat.stderr.is_empty(), "the session has already reported the gap");
-        assert_eq!(fixture.calls()?, 1, "another claim cannot spawn the unchanged recorder");
         assert_eq!(fs::read_dir(&spool)?.count(), 1, "the same identity has one record");
 
         fixture.run("second", &["rev-parse", "HEAD"], 0)?;
@@ -665,8 +842,8 @@ exit 0
         let metadata = fs::metadata(&recorder)?;
         let changed = fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert!(
-            changed.stderr.is_empty(),
-            "changing recorder identity keeps the session notice spent"
+            String::from_utf8(changed.stderr)?.contains("[fb epr/recorder-unavailable:refused]"),
+            "a distinct cause gets its own session notice"
         );
         fixture.run("first", &["rev-parse", "HEAD"], 0)?;
         assert_eq!(fixture.calls()?, 3, "the changed identity retries once");

@@ -77,9 +77,14 @@ Brit has no local capture directory for that store.
 A successful capture creates a marker in `brit/feedback-markers/` under the
 resolved cache directory. The marker key includes the session, emitter, claim
 (including its producer), and outcome. Brit skips the recorder when the
-marker exists. Once-per-session notices use marker files in
-`brit/feedback-notices/` under the same cache directory, one or two small files
-per session.
+marker exists. Gap notices use marker files in `brit/feedback-notices/` under the
+same cache directory, one per session, feedback root, and recorder failure cause.
+
+After a timeout, a retry marker in `brit/feedback-markers/` stores the
+consecutive-timeout count. Its modification time records the last timeout.
+Brit waits 30 s before retrying, doubles the delay for each consecutive timeout,
+and caps it at 15 minutes. A completed capture clears the retry marker, including
+when the recorder refuses. Each recorder attempt still has a 2 s wait limit.
 
 Both directories have the same limits:
 
@@ -98,9 +103,20 @@ Each hash input is framed by its byte length as a little-endian
 the size as a little-endian `u64`, and mtime as little-endian signed Unix
 nanoseconds (`i128`, empty when unavailable). If the executable is missing,
 the inputs after the session key are replaced by the bytes of `missing`.
-When the recorder is missing, times out or cannot be spawned, Brit skips further
-spawns for that session and recorder identity while its record exists. A changed
-path, size, or mtime is eligible for another attempt.
+When the recorder is missing or cannot be spawned, Brit skips further spawns for
+that session and recorder identity while its record exists. A changed path, size,
+or mtime is eligible for another attempt.
+
+Timeout gaps and their retry markers include the feedback root. Brit hashes the
+session key and the root's native encoded path bytes using the same length
+framing, then uses `timeout-<hex digest>` in place of the session key for filename
+hashing. Brit resolves the root to its canonical path when possible and falls
+back to an absolute path or the supplied path. The spool uses the same
+`<32 hex characters>.json` naming and record fields for all gaps. The retry
+marker controls the delay independently of the pending record. Brit leaves older
+session-wide timeout files for EPR to drain and ignores them for suppression.
+If an older timeout occupies the session-wide filename when a spawn fails,
+Brit uses `<session key>\0unavailable` for the new failure's filename hash.
 
 A recorder that *refuses* a record is not unavailable: it may accept others. Its
 record is keyed on the session key and the claim ID (`<session key>\0<claim id>`
@@ -127,11 +143,11 @@ the size limit, Brit may shorten or omit `stderr` and set `recorder.path` to
 removes regular files with names starting with `.tmp` that were last modified
 more than an hour ago. It keeps `.json` records and counts only those records
 toward the limit. When the spool already has 256 records, a recorder failure
-leaves no spool record. Brit reports the full spool on stderr at most once per
-session, subject to the same quiet settings as gap notices. A local cache
-marker suppresses repeat spawns for that session and recorder identity.
-Full-spool and gap notices each have their own
-once-per-session marker.
+leaves no spool record. Brit reports the full spool in place of the gap notice,
+subject to the same quiet settings and session, root, and cause marker. A local
+cache marker preserves the cause and suppresses repeat spawns, with the same
+backoff as a spooled timeout and the existing session or claim scope for other
+failures.
 
 Che workspaces wipe `$HOME` at restart, and `XDG_STATE_HOME` may be unset.
 Spool files can therefore disappear on restart. That loses notices, never

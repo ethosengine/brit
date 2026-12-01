@@ -77,14 +77,28 @@ impl Recorder {
     }
 
     pub fn spool_file(&self, session: &str) -> Option<PathBuf> {
-        let session = session.as_bytes();
-        let key = match &self.0 {
-            Some(executable) => executable.key(session),
-            None => digest(&[session, b"missing"]),
-        };
+        let key = self.key(session);
         let directory = xdg_dir("XDG_STATE_HOME", ".local/state")?.join("feedback-spool");
         Some(directory.join(format!("{}.json", &key[..32])))
     }
+
+    pub fn timeout_marker(&self, scope: &str) -> Option<PathBuf> {
+        Some(markers_dir()?.join(format!("timeout-{}", self.key(scope))))
+    }
+
+    fn key(&self, session: &str) -> String {
+        let session = session.as_bytes();
+        match &self.0 {
+            Some(executable) => executable.key(session),
+            None => digest(&[session, b"missing"]),
+        }
+    }
+}
+
+pub(super) fn root_scope(session: &str, root: &Path) -> String {
+    let resolved = root.canonicalize().or_else(|_| std::path::absolute(root));
+    let root = resolved.as_deref().unwrap_or(root);
+    digest(&[session.as_bytes(), root.as_os_str().as_encoded_bytes()])
 }
 
 pub(super) fn full_spool_marker(spool_file: &Path) -> Option<PathBuf> {
@@ -220,6 +234,53 @@ pub(super) fn mark_full_spool(path: &Path, cause: RecorderCause) -> io::Result<(
     })
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct TimeoutBackoff {
+    count: u32,
+    pub spool_full: bool,
+}
+
+impl TimeoutBackoff {
+    fn delay(&self) -> Duration {
+        let exponent = self.count.saturating_sub(1).min(5);
+        Duration::from_secs((30 << exponent).min(900))
+    }
+}
+
+pub(super) fn active_timeout(path: &Path) -> Option<TimeoutBackoff> {
+    let file = File::open(path).ok()?;
+    let backoff = read_timeout(&file)?;
+    let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    (age < backoff.delay()).then_some(backoff)
+}
+
+fn read_timeout(file: &File) -> Option<TimeoutBackoff> {
+    serde_json::from_reader(file.take(SPOOL_LIMIT as u64)).ok()
+}
+
+pub(super) fn mark_timeout(path: &Path, spool_full: bool) -> io::Result<()> {
+    create_marker(path, |directory| {
+        let count = File::open(path)
+            .ok()
+            .and_then(|file| read_timeout(&file))
+            .map_or(1, |backoff| backoff.count.saturating_add(1));
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut temp, &TimeoutBackoff { count, spool_full })?;
+        // The published file's modification time is the time of the last timeout.
+        temp.persist(path)?;
+        Ok(())
+    })
+}
+
+pub(super) fn clear_timeout(path: &Path) -> io::Result<()> {
+    if path.is_file() {
+        let directory = path.parent().expect("a timeout marker has a directory");
+        let _lock = lock_file(&directory.with_extension("lock"))?;
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 fn create_marker(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let parent = path.parent().expect("a marker has a directory");
     fs::create_dir_all(parent)?;
@@ -232,7 +293,7 @@ fn create_marker(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io
         return write(parent);
     };
     let _lock = lock_file(&directory.with_extension("lock"))?;
-    if !marker_directory_has_space(&directory)? {
+    if !path.is_file() && !marker_directory_has_space(&directory)? {
         let cutoff = marker_cutoff(SystemTime::now());
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
@@ -440,6 +501,29 @@ mod tests {
     use gix_testtools::TestResult;
 
     use super::*;
+
+    #[test]
+    fn timeout_delay_doubles_up_to_fifteen_minutes() {
+        for (count, seconds) in [
+            (1, 30),
+            (2, 60),
+            (3, 120),
+            (4, 240),
+            (5, 480),
+            (6, 900),
+            (u32::MAX, 900),
+        ] {
+            assert_eq!(
+                TimeoutBackoff {
+                    count,
+                    spool_full: false
+                }
+                .delay(),
+                Duration::from_secs(seconds),
+                "backoff after {count} consecutive timeouts"
+            );
+        }
+    }
 
     #[test]
     fn marker_cutoff_at_the_epoch() {

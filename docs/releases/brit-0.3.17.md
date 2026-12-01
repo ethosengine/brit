@@ -7,6 +7,9 @@ Brit 0.3.17 adds a machine-readable identity for tool stores probing a candidate
 - **Version and help displays skip feedback capture.** A successful display spawns no
   recorder and writes no feedback marker or spool entry. Usage errors still capture
   the `refused` outcome.
+- **Recorder timeouts retry per feedback root, session, and recorder identity.** The
+  2 s recorder wait still applies. The retry delay starts at 30 s, doubles after each
+  consecutive timeout up to 15 minutes, and resets after a successful capture.
 - **`brit --version --json` prints one compact JSON line.** The fields are `id` (always
   `brit`), `version`, `sourceCommit`, `sourceState`, and `frontendPresets` (an array).
   The exact forms `brit --json --version`, `brit -V --json` and `brit --json -V` print the same line.
