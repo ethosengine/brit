@@ -18,3 +18,4 @@ Brit 0.3.18 handles submodule pin changes when switching branches and fetching p
 | --- | --- | --- |
 | `brit-cli` | 0.3.17 | 0.3.18 |
 | `gitoxide-core` | 0.64.11 | 0.64.12 |
+| `gitoxide` | 0.61.11 | 0.61.12 |

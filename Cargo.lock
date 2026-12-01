@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide"
-version = "0.61.11"
+version = "0.61.12"
 dependencies = [
  "anstream",
  "anyhow",
