@@ -184,9 +184,10 @@ exit 47
         let calls = std::fs::read_to_string(fixture.state.path().join("calls"))?;
         assert_eq!(
             calls.lines().count(),
-            3,
+            2,
             "quiet leaves capture enabled; a refusing recorder is tried once per claim \
-             (rev-parse, help and the stash bridge), and a repeated claim is not retried"
+             (rev-parse and the stash bridge; a help display captures nothing), and a \
+             repeated claim is not retried"
         );
         Ok(())
     }
