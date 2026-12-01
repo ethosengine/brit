@@ -93,6 +93,22 @@ Both directories have the same limits:
 | `feedback-markers/`, `feedback-notices/` | 4096 entries each. At the limit, Brit removes regular files last modified more than 7 days ago and never removes `*.lock` files. If the directory is still at 4096 entries, Brit skips writing the marker: the recorder may run again, or the notice may print again, but no record is lost. |
 | `feedback-spool/` | 256 `.json` records, at most 1024 bytes each. See [Spool v1](#spool-v1). |
 
+## Qualification pair
+
+`epr feedback qualify` runs both probes in a local repository. The same
+contract applies with one commit or an unborn HEAD.
+
+| Command | Exit code | Recorder operation | Recorder outcome |
+| --- | --- | --- | --- |
+| `brit status --no-write` | 0 | `status` | `passed` |
+| `brit log --unknown-secret-option` | 2 | `log` | `refused` |
+
+The status probe records claim `brit/command:status`, leaves `.git` and the
+worktree untouched, and needs no network. The refusal keeps the unknown
+option text out of the recorder input. For the same emitter, a successful
+capture is recorded once per claim, outcome, and session. A fresh session ID
+records it again. The `qualification_pair_contract` test pins this behavior.
+
 ## Spool v1
 
 An unavailable recorder is recorded in `brit/feedback-spool/` under the

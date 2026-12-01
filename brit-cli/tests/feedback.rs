@@ -223,6 +223,7 @@ fn absent_or_stalled_recorder_cannot_change_command_results() {
 #[cfg(unix)]
 mod markers {
     use std::{
+        collections::BTreeMap,
         fs,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
@@ -283,6 +284,101 @@ mod markers {
         fn calls(&self) -> TestResult<usize> {
             Ok(fs::read_to_string(self.root.path().join("calls"))?.lines().count())
         }
+    }
+
+    /// Epr's `feedback qualify` depends on this pair, so changing it is a cross-repo break.
+    /// With one commit or an unborn HEAD, `status --no-write` exits 0 and leaves the repository
+    /// untouched while recording claim `brit/command:status`, operation `status`, and outcome `passed`.
+    /// `log --unknown-secret-option` exits 2 and records `log` and `refused` without the option text.
+    /// A successful capture is recorded once per claim, outcome, and session for the same emitter.
+    #[test]
+    fn qualification_pair_contract() -> TestResult {
+        fn snapshot(root: &Path) -> TestResult<BTreeMap<PathBuf, (SystemTime, u64)>> {
+            let mut paths = BTreeMap::new();
+            let mut pending = vec![root.to_owned()];
+            while let Some(path) = pending.pop() {
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.is_dir() {
+                    for entry in fs::read_dir(&path)? {
+                        pending.push(entry?.path());
+                    }
+                }
+                paths.insert(path, (metadata.modified()?, metadata.len()));
+            }
+            Ok(paths)
+        }
+
+        for (state, has_commit) in [("one commit", true), ("unborn HEAD", false)] {
+            let fixture = Fixture {
+                root: tempfile::tempdir()?,
+            };
+            fs::create_dir(fixture.root.path().join("bin"))?;
+            // Recorder logs, cache, and state live outside the repository snapshot.
+            let repo = fixture.root.path().join("repo");
+            fs::create_dir(&repo)?;
+            gix_testtools::git(&repo, "init")?;
+            if has_commit {
+                let tracked = repo.join("tracked");
+                fs::write(&tracked, "tracked\n")?;
+                gix_testtools::git(&repo, "add tracked")?;
+                gix_testtools::git(&repo, "commit -m fixture")?;
+                // Give an index refresh a stat change to write back.
+                fs::File::open(tracked)?.set_modified(UNIX_EPOCH + Duration::from_secs(1))?;
+            }
+
+            fixture.recorder(
+                r#"printf '%s\n' "$EPR_FEEDBACK_CLAIM" "$@" > "$FEEDBACK_TEST_ARGS"
+exit 0
+"#,
+            )?;
+            let captured = fixture.root.path().join("recorder-input");
+            let run = |session: &str, args: &[&str], code: i32| -> TestResult {
+                let out = fixture
+                    .command(session)
+                    .current_dir(&repo)
+                    .env("EPR_FEEDBACK_ROOT", &repo)
+                    .env("FEEDBACK_TEST_ARGS", &captured)
+                    .args(args)
+                    .output()?;
+                assert_eq!(out.status.code(), Some(code), "{state}: {args:?}: {out:?}");
+                Ok(())
+            };
+
+            let status = ["status", "--no-write"];
+            let before = snapshot(&repo)?;
+            run("first", &status, 0)?;
+            assert_eq!(fixture.calls()?, 1, "{state}: status is captured once");
+            let capture = fs::read_to_string(&captured)?;
+            assert_eq!(
+                capture.lines().next(),
+                Some("brit/command:status"),
+                "{state}: {capture}"
+            );
+            assert!(capture.contains("--operation\nstatus\n"), "{state}: {capture}");
+            assert!(capture.contains("--outcome\npassed\n"), "{state}: {capture}");
+            assert_eq!(
+                snapshot(&repo)?,
+                before,
+                "{state}: status leaves the repository untouched"
+            );
+
+            run("first", &["log", "--unknown-secret-option"], 2)?;
+            assert_eq!(
+                fixture.calls()?,
+                2,
+                "{state}: log refusal is captured in the same session"
+            );
+            let capture = fs::read_to_string(&captured)?;
+            assert!(capture.contains("--operation\nlog\n"), "{state}: {capture}");
+            assert!(capture.contains("--outcome\nrefused\n"), "{state}: {capture}");
+            assert!(!capture.contains("unknown-secret-option"), "{state}: {capture}");
+
+            run("first", &status, 0)?;
+            assert_eq!(fixture.calls()?, 2, "{state}: the same session skips repeat capture");
+            run("second", &status, 0)?;
+            assert_eq!(fixture.calls()?, 3, "{state}: a fresh session captures status again");
+        }
+        Ok(())
     }
 
     #[test]
