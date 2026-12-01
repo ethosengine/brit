@@ -27,4 +27,4 @@ Brit 0.3.17 adds a machine-readable identity for tool stores probing a candidate
 
 | Crate | 0.3.16 release | 0.3.17 release |
 | --- | --- | --- |
-| TODO | | to be allocated at release |
+| `brit-cli` | 0.3.16 | 0.3.17 |
