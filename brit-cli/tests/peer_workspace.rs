@@ -1,0 +1,99 @@
+//! Two independent checkout roots, observed from both ends through the public CLI.
+#![cfg(unix)]
+
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+use serde_json::Value;
+
+fn run(state: &Path, repo: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
+    gix_testtools::configure_git_environment(&mut command, repo);
+    command
+        .current_dir(repo)
+        .env("XDG_STATE_HOME", state)
+        .arg("peer")
+        .args(args)
+        .output()
+        .expect("run brit peer")
+}
+
+#[test]
+fn attach_check_and_observe_from_either_repo() -> gix_testtools::Result<()> {
+    let temp = gix_testtools::tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    let a = temp.path().join("team-a");
+    let b = temp.path().join("team-b");
+    for dir in [&a, &b] {
+        fs::create_dir(dir)?;
+        gix_testtools::git(dir, "init")?;
+        fs::write(
+            dir.join("identity"),
+            dir.file_name().expect("team name").as_encoded_bytes(),
+        )?;
+        fs::write(dir.join("lib"), "hello\n")?;
+        fs::write(
+            dir.join("check"),
+            r#"#!/bin/sh
+set -eu
+lib="$BRIT_PEER_ROOT/lib"
+test "$(cat "$lib")" = hello
+printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib")"
+"#,
+        )?;
+        fs::set_permissions(dir.join("check"), fs::Permissions::from_mode(0o755))?;
+        fs::write(
+            dir.join("wrong"),
+            "#!/bin/sh\nprintf '{\"loadedPath\":\"/bin/sh\",\"loadedBlob\":\"\"}'\n",
+        )?;
+        fs::set_permissions(dir.join("wrong"), fs::Permissions::from_mode(0o755))?;
+        gix_testtools::git(dir, "add .")?;
+        gix_testtools::git(dir, "commit -m init")?;
+    }
+    let invoke = |repo: &Path, args: &[&str]| {
+        let output = run(&state, repo, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).expect("peer JSON")
+    };
+    invoke(&a, &["attach", "../team-b"]);
+    invoke(&b, &["attach", "../team-a"]);
+    assert!(!run(&state, &a, &["attach", "."]).status.success());
+    let before = invoke(&b, &["status", "--json"]);
+    assert_eq!(before["pairs"].as_array().expect("pairs").len(), 1);
+    assert!(before["pairs"][0]["lastCheck"].is_null());
+    invoke(&a, &["check", "--peer", "../team-b", "--", "check"]);
+    let checked = invoke(&b, &["status", "--json"]);
+    let evidence = &checked["pairs"][0]["lastCheck"];
+    assert_eq!(evidence["current"], true);
+    let receipt = &evidence["receipt"];
+    assert_ne!(receipt["focusCommit"], receipt["peerCommit"]);
+    let object = state
+        .join("brit/peers")
+        .join(evidence["cid"].as_str().expect("receipt CID"));
+    assert_eq!(
+        brit_epr::BritCid::compute_bytes(&fs::read(object)?).to_string(),
+        evidence["cid"]
+    );
+    assert!(!receipt.to_string().contains(temp.path().to_str().expect("temp path")));
+    fs::write(b.join("untracked"), "local")?;
+    assert_eq!(
+        invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        false
+    );
+    let dirty = invoke(&a, &["check", "--peer", "../team-b", "--", "check"]);
+    assert_eq!(dirty["receipt"]["clean"], false);
+    fs::remove_file(b.join("untracked"))?;
+    assert_eq!(
+        invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        false
+    );
+    let wrong = run(&state, &a, &["check", "--peer", "../team-b", "--", "wrong"]);
+    assert!(!wrong.status.success());
+    assert!(invoke(&b, &["status", "--json"])["pairs"][0]["lastCheck"].is_null());
+    fs::rename(&a, temp.path().join("moved"))?;
+    assert_eq!(invoke(&b, &["status", "--json"])["pairs"][0]["status"], "unavailable");
+    Ok(())
+}

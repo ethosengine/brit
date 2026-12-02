@@ -31,6 +31,7 @@ by itself prove authorship, permission, elected-head authority or availability.
 | --- | --- |
 | Git | Inspection and operations including status, diff, log, clone, fetch and push; use each command's help for its actual contract. |
 | `brit build` | Build graph discovery, affected-step analysis, plans, fingerprints and baseline refs. This namespace plans builds; it is not a complete build/release executor. |
+| `brit peer` | Attach independent checkouts locally, check the actual source pair, and use installed EPR for review and scoped discovery. |
 | `brit snapshot` | Seal a selected Git tree into an explicit local content store, verify its closure, restore supported content to a fresh directory, or export its exact Git tree into another object database. |
 | `brit-epr` / `brit-verify` | Covenant trailer parsing and structural pillar validation. These do not automatically authorize publication. |
 | `brit-build-ref` | Separate supporting executable for build evidence and metadata operations; not a synonym for `brit verify`. |
@@ -50,6 +51,38 @@ binary. Rakia remains a separately owned build/release concern; Brit consumes it
 published libraries. The old invocation name `rakia` has a deprecated
 compatibility path, but installation does not require renaming binaries or
 replacing a standalone Rakia installation.
+
+### Work on two repositories in one workspace
+
+With sibling checkouts at `/projects/team-a` and `/projects/team-b`, open both
+folders in Che. Attach once and inspect from either checkout.
+
+```sh
+brit -C /projects/team-a peer attach ../team-b
+brit -C /projects/team-b peer status
+brit -C /projects/team-a peer check --peer ../team-b -- tests/check-peer
+```
+
+The check is a tracked executable relative to team-a. It gets the absolute
+team-b path in `BRIT_PEER_ROOT`. It runs its integration assertions, writes
+diagnostics to stderr, and reports one JSON object on stdout on success.
+Report `loadedPath` from the dependency the runtime actually loaded and
+`loadedBlob` as the Git blob ID of the bytes it consumed. Brit compares both
+against the selected checkout and records the check and dependency paths and
+blob IDs, both commit IDs, and a content address of the arguments. Trust in
+the runtime observation depends on the named check. A dirty pair produces a
+local observation. Sharing includes evidence only for a current clean pair.
+
+Attachments and check receipts live under `$XDG_STATE_HOME/brit/peers` (default
+`~/.local/state/brit/peers`). Each repo keeps its own refs and release pins.
+Status displays matching gitlinks when a submodule fetch URL matches the
+attached checkout's origin. For a governance reading, add
+`--target refs/heads/main --source refs/heads/topic` to `peer status`.
+`--peer-target` and `--peer-source` select different branches in the sibling.
+`brit peer review` forwards proposal actions to EPR. `brit peer share --help`
+lists the sender's target refs and recipient options. `brit peer discover`
+uses EPR's authenticated discovery with the recipient's local checkouts.
+Use `brit peer read` to verify a saved discovery receipt against local anchors.
 
 ### Not yet a drop-in daily driver
 
