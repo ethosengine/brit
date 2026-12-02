@@ -122,3 +122,124 @@ fn explicit_association_distinguishes_gitlink_index_checkout_and_candidate() {
     assert_eq!(fs::read(base.join("disconnected/lib")).unwrap(), b"local");
     assert!(fixture(&a, &["ls-files", "--unmerged"]).contains(&second));
 }
+
+#[test]
+fn ambiguous_locators_fork_cutover_and_rollback_preserve_each_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = gix_testtools::tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let producer = base.join("producer");
+    let consumer = base.join("consumer");
+    let sibling = base.join("sibling");
+    let private = base.join("state");
+    for root in [&producer, &consumer] {
+        fs::create_dir(root).unwrap();
+        fixture(root, &["init", "-q"]);
+    }
+    fs::write(producer.join("lib"), "first").unwrap();
+    fixture(&producer, &["add", "lib"]);
+    fixture(&producer, &["commit", "-qm", "first"]);
+    let first = fixture(&producer, &["rev-parse", "HEAD"]);
+    fixture(base, &["clone", "-q", "producer", "sibling"]);
+    for name in ["dep", "mirror"] {
+        fixture(
+            &consumer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                producer.to_str().unwrap(),
+                name,
+            ],
+        );
+    }
+    fs::write(
+        consumer.join("check"),
+        r#"#!/bin/sh
+set -eu
+case "$1" in nested) input="$PWD/dep/lib";; *) input="$BRIT_PEER_ROOT/lib";; esac
+test "$(cat "$input")" = "$2"
+printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$input" "$(git hash-object "$input")"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(consumer.join("check"), fs::Permissions::from_mode(0o755)).unwrap();
+    fixture(&consumer, &["add", "check"]);
+    fixture(&consumer, &["commit", "-qm", "ship dependency"]);
+    let shipped = fixture(&consumer, &["rev-parse", "HEAD"]);
+    let pair = |args: &[&str]| read(&consumer, &private, args);
+    pair(&["attach", "../sibling"]);
+    let member = &pair(&["status", "--json"])["pairs"][0]["members"][0];
+    assert!(member["gitlinks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["association"] == "ambiguous-origin"));
+    assert!(!call(&consumer, &private, &["diff", "../sibling"]).status.success());
+    pair(&["attach", "../sibling", "--gitlink", "dep"]);
+    pair(&["check", "--peer", "../sibling", "--", "check", "peer", "first"]);
+    assert!(!call(
+        &consumer,
+        &private,
+        &["check", "--peer", "../sibling", "--", "check", "nested", "first"]
+    )
+    .status
+    .success());
+    fs::write(sibling.join("lib"), "fork").unwrap();
+    fixture(&sibling, &["commit", "-qam", "fork"]);
+    let fork = fixture(&sibling, &["rev-parse", "HEAD"]);
+    fs::write(producer.join("lib"), "second").unwrap();
+    fixture(&producer, &["commit", "-qam", "second"]);
+    let second = fixture(&producer, &["rev-parse", "HEAD"]);
+    fixture(&sibling, &["fetch", "-q", "origin"]);
+    fixture(&consumer, &["update-index", "--cacheinfo", "160000", &second, "dep"]);
+    fixture(&consumer, &["commit", "-qm", "select second"]);
+    fixture(&sibling, &["remote", "set-url", "origin", "unused-private-alias"]);
+    let diff = pair(&["diff", "../sibling"]);
+    assert_eq!(diff["gitlink"]["association"], "explicit");
+    assert_eq!(diff["commits"]["candidateOnly"], serde_json::json!([fork]));
+    assert_eq!(diff["commits"]["selectedOnly"], serde_json::json!([second]));
+    pair(&["check", "--peer", "../sibling", "--", "check", "peer", "fork"]);
+    fixture(
+        base,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "-q",
+            "--recursive",
+            "consumer",
+            "plain",
+        ],
+    );
+    assert_eq!(fs::read(base.join("plain/dep/lib")).unwrap(), b"second");
+    fixture(&consumer, &["update-index", "--cacheinfo", "160000", &first, "dep"]);
+    fixture(&consumer, &["commit", "-qm", "restore selected release"]);
+    assert_eq!(pair(&["diff", "../sibling"])["gitlink"]["commit"], first);
+    fixture(&consumer, &["mv", "dep", "renamed"]);
+    fixture(&consumer, &["commit", "-qm", "rename gitlink"]);
+    assert_eq!(pair(&["diff", "../sibling"])["gitlink"]["representation"], "peer-only");
+    pair(&["attach", "../sibling", "--gitlink", "renamed"]);
+    assert_eq!(pair(&["diff", "../sibling"])["gitlink"]["path"], "renamed");
+    fixture(&consumer, &["rm", "-fq", "renamed"]);
+    fixture(
+        &consumer,
+        &["commit", "-qm", "fixture consumer retires nested dependency"],
+    );
+    assert_eq!(pair(&["diff", "../sibling"])["gitlink"]["representation"], "peer-only");
+    pair(&["detach", "../sibling"]);
+    pair(&["attach", "../sibling"]);
+    assert_eq!(
+        pair(&["status", "--json"])["pairs"][0]["representations"][0],
+        "peer-only"
+    );
+    assert_eq!(fixture(&sibling, &["rev-parse", "HEAD"]), fork);
+    fixture(&base.join("plain"), &["checkout", "-q", &shipped]);
+    fixture(
+        &base.join("plain"),
+        &["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+    );
+    assert_eq!(fs::read(base.join("plain/dep/lib")).unwrap(), b"first");
+}

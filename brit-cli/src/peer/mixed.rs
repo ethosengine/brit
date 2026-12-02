@@ -11,6 +11,7 @@ use std::{
 struct Link {
     commit: Option<gix::ObjectId>,
     index: [Option<gix::ObjectId>; 4],
+    modes: [Option<u32>; 4],
     hint: bool,
 }
 
@@ -28,7 +29,17 @@ fn selections(root: &Path) -> Result<BTreeMap<PathBuf, Link>> {
     let index = repo.index_or_empty()?;
     for entry in index.entries().iter().filter(|e| e.mode.is_submodule()) {
         let path = gix::path::from_bstr(entry.path(&index))?.into_owned();
-        links.entry(path).or_default().index[entry.stage_raw() as usize] = Some(entry.id);
+        links.entry(path).or_default();
+    }
+    use gix::index::entry::Stage;
+    for (path, link) in &mut links {
+        let bytes = gix::path::into_bstr(path.as_path())?;
+        for stage in [Stage::Unconflicted, Stage::Base, Stage::Ours, Stage::Theirs] {
+            if let Some(entry) = index.entry_by_path_and_stage(&bytes, stage) {
+                link.index[stage as usize] = Some(entry.id);
+                link.modes[stage as usize] = Some(entry.mode.bits());
+            }
+        }
     }
     Ok(links)
 }
@@ -75,20 +86,43 @@ pub(super) fn links(root: &Path, candidate: Option<&Path>, explicit: Option<&Pat
         links.entry(path.to_owned()).or_default();
     }
     let hints = links.values().filter(|l| l.hint).count();
-    Ok(links.into_iter().map(|(path, link)| {
+    let mut readings = Vec::new();
+    for (path, link) in links {
         let nested = observe_nested(root, &path);
-        let association = if explicit == Some(&path) { "explicit" }
-            else if !link.hint || explicit.is_some() { "unmapped" }
-            else if hints > 1 { "ambiguous-origin" } else { "origin-hint" };
-        let representation = if association == "explicit" && candidate == Some(root.join(&path).as_path()) { "linked-nested" }
-            else if matches!(association, "explicit" | "origin-hint") { "parallel-sibling" }
-            else { "gitlink-only" };
+        let association = if explicit == Some(&path) {
+            "explicit"
+        } else if !link.hint || explicit.is_some() {
+            "unmapped"
+        } else if hints > 1 {
+            "ambiguous-origin"
+        } else {
+            "origin-hint"
+        };
+        let present = link.commit.is_some() || link.index.iter().any(Option::is_some);
+        let representation = if !present {
+            "peer-only"
+        } else if association == "explicit" && candidate == Some(root.join(&path).as_path()) {
+            "linked-nested"
+        } else if matches!(association, "explicit" | "origin-hint") {
+            "parallel-sibling"
+        } else {
+            "gitlink-only"
+        };
         let stages = link.index.map(|id| id.map(|id| id.to_string()));
         let conflicted = stages[1..].iter().any(Option::is_some);
-        json!({"path":path,"commit":link.commit.map(|id|id.to_string()),"indexCommit":stages[0],
-             "indexStages":{"base":stages[1],"ours":stages[2],"theirs":stages[3]}, "conflicted":conflicted,
-             "staged":conflicted || link.index[0]!=link.commit, "nested":nested,"association":association,"representation":representation})
-    }).collect())
+        let modes = link.modes.map(|mode| mode.map(|bits| format!("{bits:o}")));
+        let staged_commit = (link.modes[0] == Some(0o160000))
+            .then_some(stages[0].as_ref())
+            .flatten();
+        readings.push(json!({
+            "path":path, "commit":link.commit.map(|id|id.to_string()), "indexCommit":staged_commit,
+            "indexStages":{"base":stages[1],"ours":stages[2],"theirs":stages[3]},
+            "indexModes":{"selected":modes[0],"base":modes[1],"ours":modes[2],"theirs":modes[3]},
+            "conflicted":conflicted, "staged":conflicted || link.index[0]!=link.commit,
+            "nested":nested, "association":association, "representation":representation
+        }));
+    }
+    Ok(readings)
 }
 
 fn revisions(repo: &gix::Repository, tip: gix::ObjectId, hide: gix::ObjectId) -> Result<Vec<String>> {
@@ -121,9 +155,10 @@ pub(super) fn diff(repo: &Path, other: &Path, selected: Option<&Path>) -> Result
     let (i, link) = matches.pop().unwrap();
     let source = &states[1 - i];
     let objects = gix::open(&source.root)?;
-    let candidate = objects.head_id()?.detach();
+    let candidate = source.commit.parse()?;
     let old = link["commit"].as_str().map(str::parse::<gix::ObjectId>).transpose()?;
     let range = match old.filter(|id| objects.find_commit(*id).is_ok()) {
+        Some(old) if old != candidate && objects.is_shallow()? => json!({"available":false,"reason":"shallow-history"}),
         Some(old) => {
             let ahead = revisions(&objects, candidate, old)?;
             let behind = revisions(&objects, old, candidate)?;
