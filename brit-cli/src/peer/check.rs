@@ -1,5 +1,5 @@
 //! Evidence binds a trusted integration check to the dependency file it reports loading.
-use super::{checkout, directory, pair, persist, Pair, State};
+use super::{attached, checkout, directory, persist, Pair, State};
 use anyhow::{ensure, Context, Result};
 use brit_epr::BritCid;
 use serde::{Deserialize, Serialize};
@@ -105,8 +105,7 @@ fn tracked_file(root: &Path, path: &Path, executable: bool) -> Result<(PathBuf, 
 }
 
 pub(super) fn check(repo: &Path, peer: &Path, command: Vec<String>) -> Result<Check> {
-    let (pair, file) = pair(repo, peer)?;
-    pair.attached(&file)?;
+    let (pair, file) = attached(repo, peer)?;
     let latest = file.with_extension("check");
     let mut lock =
         gix::lock::File::acquire_to_update_resource(&latest, gix::lock::acquire::Fail::Immediately, None, 0)?;
