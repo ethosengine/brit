@@ -211,14 +211,17 @@ impl Scope {
 
     /// The pair is already checked for physical continuity. Resolve only edges whose
     /// two cache paths identify those checkouts. Never infer a binding from an origin URL.
-    pub(super) fn pair_selections(&self, roots: &[PathBuf; 2]) -> Result<Value> {
+    pub(super) fn pair_selections(&self, roots: &[PathBuf; 2], verified: [bool; 2]) -> Result<Value> {
         let mut names = [None, None];
         for (name, cache) in &self.repositories {
             if !cache.cache.is_absolute() {
                 continue;
             }
-            let Ok(path) = cache.cache.canonicalize() else { continue };
-            if let Some(i) = roots.iter().position(|root| *root == path) {
+            // An offline endpoint can still be named by its recorded absolute path.
+            // Only verified endpoints may supply Git objects or current decisions.
+            if let Some(i) = roots.iter().enumerate().position(|(i, root)| {
+                root == &cache.cache || (verified[i] && cache.cache.canonicalize().as_ref().ok() == Some(root))
+            }) {
                 ensure!(
                     names[i].replace(name).is_none(),
                     "multiple scope names identify the same checkout"
@@ -237,6 +240,11 @@ impl Scope {
             let mut view =
                 json!({"from":edge.from,"to":edge.to,"path":edge.path,"registry":edge.registry,"tool":edge.tool});
             let result = (|| -> Result<Option<ObjectId>> {
+                let i = usize::from(&edge.from == right);
+                ensure!(
+                    verified[i],
+                    "consumer checkout is unavailable or its physical identity changed"
+                );
                 let repo = self.repo(&edge.from)?;
                 let (reference, revision) = self.accepted_tip(&edge.from, &repo)?;
                 view["acceptedRef"] = json!(reference);

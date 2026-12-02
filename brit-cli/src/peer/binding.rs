@@ -115,6 +115,12 @@ impl Pair {
         ))
     }
 
+    pub(super) fn explicit_binding(&self) -> Option<serde_json::Value> {
+        let (consumer, path) = self.gitlink.as_ref()?;
+        let root = self.roots.get(*consumer)?;
+        Some(serde_json::json!({"consumer":root,"path":path,"peer":self.roots[1-*consumer]}))
+    }
+
     pub(super) fn gitlink(&self, index: usize) -> Option<&Path> {
         self.gitlink
             .as_ref()

@@ -321,4 +321,54 @@ fn both_focuses_read_accepted_consumer_release_separately_from_head_and_index() 
     assert_eq!(edge["declaredCommit"], *released);
     assert_eq!(edge["gitlinkCommit"], *proposed);
     assert!(edge["releaseCommit"].is_null());
+    fixture(&consumer, &["branch", "-f", "accepted", &accepted]);
+    let moved = base.join("offline-producer");
+    fs::rename(&producer, &moved).unwrap();
+    let offline = status(&consumer);
+    let pair = &offline["pairs"][0];
+    assert_eq!(pair["status"], "unavailable");
+    assert_eq!(offline["gitlinks"][0]["representation"], "parallel-sibling");
+    assert_eq!(offline["gitlinks"][0]["associations"][0]["association"], "explicit");
+    assert_eq!(offline["gitlinks"][0]["associations"][0]["peerAvailable"], false);
+    let edge = &pair["acceptedSelections"]["edges"][0];
+    assert_eq!(edge["acceptedRevision"], accepted);
+    assert_eq!(edge["releaseCommit"], *released);
+    let absent = pair["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["root"] == serde_json::json!(producer))
+        .unwrap();
+    assert_eq!(absent["available"], false);
+    assert!(absent.get("commit").is_none());
+    fixture(base, &["clone", moved.to_str().unwrap(), producer.to_str().unwrap()]);
+    let replacement = status(&producer);
+    assert!(replacement["pairs"][0].get("members").is_none());
+    assert!(replacement["pairs"][0].get("acceptedSelections").is_none());
+    assert_eq!(
+        status(&consumer)["gitlinks"][0]["associations"][0]["peerAvailable"],
+        false
+    );
+    // The original producer cannot take a consumer decision from a substitute at its old path.
+    fs::rename(&producer, base.join("substitute-producer")).unwrap();
+    fs::rename(&moved, &producer).unwrap();
+    let offline_consumer = base.join("offline-consumer");
+    fs::rename(&consumer, &offline_consumer).unwrap();
+    fixture(
+        base,
+        &["clone", offline_consumer.to_str().unwrap(), consumer.to_str().unwrap()],
+    );
+    let held = status(&producer);
+    let pair = &held["pairs"][0];
+    assert_eq!(pair["attachment"]["path"], "dep");
+    assert_eq!(pair["acceptedSelections"]["edges"][0]["status"], "held");
+    assert!(pair["acceptedSelections"]["edges"][0].get("releaseCommit").is_none());
+    assert!(status(&consumer)["pairs"][0].get("attachment").is_none());
+    fs::rename(&consumer, base.join("substitute-consumer")).unwrap();
+    fs::rename(&offline_consumer, &consumer).unwrap();
+    fs::rename(&producer, &moved).unwrap();
+    read(&consumer, &private, &["detach", "../producer"]);
+    let detached = status(&consumer);
+    assert_eq!(detached["gitlinks"][0]["representation"], "gitlink-only");
+    assert!(detached["pairs"].as_array().unwrap().is_empty());
 }

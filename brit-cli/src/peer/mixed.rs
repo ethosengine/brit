@@ -148,7 +148,7 @@ pub(super) fn focus_links(focus: &Path, pairs: &[Value]) -> Result<Vec<Value>> {
                 .flatten()
                 .find(|entry| entry["path"] == link["path"] && entry["association"] != "unmapped")
             {
-                associations.push(json!({"peer":members[1-index]["root"], "representation":observed["representation"], "association":observed["association"]}));
+                associations.push(json!({"peer":members[1-index]["root"], "peerAvailable":members[1-index]["available"], "representation":observed["representation"], "association":observed["association"]}));
             }
         }
         let representations: std::collections::BTreeSet<_> = associations

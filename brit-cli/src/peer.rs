@@ -191,6 +191,40 @@ fn review(root: &Path, target: &str, source: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+fn member_reading(state: &State, links: &[Value]) -> Result<Value> {
+    let mut member = serde_json::to_value(state)?;
+    member["available"] = json!(true);
+    member["matchingGitlinks"] = json!(links
+        .iter()
+        .filter(|v| v["commit"].is_string() && matches!(v["association"].as_str(), Some("explicit" | "origin-hint")))
+        .map(|v| json!({"path":v["path"],"commit":v["commit"]}))
+        .collect::<Vec<_>>());
+    member["gitlinks"] = json!(links);
+    Ok(member)
+}
+
+fn add_review(member: &mut Value, root: &Path, target: &str, source: &str) {
+    let started = std::time::Instant::now();
+    member["review"] =
+        review(root, target, source).unwrap_or_else(|error| json!({"status":"unresolved","reason":error.to_string()}));
+    member["reviewLookupElapsedMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+}
+
+fn representations(members: &[Value]) -> Value {
+    let values: std::collections::BTreeSet<_> = members
+        .iter()
+        .filter_map(|m| m["gitlinks"].as_array())
+        .flatten()
+        .filter_map(|l| l["representation"].as_str())
+        .filter(|r| *r != "gitlink-only")
+        .collect();
+    if values.is_empty() {
+        json!(["peer-only"])
+    } else {
+        json!(values)
+    }
+}
+
 fn status(
     repo: &Path,
     scope: Option<&Path>,
@@ -217,18 +251,35 @@ fn status(
         let states = match pair.states() {
             Ok(states) => states,
             Err(error) => {
-                let evidence = if pair.recognizes_focus(&focus) {
-                    last_check(&path)?
-                        .map(|c| -> Result<Value> {
-                            Ok(json!({"cid":c.receipt.cid()?, "current":false,"receipt":c.receipt}))
-                        })
-                        .transpose()?
-                } else {
-                    None
-                };
-                pairs.push(
-                    json!({"roots":pair.roots,"status":"unavailable","reason":error.to_string(),"lastCheck":evidence}),
-                );
+                let mut reading =
+                    json!({"roots":pair.roots,"status":"unavailable","reason":error.to_string(),"lastCheck":null});
+                if pair.recognizes_focus(&focus) {
+                    let index = usize::from(pair.roots[1] == focus);
+                    let other = &pair.roots[1 - index];
+                    let mut members = pair.roots.each_ref().map(|root| json!({"root":root,"available":false}));
+                    let explicit = pair.gitlink(index);
+                    if let Ok(state) = inspect(&focus) {
+                        let links = mixed::links(&focus, explicit.map(|_| other.as_path()), explicit)?;
+                        members[index] = member_reading(&state, &links)?;
+                        if let Some((target, source)) = refs {
+                            add_review(&mut members[index], &focus, target, source);
+                        }
+                        reading["representations"] = representations(&members);
+                    }
+                    reading["members"] = json!(members);
+                    if let Some(binding) = pair.explicit_binding() {
+                        reading["attachment"] = binding;
+                    }
+                    if let Some(scope) = &scope {
+                        let verified = [index == 0, index == 1];
+                        reading["acceptedSelections"] = scope.pair_selections(&pair.roots, verified)?;
+                    }
+                    if let Some(check) = last_check(&path)? {
+                        reading["lastCheck"] =
+                            json!({"cid":check.receipt.cid()?, "current":false,"receipt":check.receipt});
+                    }
+                }
+                pairs.push(reading);
                 continue;
             }
         };
@@ -239,39 +290,20 @@ fn status(
             .transpose()?;
         let mut members = Vec::new();
         for (index, state) in states.iter().enumerate() {
-            let mut member = serde_json::to_value(state)?;
             let links = mixed::links(&state.root, Some(&states[1 - index].root), pair.gitlink(index))?;
-            member["matchingGitlinks"] = json!(links
-                .iter()
-                .filter(|v| v["commit"].is_string()
-                    && (v["association"] == "explicit" || v["association"] == "origin-hint"))
-                .map(|v| json!({"path":v["path"], "commit":v["commit"]}))
-                .collect::<Vec<_>>());
-            member["gitlinks"] = json!(links);
+            let mut member = member_reading(state, &links)?;
             let selected = if state.root == focus { refs } else { peer_refs.or(refs) };
             if let Some((target, source)) = selected {
-                let started = std::time::Instant::now();
-                member["review"] = review(&state.root, target, source)
-                    .unwrap_or_else(|error| json!({"status":"unresolved","reason":error.to_string()}));
-                member["reviewLookupElapsedMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+                add_review(&mut member, &state.root, target, source);
             }
             members.push(member);
         }
-        let representations: std::collections::BTreeSet<_> = members
-            .iter()
-            .filter_map(|member| member["gitlinks"].as_array())
-            .flatten()
-            .filter_map(|link| link["representation"].as_str())
-            .filter(|r| *r != "gitlink-only")
-            .collect();
-        let representations = if representations.is_empty() {
-            vec!["peer-only"]
-        } else {
-            representations.into_iter().collect()
-        };
-        let mut reading = json!({"members":members,"representations":representations,"lastCheck":evidence});
+        let mut reading = json!({"members":members,"representations":representations(&members),"lastCheck":evidence});
+        if let Some(binding) = pair.explicit_binding() {
+            reading["attachment"] = binding;
+        }
         if let Some(scope) = &scope {
-            reading["acceptedSelections"] = scope.pair_selections(&pair.roots)?;
+            reading["acceptedSelections"] = scope.pair_selections(&pair.roots, [true, true])?;
         }
         pairs.push(reading);
     }
@@ -336,9 +368,12 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
                     if let Some(cid) = pair["lastCheck"]["cid"].as_str() {
                         crate::output::print_line(&format!("  Historical check {cid}"))?;
                     }
-                    continue;
                 }
                 for member in pair["members"].as_array().into_iter().flatten() {
+                    if member["available"] == false {
+                        crate::output::print_line(&format!("  {} unavailable", member["root"]))?;
+                        continue;
+                    }
                     crate::output::print_line(&format!(
                         "  {}  {}  {}",
                         member["root"],
