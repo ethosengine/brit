@@ -38,6 +38,13 @@ impl Check {
             && states.iter().all(|s| !s.dirty)
             && self.focus_commit == states[focus].commit
             && self.peer_commit == states[1 - focus].commit
+            && matches_input(&states[focus].root, &self.check_path, &self.check_blob, true)
+            && matches_input(
+                &states[1 - focus].root,
+                &self.dependency_path,
+                &self.dependency_blob,
+                false,
+            )
     }
 
     pub(super) fn cid(&self) -> Result<String> {
@@ -65,11 +72,23 @@ pub(super) fn last_check(file: &Path) -> Result<Option<LocalCheck>> {
     }
 }
 
-fn tracked_file(root: &Path, path: &Path) -> Result<(PathBuf, String, bool)> {
+// Status can omit a skip-worktree or assume-unchanged entry. Reopen the recorded paths:
+// a receipt is historical as long as either input cannot be reproduced from this checkout.
+fn matches_input(root: &Path, relative: &Path, blob: &str, executable: bool) -> bool {
+    tracked_file(root, &root.join(relative), executable)
+        .is_ok_and(|(path, actual, committed)| path == relative && actual == blob && committed)
+}
+
+fn tracked_file(root: &Path, path: &Path, executable: bool) -> Result<(PathBuf, String, bool)> {
     let absolute = path.canonicalize()?;
     let relative = absolute
         .strip_prefix(root)
         .context("reported file is outside the selected checkout")?;
+    let metadata = fs::metadata(&absolute)?;
+    ensure!(metadata.is_file(), "input must be a regular worktree file");
+    if cfg!(unix) && executable {
+        ensure!(gix::fs::is_executable(&metadata), "check must be executable");
+    }
     let repo = gix::open(root)?;
     let tree = repo.head_tree()?;
     let entry = tree
@@ -77,7 +96,12 @@ fn tracked_file(root: &Path, path: &Path) -> Result<(PathBuf, String, bool)> {
         .context("input must be tracked in HEAD")?;
     ensure!(entry.mode().is_blob(), "input must be a regular tracked file");
     let actual = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &fs::read(&absolute)?)?;
-    Ok((relative.to_owned(), actual.to_string(), actual == entry.id().detach()))
+    let mode_matches = !cfg!(unix) || !executable || entry.mode().is_executable();
+    Ok((
+        relative.to_owned(),
+        actual.to_string(),
+        mode_matches && actual == entry.id().detach(),
+    ))
 }
 
 pub(super) fn check(repo: &Path, peer: &Path, command: Vec<String>) -> Result<Check> {
@@ -111,7 +135,7 @@ fn execute(pair: &Pair, repo: &Path, command: &[String]) -> Result<LocalCheck> {
     let executable = root
         .join(command.first().context("a tracked check command is required")?)
         .canonicalize()?;
-    let (check_path, check_blob, check_committed) = tracked_file(root, &executable)?;
+    let (check_path, check_blob, check_committed) = tracked_file(root, &executable, true)?;
     let output = Process::new(&executable)
         .args(&command[1..])
         .current_dir(root)
@@ -123,14 +147,14 @@ fn execute(pair: &Pair, repo: &Path, command: &[String]) -> Result<LocalCheck> {
     let reported: RuntimeInput = serde_json::from_slice(&output.stdout)
         .context("check must report its loadedPath (absolute) and loadedBlob (Git blob ID) on stdout")?;
     ensure!(reported.loaded_path.is_absolute(), "loadedPath must be absolute");
-    let (dependency_path, dependency_blob, dependency_committed) = tracked_file(peer, &reported.loaded_path)?;
+    let (dependency_path, dependency_blob, dependency_committed) = tracked_file(peer, &reported.loaded_path, false)?;
     ensure!(
         reported.loaded_blob == dependency_blob,
         "reported dependency bytes differ from selected peer"
     );
     let after = pair.states()?;
     ensure!(before == after, "checkouts changed during the check");
-    Ok(LocalCheck {
+    let observation = LocalCheck {
         focus,
         receipt: Check {
             version: 1,
@@ -143,5 +167,10 @@ fn execute(pair: &Pair, repo: &Path, command: &[String]) -> Result<LocalCheck> {
             dependency_blob,
             clean: check_committed && dependency_committed && before.iter().all(|s| !s.dirty),
         },
-    })
+    };
+    ensure!(
+        !observation.receipt.clean || observation.current(&after),
+        "recorded inputs changed during the check"
+    );
+    Ok(observation)
 }
