@@ -268,6 +268,8 @@ impl Scope {
 struct Reading {
     focus: String,
     revision: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    legacy_checkouts_retained: bool,
     nodes: Vec<Value>,
     edges: Vec<Value>,
     complete: bool,
@@ -280,11 +282,11 @@ fn save_progress(dir: &Path, reading: &Reading, finished: bool) -> Result<()> {
     }
     checkpoint(
         &dir.join("peer-materialization.json"),
-        &json!({"format":"brit-peer-materialization-v1","reading":value}),
+        &json!({"format":"brit-peer-materialization-v2","reading":value}),
     )
 }
 
-fn traverse(options: &GraphOptions, workspace: Option<&Path>) -> Result<Reading> {
+fn traverse(options: &GraphOptions, workspace: Option<&Path>, legacy_checkouts_retained: bool) -> Result<Reading> {
     let scope = Scope::read(&options.scope)?;
     let focus = scope.repo(&options.focus)?;
     let (_, tip) = scope.accepted_tip(&options.focus, &focus)?;
@@ -296,6 +298,7 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>) -> Result<Reading>
     let mut out = Reading {
         focus: options.focus.clone(),
         revision: revision.to_string(),
+        legacy_checkouts_retained,
         nodes: vec![],
         edges: vec![],
         complete: true,
@@ -306,12 +309,16 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>) -> Result<Reading>
         save_progress(dir, &out, false)?;
     }
     while let Some((name, id, depth)) = pending.pop_front() {
+        // Names stay within the device scope. Hashing also keeps arbitrary repository
+        // names out of filesystem paths (including slashes and case-folding collisions).
+        let repository_key = gix::objs::compute_hash(gix::hash::Kind::Sha256, gix::objs::Kind::Blob, name.as_bytes())?;
+        let checkout = format!("{repository_key}-{id}");
         let result = (|| -> Result<&str> {
             let repo = scope.repo(&name)?;
             let commit = repo.find_commit(id).with_context(|| format!("missing commit {id}"))?;
             let tree_id = commit.tree_id()?.detach();
             let status = if let Some(dir) = workspace {
-                snapshot(&repo, id, dir)?
+                snapshot(&repo, id, dir, &checkout)?
             } else {
                 verify_closure(&repo, id, tree_id, |_| Ok(()))?;
                 "available"
@@ -321,7 +328,7 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>) -> Result<Reading>
             let observed = workspace
                 .map(|dir| {
                     gix::open_opts(
-                        dir.join(id.to_string()),
+                        dir.join(&checkout),
                         gix::open::Options::isolated().clone_without_trust(),
                     )
                 })
@@ -354,7 +361,12 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>) -> Result<Reading>
         })();
         let mut node = json!({"repository":name,"commit":id.to_string(),"algorithm":id.kind().to_string()});
         match result {
-            Ok(status) => node["status"] = json!(status),
+            Ok(status) => {
+                node["status"] = json!(status);
+                if workspace.is_some() {
+                    node["checkout"] = json!(checkout);
+                }
+            }
             Err(error) => {
                 node["status"] = json!("unavailable");
                 node["reason"] = json!(error.to_string());
@@ -412,8 +424,8 @@ fn link_or_copy(source: &Path, dest: &Path) -> Result<()> {
 
 /// Copy the commit and its tree closure. A gitlink is a separate scope decision;
 /// parents and unrelated refs are outside an isolated release snapshot.
-fn snapshot(source: &gix::Repository, id: ObjectId, dir: &Path) -> Result<&'static str> {
-    let target = dir.join(id.to_string());
+fn snapshot(source: &gix::Repository, id: ObjectId, dir: &Path, checkout: &str) -> Result<&'static str> {
+    let target = dir.join(checkout);
     if target.try_exists()? {
         ensure!(
             target.symlink_metadata()?.is_dir(),
@@ -513,7 +525,7 @@ fn report(reading: Reading) -> crate::error::Result<()> {
 }
 
 pub(super) fn graph(options: GraphOptions) -> crate::error::Result<()> {
-    report(traverse(&options, None)?)
+    report(traverse(&options, None, false)?)
 }
 
 pub(super) fn run(mut options: Options) -> crate::error::Result<()> {
@@ -545,7 +557,10 @@ pub(super) fn run(mut options: Options) -> crate::error::Result<()> {
         let previous: Value =
             serde_json::from_reader(fs::File::open(&record).context("read previous materialization")?)
                 .map_err(anyhow::Error::from)?;
-        if previous["format"] != "brit-peer-materialization-v1" {
+        if !matches!(
+            previous["format"].as_str(),
+            Some("brit-peer-materialization-v1" | "brit-peer-materialization-v2")
+        ) {
             return Err(anyhow!("destination has unrelated contents").into());
         }
         Some(previous)
@@ -555,11 +570,14 @@ pub(super) fn run(mut options: Options) -> crate::error::Result<()> {
     if prior.is_none() && dir.read_dir().context("inspect destination")?.count() != 1 {
         return Err(anyhow!("materialization requires an empty destination").into());
     }
+    let legacy = prior.as_ref().is_some_and(|p| {
+        p["format"] == "brit-peer-materialization-v1" || p["reading"]["legacyCheckoutsRetained"] == true
+    });
     if let Some(previous) = prior {
         let reading = &previous["reading"];
         if reading["complete"] == false && reading["focus"] == options.graph.focus && options.graph.revision.is_none() {
             options.graph.revision = reading["revision"].as_str().map(str::to_owned);
         }
     }
-    report(traverse(&options.graph, Some(&dir))?)
+    report(traverse(&options.graph, Some(&dir), legacy)?)
 }

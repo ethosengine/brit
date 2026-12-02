@@ -49,6 +49,16 @@ fn invoke(dir: &Path, verb: &str, focus: &str, opts: &[&str], success: bool) -> 
     Ok(serde_json::from_slice(&result.stdout)?)
 }
 
+fn checkout(root: &Path, reading: &Value, repo: &str, id: &str) -> PathBuf {
+    let node = reading["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|node| node["repository"] == repo && node["commit"] == id)
+        .expect("matching node");
+    root.join(node["checkout"].as_str().expect("local checkout"))
+}
+
 #[test]
 fn scoped_diamond_and_versioned_cycle_from_multiple_focuses() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -98,8 +108,8 @@ fn scoped_diamond_and_versioned_cycle_from_multiple_focuses() -> Result<()> {
     let replay = invoke(dir, "materialize", "app", &args, true)?;
     assert_eq!(replay["nodes"].as_array().expect("nodes").len(), 6);
     let objects = dir.join("workspace");
-    assert_eq!(head(&objects.join(&old))?, old);
-    assert_eq!(head(&objects.join(&new))?, new);
+    assert_eq!(head(&checkout(&objects, &replay, "lib", &old))?, old);
+    assert_eq!(head(&checkout(&objects, &replay, "lib", &new))?, new);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -107,8 +117,8 @@ fn scoped_diamond_and_versioned_cycle_from_multiple_focuses() -> Result<()> {
         let blob = blob.trim();
         let path = Path::new(".git/objects").join(&blob[..2]).join(&blob[2..]);
         assert_eq!(
-            objects.join(&old).join(&path).metadata()?.ino(),
-            objects.join(&new).join(&path).metadata()?.ino()
+            checkout(&objects, &replay, "lib", &old).join(&path).metadata()?.ino(),
+            checkout(&objects, &replay, "lib", &new).join(&path).metadata()?.ino()
         );
     }
     let shallow = invoke(dir, "graph", "app", &["--depth", "1"], false)?;
@@ -178,7 +188,7 @@ fn accepted_release_resume_missing_blob_and_replay_history() -> Result<()> {
     let repaired = invoke(dir, "materialize", "consumer", &args, true)?;
     assert_eq!(repaired["nodes"][0]["status"], "reused");
     assert_eq!(repaired["revision"], tip);
-    let target = dir.join("snapshots").join(&new);
+    let target = checkout(&dir.join("snapshots"), &repaired, "upstream/library", &new);
     assert_eq!(head(&target)?, new);
     assert_eq!(fs::read_to_string(target.join("identity"))?, "second");
     let replay = invoke(
@@ -190,7 +200,7 @@ fn accepted_release_resume_missing_blob_and_replay_history() -> Result<()> {
     )?;
     assert_eq!(replay["nodes"][1]["commit"], old);
     assert_eq!(
-        fs::read_to_string(dir.join("snapshots").join(&old).join("identity"))?,
+        fs::read_to_string(checkout(&dir.join("snapshots"), &replay, "upstream/library", &old).join("identity"))?,
         "lib"
     );
     assert_eq!(head(&app)?, advanced);
@@ -203,5 +213,45 @@ fn accepted_release_resume_missing_blob_and_replay_history() -> Result<()> {
     let conflict = invoke(dir, "graph", "consumer", &[], false)?;
     let reason = conflict["edges"][0]["reason"].as_str().expect("conflict");
     assert!(reason.contains(&old) && reason.contains(&new));
+    Ok(())
+}
+
+#[test]
+fn identical_commits_have_independent_checkouts_and_leave_v1_edits_in_place() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let consumer = init(dir, "app")?;
+    let first = init(dir, "library")?;
+    fixture(dir, "clone -q library mirror")?;
+    let id = head(&first)?;
+    pin(&consumer, "a", &id)?;
+    pin(&consumer, "b", &id)?;
+    let scope = json!({"repositories":{"app":entry(&consumer),"team/a":entry(&first),"team/b":entry(&dir.join("mirror"))},
+        "edges":[{"from":"app","path":"a","to":"team/a"},{"from":"app","path":"b","to":"team/b"}]});
+    fs::write(dir.join("scope.json"), serde_json::to_vec(&scope)?)?;
+    let workspace = dir.join("out");
+    fs::create_dir_all(workspace.join(&id))?;
+    fs::write(workspace.join(&id).join("private-edit"), "legacy")?;
+    fs::write(
+        workspace.join("peer-materialization.json"),
+        r#"{"format":"brit-peer-materialization-v1","reading":{"complete":true}}"#,
+    )?;
+    let report = invoke(dir, "materialize", "app", &["--into", "out"], true)?;
+    assert_eq!(report["legacyCheckoutsRetained"], true);
+    let a = checkout(&workspace, &report, "team/a", &id);
+    let b = checkout(&workspace, &report, "team/b", &id);
+    assert_ne!(a, b);
+    assert_eq!(head(&a)?, head(&b)?);
+    fs::write(a.join("identity"), "only A")?;
+    fixture(&a, "config private.test only-A")?;
+    assert_eq!(fs::read_to_string(b.join("identity"))?, "library");
+    assert!(!fs::read_to_string(b.join(".git/config"))?.contains("only-A"));
+    assert_eq!(fs::read_to_string(workspace.join(&id).join("private-edit"))?, "legacy");
+    let rerun = invoke(dir, "materialize", "app", &["--into", "out"], false)?;
+    assert!(rerun["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .any(|n| n["repository"] == "team/b" && n["status"] == "reused"));
     Ok(())
 }
