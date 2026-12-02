@@ -14,12 +14,17 @@ use serde_json::{json, Value};
 
 mod binding;
 mod mixed;
+mod materialize;
 use binding::{attached, Pair};
 mod check;
 use check::{check, last_check};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Reproduce an exact Git selection offline in an isolated directory.
+    Materialize(materialize::Options),
+    /// Trace locally authorized dependency paths from an exact consumer revision.
+    Graph(materialize::GraphOptions),
     /// Attach two existing worktrees in this user's local workspace.
     Attach {
         checkout: PathBuf,
@@ -261,6 +266,8 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
 
 pub(crate) fn run(command: Command) -> crate::error::Result<()> {
     match command {
+        Command::Materialize(options) => materialize::run(options),
+        Command::Graph(options) => materialize::graph(options),
         Command::Attach {
             checkout,
             repo,

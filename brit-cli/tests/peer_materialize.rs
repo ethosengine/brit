@@ -1,0 +1,207 @@
+//! Public CLI replay across separately governed local repositories.
+use gix_testtools::{git as fixture, Result};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn init(dir: &Path, name: &str) -> Result<PathBuf> {
+    let path = dir.join(name);
+    fs::create_dir(&path)?;
+    fixture(&path, "init -b main")?;
+    fs::write(path.join("identity"), name)?;
+    fixture(&path, "add identity")?;
+    fixture(&path, "commit -m initial")?;
+    Ok(path)
+}
+
+fn head(path: &Path) -> Result<String> {
+    Ok(fixture(path, "rev-parse HEAD")?.trim().into())
+}
+
+fn pin(path: &Path, selector: &str, oid: &str) -> Result<()> {
+    fixture(path, &format!("update-index --add --cacheinfo 160000,{oid},{selector}"))?;
+    fixture(path, "commit -m select")?;
+    Ok(())
+}
+
+fn entry(cache: &Path) -> Value {
+    json!({"cache":cache,"acceptedRef":"refs/heads/main"})
+}
+
+fn invoke(dir: &Path, verb: &str, focus: &str, opts: &[&str], success: bool) -> Result<Value> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brit"));
+    gix_testtools::configure_git_environment(&mut cmd, dir);
+    let result = cmd
+        .current_dir(dir)
+        .args(["peer", verb, "--scope", "scope.json", "--focus", focus])
+        .args(opts)
+        .output()?;
+    assert_eq!(
+        result.status.success(),
+        success,
+        "{} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+#[test]
+fn scoped_diamond_and_versioned_cycle_from_multiple_focuses() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let app = init(dir, "app")?;
+    let first_app = head(&app)?;
+    let b = init(dir, "b")?;
+    let c = init(dir, "c")?;
+    let lib = init(dir, "lib")?;
+    let old = head(&lib)?;
+    pin(&lib, "optional-app", &first_app)?;
+    let new = head(&lib)?;
+    pin(&b, "library", &old)?;
+    pin(&c, "library", &new)?;
+    pin(&app, "first", &head(&b)?)?;
+    pin(&app, "second", &head(&c)?)?;
+    pin(&app, "shared", &old)?;
+    pin(&app, "unpublished-private-team", &new)?;
+    let scope = json!({
+      "repositories":{"app":entry(&app),"b":entry(&b),"c":entry(&c),"lib":entry(&lib)},
+      "edges":[{"from":"app","path":"first","to":"b"},{"from":"app","path":"second","to":"c"},
+      {"from":"app","path":"shared","to":"lib"},{"from":"b","path":"library","to":"lib"},
+      {"from":"c","path":"library","to":"lib"},{"from":"lib","path":"optional-app","to":"app"}]
+    });
+    fs::write(dir.join("scope.json"), serde_json::to_vec(&scope)?)?;
+    let graph = invoke(dir, "graph", "app", &[], true)?;
+    assert!(!graph.to_string().contains("unpublished-private-team"));
+    let nodes = graph["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 6);
+    assert!(nodes.iter().any(|n| n["commit"] == first_app));
+    assert_eq!(nodes.iter().filter(|n| n["commit"] == old).count(), 1);
+    assert!(nodes.iter().any(|n| n["commit"] == new));
+    assert!(graph["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .any(|e| e["status"] == "visited"));
+    let args = ["--into", "workspace"];
+    fs::rename(&c, dir.join("offline-c"))?;
+    let partial = invoke(dir, "materialize", "app", &args, false)?;
+    assert!(partial["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .any(|n| n["repository"] == "c" && n["status"] == "unavailable"));
+    fs::rename(dir.join("offline-c"), &c)?;
+    let replay = invoke(dir, "materialize", "app", &args, true)?;
+    assert_eq!(replay["nodes"].as_array().expect("nodes").len(), 6);
+    let objects = dir.join("workspace");
+    assert_eq!(head(&objects.join(&old))?, old);
+    assert_eq!(head(&objects.join(&new))?, new);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let blob = fixture(&lib, "rev-parse HEAD:identity")?;
+        let blob = blob.trim();
+        let path = Path::new(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        assert_eq!(
+            objects.join(&old).join(&path).metadata()?.ino(),
+            objects.join(&new).join(&path).metadata()?.ino()
+        );
+    }
+    let shallow = invoke(dir, "graph", "app", &["--depth", "1"], false)?;
+    assert!(shallow["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .any(|e| e["status"] == "limit"));
+    assert_eq!(
+        invoke(dir, "graph", "lib", &[], true)?["nodes"]
+            .as_array()
+            .expect("nodes")
+            .len(),
+        2
+    );
+    assert_eq!(invoke(dir, "graph", "b", &[], true)?["nodes"][1]["commit"], old);
+    assert_eq!(invoke(dir, "graph", "c", &[], true)?["nodes"][1]["commit"], new);
+    Ok(())
+}
+
+#[test]
+fn accepted_release_resume_missing_blob_and_replay_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let app = init(dir, "app")?;
+    let lib = init(dir, "lib")?;
+    let old = head(&lib)?;
+    fs::write(lib.join("identity"), "second")?;
+    fixture(&lib, "commit -am second")?;
+    let new = head(&lib)?;
+    let selector = |commit: &str| serde_json::to_vec(&json!({"repo":"upstream/library","commit":commit}));
+    fs::write(
+        app.join("tools.json"),
+        serde_json::to_vec(
+            &json!({"tools":{"library":{"source":{"kind":"peer","repo":"upstream/library","path":"selected.json"}}}}),
+        )?,
+    )?;
+    fs::write(app.join("selected.json"), selector(&old)?)?;
+    fixture(&app, "add selected.json tools.json")?;
+    fixture(&app, "commit -m policy")?;
+    let historic = head(&app)?;
+    fs::write(app.join("selected.json"), selector(&new)?)?;
+    fixture(&app, "commit -am update")?;
+    let tip = head(&app)?;
+    fs::write(lib.join("identity"), "uncommitted edits")?;
+    let scope = json!({"repositories":{"consumer":entry(&app),"upstream/library":entry(&lib)},"edges":[{"from":"consumer","registry":"tools.json","tool":"library","path":"legacy","to":"upstream/library"}]});
+    fs::write(dir.join("scope.json"), serde_json::to_vec(&scope)?)?;
+    let blob = fixture(&lib, "rev-parse HEAD:identity")?;
+    let blob = blob.trim();
+    let object = lib.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    let saved = dir.join("unavailable");
+    fs::rename(&object, &saved)?;
+    let args = ["--into", "snapshots"];
+    let missing = invoke(dir, "materialize", "consumer", &args, false)?;
+    assert!(missing.to_string().contains(blob), "{missing}");
+    let record = dir.join("snapshots/peer-materialization.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&record)?)?["reading"],
+        missing
+    );
+    // A retry replays the recorded consumer even after its accepted ref advances.
+    fs::write(app.join("later"), "newer consumer")?;
+    fixture(&app, "add later")?;
+    fixture(&app, "commit -m later")?;
+    let advanced = head(&app)?;
+    fs::rename(saved, object)?;
+    let repaired = invoke(dir, "materialize", "consumer", &args, true)?;
+    assert_eq!(repaired["nodes"][0]["status"], "reused");
+    assert_eq!(repaired["revision"], tip);
+    let target = dir.join("snapshots").join(&new);
+    assert_eq!(head(&target)?, new);
+    assert_eq!(fs::read_to_string(target.join("identity"))?, "second");
+    let replay = invoke(
+        dir,
+        "materialize",
+        "consumer",
+        &["--revision", &historic, "--into", "snapshots"],
+        true,
+    )?;
+    assert_eq!(replay["nodes"][1]["commit"], old);
+    assert_eq!(
+        fs::read_to_string(dir.join("snapshots").join(&old).join("identity"))?,
+        "lib"
+    );
+    assert_eq!(head(&app)?, advanced);
+    assert_eq!(fs::read_to_string(lib.join("identity"))?, "uncommitted edits");
+    fs::write(target.join("identity"), "work in snapshot")?;
+    let dirty = invoke(dir, "materialize", "consumer", &args, false)?;
+    assert!(dirty.to_string().contains("edits preserved"));
+    assert_eq!(fs::read_to_string(target.join("identity"))?, "work in snapshot");
+    pin(&app, "legacy", &old)?;
+    let conflict = invoke(dir, "graph", "consumer", &[], false)?;
+    let reason = conflict["edges"][0]["reason"].as_str().expect("conflict");
+    assert!(reason.contains(&old) && reason.contains(&new));
+    Ok(())
+}
