@@ -39,7 +39,7 @@ pub(crate) struct Options {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scope {
+pub(super) struct Scope {
     repositories: BTreeMap<String, Cache>,
     edges: Vec<Edge>,
 }
@@ -98,7 +98,7 @@ fn gitlink(tree: &gix::Tree<'_>, path: &str) -> Result<Option<ObjectId>> {
 }
 
 impl Edge {
-    fn selection(&self, tree: &gix::Tree<'_>) -> Result<Option<ObjectId>> {
+    fn selectors(&self, tree: &gix::Tree<'_>) -> Result<(Option<ObjectId>, Option<ObjectId>)> {
         let legacy = self
             .path
             .as_deref()
@@ -106,14 +106,14 @@ impl Edge {
             .transpose()?
             .flatten();
         let Some(registry) = &self.registry else {
-            return Ok(legacy);
+            return Ok((legacy, None));
         };
         let tool = self.tool.as_deref().context("registry edge requires tool")?;
         let Some(registry) = declaration(tree, registry)? else {
-            return Ok(legacy);
+            return Ok((legacy, None));
         };
         let Some(source) = registry["tools"].get(tool).map(|v| &v["source"]) else {
-            return Ok(legacy);
+            return Ok((legacy, None));
         };
         ensure!(
             source["repo"].as_str() == Some(&self.to),
@@ -132,18 +132,27 @@ impl Edge {
             }
             _ => bail!("unsupported source kind"),
         };
-        if let Some(old) = legacy {
+        Ok((legacy, Some(selected)))
+    }
+
+    fn selection(&self, tree: &gix::Tree<'_>) -> Result<Option<ObjectId>> {
+        let (legacy, declared) = self.selectors(tree)?;
+        Self::resolve(legacy, declared)
+    }
+
+    fn resolve(legacy: Option<ObjectId>, declared: Option<ObjectId>) -> Result<Option<ObjectId>> {
+        if let (Some(old), Some(selected)) = (legacy, declared) {
             ensure!(
                 old == selected,
                 "conflicting gitlink {old} and declared release {selected}"
             );
         }
-        Ok(Some(selected))
+        Ok(declared.or(legacy))
     }
 }
 
 impl Scope {
-    fn read(path: &Path) -> Result<Self> {
+    pub(super) fn read(path: &Path) -> Result<Self> {
         let scope: Self = serde_json::from_slice(&fs::read(path)?)?;
         ensure!(
             scope.edges.len() <= 4096 && scope.repositories.len() <= 256,
@@ -181,6 +190,77 @@ impl Scope {
         gix::open_opts(&cache.cache, gix::open::Options::isolated().clone_without_trust())
             .map_err(|_| anyhow!("local cache unavailable"))
     }
+
+    fn accepted_tip(&self, name: &str, focus: &gix::Repository) -> Result<(String, ObjectId)> {
+        let local_target = focus.config_snapshot().string("epr.reviewTarget");
+        let configured = local_target
+            .as_ref()
+            .map(|value| std::str::from_utf8(value))
+            .transpose()?;
+        let mapped = self.repositories[name].accepted_ref.as_deref();
+        if let (Some(local), Some(requested)) = (configured, mapped) {
+            ensure!(local == requested, "scope and local accepted target disagree");
+        }
+        let accepted = configured
+            .or(mapped)
+            .context("focus requires a locally selected accepted ref")?;
+        ensure!(accepted.starts_with("refs/heads/"), "expected a local accepted branch");
+        let tip = focus.find_reference(accepted)?.peel_to_commit()?.id;
+        Ok((accepted.to_owned(), tip))
+    }
+
+    /// The pair is already checked for physical continuity. Resolve only edges whose
+    /// two cache paths identify those checkouts. Never infer a binding from an origin URL.
+    pub(super) fn pair_selections(&self, roots: &[PathBuf; 2]) -> Result<Value> {
+        let mut names = [None, None];
+        for (name, cache) in &self.repositories {
+            if !cache.cache.is_absolute() {
+                continue;
+            }
+            let Ok(path) = cache.cache.canonicalize() else { continue };
+            if let Some(i) = roots.iter().position(|root| *root == path) {
+                ensure!(
+                    names[i].replace(name).is_none(),
+                    "multiple scope names identify the same checkout"
+                );
+            }
+        }
+        let [Some(left), Some(right)] = names else {
+            return Ok(json!({"status":"unmapped","edges":[]}));
+        };
+        let mut edges = Vec::new();
+        for edge in self
+            .edges
+            .iter()
+            .filter(|edge| (&edge.from == left && &edge.to == right) || (&edge.from == right && &edge.to == left))
+        {
+            let mut view =
+                json!({"from":edge.from,"to":edge.to,"path":edge.path,"registry":edge.registry,"tool":edge.tool});
+            let result = (|| -> Result<Option<ObjectId>> {
+                let repo = self.repo(&edge.from)?;
+                let (reference, revision) = self.accepted_tip(&edge.from, &repo)?;
+                view["acceptedRef"] = json!(reference);
+                view["acceptedRevision"] = json!(revision.to_string());
+                let (legacy, declared) = edge.selectors(&repo.find_commit(revision)?.tree()?)?;
+                view["gitlinkCommit"] = json!(legacy.map(|id| id.to_string()));
+                view["declaredCommit"] = json!(declared.map(|id| id.to_string()));
+                Edge::resolve(legacy, declared)
+            })();
+            match result {
+                Ok(Some(oid)) => {
+                    view["status"] = json!("selected");
+                    view["releaseCommit"] = json!(oid.to_string());
+                }
+                Ok(None) => view["status"] = json!("undeclared"),
+                Err(error) => {
+                    view["status"] = json!("held");
+                    view["reason"] = json!(error.to_string());
+                }
+            }
+            edges.push(view);
+        }
+        Ok(json!({"status":if edges.is_empty() {"no-scoped-edge"} else {"mapped"}, "edges":edges}))
+    }
 }
 
 #[derive(Serialize)]
@@ -207,20 +287,7 @@ fn save_progress(dir: &Path, reading: &Reading, finished: bool) -> Result<()> {
 fn traverse(options: &GraphOptions, workspace: Option<&Path>) -> Result<Reading> {
     let scope = Scope::read(&options.scope)?;
     let focus = scope.repo(&options.focus)?;
-    let local_target = focus.config_snapshot().string("epr.reviewTarget");
-    let configured = local_target
-        .as_ref()
-        .map(|value| std::str::from_utf8(value))
-        .transpose()?;
-    let mapped = scope.repositories[&options.focus].accepted_ref.as_deref();
-    if let (Some(local), Some(requested)) = (configured, mapped) {
-        ensure!(local == requested, "scope and local accepted target disagree");
-    }
-    let accepted = configured
-        .or(mapped)
-        .context("focus requires a locally selected accepted ref")?;
-    ensure!(accepted.starts_with("refs/heads/"), "expected a local accepted branch");
-    let tip = focus.find_reference(accepted)?.peel_to_commit()?.id;
+    let (_, tip) = scope.accepted_tip(&options.focus, &focus)?;
     let revision = options.revision.as_deref().map(oid).transpose()?.unwrap_or(tip);
     ensure!(
         revision == tip || focus.is_ancestor(revision, tip)?,

@@ -246,3 +246,79 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$input" "$(git hash-object "$i
     );
     assert_eq!(fs::read(base.join("plain/dep/lib")).unwrap(), b"first");
 }
+
+#[test]
+fn both_focuses_read_accepted_consumer_release_separately_from_head_and_index() {
+    let tmp = gix_testtools::tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let consumer = base.join("consumer");
+    let producer = base.join("producer");
+    let private = base.join("private");
+    for root in [&consumer, &producer] {
+        fs::create_dir(root).unwrap();
+        fixture(root, &["init", "-q"]);
+    }
+    let mut revisions = Vec::new();
+    for name in ["released", "proposed", "staged"] {
+        fs::write(producer.join("lib"), name).unwrap();
+        fixture(&producer, &["add", "lib"]);
+        fixture(&producer, &["commit", "-qm", name]);
+        revisions.push(fixture(&producer, &["rev-parse", "HEAD"]));
+    }
+    let [released, proposed, staged] = &revisions[..] else {
+        unreachable!()
+    };
+    let pin = |value: &str| {
+        fixture(
+            &consumer,
+            &["update-index", "--add", "--cacheinfo", "160000", value, "dep"],
+        );
+    };
+    pin(released);
+    let reg =
+        serde_json::json!({"tools":{"producer":{"source":{"repo":"producer","kind":"peer","path":"release.json"}}}});
+    fs::write(consumer.join("registry.json"), reg.to_string()).unwrap();
+    fs::write(
+        consumer.join("release.json"),
+        serde_json::json!({"repo":"producer","commit":released}).to_string(),
+    )
+    .unwrap();
+    fixture(&consumer, &["add", "registry.json", "release.json"]);
+    fixture(&consumer, &["commit", "-qm", "consumer accepts release"]);
+    let accepted = fixture(&consumer, &["rev-parse", "HEAD"]);
+    fixture(&consumer, &["branch", "accepted"]);
+    fixture(&consumer, &["config", "epr.reviewTarget", "refs/heads/accepted"]);
+    pin(proposed);
+    fixture(&consumer, &["commit", "-qm", "developer previews newer pin"]);
+    let conflict = fixture(&consumer, &["rev-parse", "HEAD"]);
+    pin(staged);
+    let scope = base.join("scope.json");
+    fs::write(&scope,serde_json::json!({"repositories":{"consumer":{"cache":consumer,"acceptedRef":"refs/heads/accepted"},"producer":{"cache":producer}},
+        "edges":[{"from":"consumer","to":"producer","path":"dep","registry":"registry.json","tool":"producer"}]}).to_string()).unwrap();
+    read(&consumer, &private, &["attach", "../producer", "--gitlink", "dep"]);
+    let status = |root: &Path| {
+        read(
+            root,
+            &private,
+            &["status", "--json", "--scope", scope.to_str().unwrap()],
+        )
+    };
+    let from_consumer = status(&consumer);
+    let from_producer = status(&producer);
+    assert_eq!(from_consumer["pairs"], from_producer["pairs"]);
+    let edge = &from_consumer["pairs"][0]["acceptedSelections"]["edges"][0];
+    assert_eq!(edge["acceptedRef"], "refs/heads/accepted");
+    assert_eq!(edge["acceptedRevision"], accepted);
+    assert_eq!(edge["releaseCommit"], *released);
+    assert_eq!(edge["gitlinkCommit"], *released);
+    assert_eq!(edge["declaredCommit"], *released);
+    assert_eq!(from_consumer["gitlinks"][0]["commit"], *proposed);
+    assert_eq!(from_consumer["gitlinks"][0]["indexCommit"], *staged);
+    fixture(&consumer, &["branch", "-f", "accepted", &conflict]);
+    let held = status(&producer);
+    let edge = &held["pairs"][0]["acceptedSelections"]["edges"][0];
+    assert_eq!(edge["status"], "held");
+    assert_eq!(edge["declaredCommit"], *released);
+    assert_eq!(edge["gitlinkCommit"], *proposed);
+    assert!(edge["releaseCommit"].is_null());
+}

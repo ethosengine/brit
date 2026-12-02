@@ -57,6 +57,9 @@ pub(crate) enum Command {
     },
     /// Show attached worktrees, observed revisions and the latest pair check.
     Status {
+        /// Read accepted consumer selections for the attached pair from this private scope.
+        #[arg(long)]
+        scope: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Target ref and source ref for an optional native review reading per repository.
@@ -188,8 +191,14 @@ fn review(root: &Path, target: &str, source: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&String, &String)>) -> Result<Value> {
+fn status(
+    repo: &Path,
+    scope: Option<&Path>,
+    refs: Option<(&String, &String)>,
+    peer_refs: Option<(&String, &String)>,
+) -> Result<Value> {
     let focus = checkout(repo)?;
+    let scope = scope.map(materialize::Scope::read).transpose()?;
     let mut pairs = Vec::new();
     let entries = match fs::read_dir(directory()?) {
         Ok(entries) => Some(entries),
@@ -260,7 +269,11 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
         } else {
             representations.into_iter().collect()
         };
-        pairs.push(json!({"members":members,"representations":representations,"lastCheck":evidence}));
+        let mut reading = json!({"members":members,"representations":representations,"lastCheck":evidence});
+        if let Some(scope) = &scope {
+            reading["acceptedSelections"] = scope.pair_selections(&pair.roots)?;
+        }
+        pairs.push(reading);
     }
     pairs.sort_by_cached_key(Value::to_string);
     Ok(json!({"focus":focus,"gitlinks":mixed::focus_links(&focus,&pairs)?,"pairs":pairs}))
@@ -297,6 +310,7 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
         }
         Command::Status {
             repo,
+            scope,
             target,
             source,
             peer_target,
@@ -305,6 +319,7 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
         } => {
             let reading = status(
                 &repo,
+                scope.as_deref(),
                 target.as_ref().zip(source.as_ref()),
                 peer_target.as_ref().zip(peer_source.as_ref()),
             )?;
@@ -340,6 +355,9 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
                             member["reviewLookupElapsedMs"]
                         ))?;
                     }
+                }
+                if let Some(accepted) = pair.get("acceptedSelections") {
+                    crate::output::print_json(accepted)?;
                 }
                 crate::output::print_line(&format!("  Last check {}", pair["lastCheck"]))?;
             }
