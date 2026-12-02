@@ -110,6 +110,21 @@ pub(crate) enum Command {
         #[arg(long)]
         to: String,
     },
+    /// List only the records the inviting steward authorized for this recipient and root.
+    Disclosure {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        invitation: BritCid,
+        #[arg(long)]
+        expect_root: BritCid,
+        #[arg(long)]
+        trust_founder: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Resolve an addressed invitation entirely from the holder's records.
     Resolve(Arrival),
     /// Enroll this independently verified physical checkout for the addressed root.
@@ -126,6 +141,12 @@ pub(crate) enum Command {
     Show {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Find a previously signed head on this branch in the enrolled lineage.
+        #[arg(long, requires = "at_revision")]
+        at_branch: Option<String>,
+        /// Full historical Git object ID whose signed governance anchor is wanted.
+        #[arg(long, requires = "at_branch")]
+        at_revision: Option<String>,
     },
 }
 
@@ -143,6 +164,14 @@ fn record_id(id: &BritCid) -> Result<()> {
     ensure!(
         c.codec() == 0x71 && c.hash().code() == 0x12 && c.hash().digest().len() == 32,
         "expected DAG-CBOR SHA-256 record CID"
+    );
+    Ok(())
+}
+fn anchor_id(id: &BritCid) -> Result<()> {
+    let c = id.as_cid();
+    ensure!(
+        matches!(c.codec(), 0x55 | 0x71) && c.hash().code() == 0x12 && c.hash().digest().len() == 32,
+        "expected governance record or raw SHA-256 citation CID"
     );
     Ok(())
 }
@@ -185,6 +214,7 @@ struct Lineage {
     node: RepoContentNode,
     founding: Founding,
     selected_seed: NodeSeed,
+    seeds: Vec<BritCid>,
     ancestors: Vec<BritCid>,
 }
 fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectStore>) -> Result<Lineage> {
@@ -197,7 +227,7 @@ fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectSt
         ensure!(note.verify()?, "invalid repository envelope signature");
         let body = note.body;
         key_id(&body.next_steward)?;
-        record_id(&body.anchor)?;
+        anchor_id(&body.anchor)?;
         ensure!(
             !body.title.is_empty() && !body.heads.is_empty(),
             "missing title or authorized head"
@@ -242,6 +272,7 @@ fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectSt
         node: notes[0].1.clone(),
         founding,
         selected_seed: selected_seed.context("missing repository seed")?,
+        seeds: notes.iter().map(|(_, node)| node.seed.clone()).collect(),
         ancestors: notes.into_iter().map(|(id, _)| id).collect(),
     })
 }
@@ -384,7 +415,7 @@ fn execute(cmd: Command) -> Result<Value> {
                 "NodeSeed must address this repository"
             );
             ensure!(!title.is_empty(), "missing repository title");
-            record_id(&anchor)?;
+            anchor_id(&anchor)?;
             let mut heads = BTreeMap::new();
             for item in head {
                 let (name, id) = item.split_once('=').context("expected refs/heads/name=algorithm:oid")?;
@@ -434,6 +465,28 @@ fn execute(cmd: Command) -> Result<Value> {
             )?)?;
             Ok(json!({"invitation":invitation.to_string()}))
         }
+        Command::Disclosure {
+            store,
+            invitation,
+            expect_root,
+            trust_founder,
+            to,
+            key,
+        } => {
+            let verified = resolve(&LocalObjectStore::new(store), &invitation, &trust_founder, &to, None)?;
+            ensure!(verified.node.root == expect_root, "unexpected repository root");
+            ensure!(
+                verified.node.next_steward == AgentKey::load(&key)?.agent_id(),
+                "only the inviting steward may disclose"
+            );
+            let mut records = verified.ancestors;
+            records.extend(verified.seeds);
+            records.extend([invitation, expect_root]);
+            let mut records: Vec<_> = records.iter().map(ToString::to_string).collect();
+            records.sort_unstable();
+            records.dedup();
+            Ok(json!({"records": records}))
+        }
         Command::Resolve(arrival) => {
             let verified = resolve(
                 &LocalObjectStore::new(arrival.store),
@@ -448,9 +501,28 @@ fn execute(cmd: Command) -> Result<Value> {
             );
             Ok(verified.view())
         }
-        Command::Show { repo } => Ok(enrolled(&gix::open(super::checkout(&repo)?)?)?
-            .context("checkout has no addressed enrollment")?
-            .view()),
+        Command::Show {
+            repo,
+            at_branch,
+            at_revision,
+        } => {
+            let repo = gix::open(super::checkout(&repo)?)?;
+            let bound = enrolled(&repo)?.context("checkout has no addressed enrollment")?;
+            if let (Some(branch), Some(revision)) = (at_branch, at_revision) {
+                branch_name(&branch)?;
+                let store = LocalObjectStore::for_git_dir(repo.git_dir());
+                for envelope in &bound.ancestors {
+                    let note: EnvelopeNote<RepoContentNode> = read_record(&store, envelope, None)?;
+                    if note.body.heads.get(&branch).is_some_and(|head| head.oid == revision) {
+                        return Ok(
+                            json!({"root":bound.node.root.to_string(), "pinned":true, "envelope":envelope.to_string(), "anchor":note.body.anchor.to_string(), "heads":note.body.heads}),
+                        );
+                    }
+                }
+                anyhow::bail!("requested accepted head has no signed predecessor in the enrolled lineage");
+            }
+            Ok(bound.view())
+        }
         Command::Bind { arrival, repo, branch } => {
             let root = super::checkout(&repo)?;
             let repo = gix::open(&root)?;

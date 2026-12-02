@@ -97,7 +97,7 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
         json!({"repo":root,"eprMetaVersion":1,"eprMetas":[],"exports":[{"kind":"capability","role":"export","ref":"fixture/build","cid":null,"drift":null,"desc":null}]}).to_string(),
     )
     .unwrap();
-    let anchor = BritCid::compute(b"fixture governing record").to_string();
+    let anchor = BritCid::compute_raw(b"fixture governing declaration").to_string();
     let make = |signer: &str, title: &str, prev: Option<&str>, next: Option<&str>, ok| {
         let mut args = vec![
             "envelope",
@@ -138,6 +138,37 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     let renamed = string(&make("b", "After rename", Some(&rotated), None, true), "envelope");
     invite("a", &renamed, &recipient, false);
     let inv = string(&invite("b", &renamed, &recipient, true), "invitation");
+    let disclose = |key: &str, to: &str, ok| {
+        identity(
+            dir,
+            &[
+                "disclosure",
+                "--store",
+                "one",
+                "--invitation",
+                &inv,
+                "--expect-root",
+                &root,
+                "--trust-founder",
+                &a,
+                "--to",
+                to,
+                "--key",
+                key,
+            ],
+            ok,
+        )
+    };
+    let allowed = disclose("b", &recipient, true);
+    let records = allowed["records"].as_array().unwrap();
+    assert_eq!(records.len(), 6); // founding, shared seed, three envelopes, exact invitation
+    for id in [&root, &original, &rotated, &renamed, &inv] {
+        assert!(records.contains(&json!(id)));
+    }
+    assert!(!records.contains(&json!(old_invite)));
+    assert!(!records.contains(&json!(fork)));
+    disclose("a", &recipient, false);
+    disclose("b", &a, false);
     fs::create_dir(dir.join("two")).unwrap();
     for entry in fs::read_dir(dir.join("one")).unwrap() {
         let e = entry.unwrap();
@@ -234,6 +265,33 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     bind(&old_invite, false);
     fs::rename(dir.join("one"), dir.join("unavailable-holder")).unwrap();
     assert_eq!(identity(dir, &["show", "--repo", "producer"], true), direct);
+    let historical = identity(
+        dir,
+        &[
+            "show",
+            "--repo",
+            "producer",
+            "--at-branch",
+            "refs/heads/main",
+            "--at-revision",
+            &head,
+        ],
+        true,
+    );
+    assert_eq!(historical["envelope"], renamed);
+    identity(
+        dir,
+        &[
+            "show",
+            "--repo",
+            "producer",
+            "--at-branch",
+            "refs/heads/absent",
+            "--at-revision",
+            &head,
+        ],
+        false,
+    );
     let scope = dir.join("scope.json");
     fs::write(
         &scope,
