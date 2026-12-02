@@ -18,7 +18,8 @@ struct Link {
 fn selections(root: &Path) -> Result<BTreeMap<PathBuf, Link>> {
     let repo = gix::open(root)?;
     let mut links = BTreeMap::<PathBuf, Link>::new();
-    for entry in repo.head_tree()?.traverse().breadthfirst.files()? {
+    let tree = repo.head_tree_id_or_empty()?.object()?.try_into_tree()?;
+    for entry in tree.traverse().breadthfirst.files()? {
         if entry.mode.is_commit() {
             links
                 .entry(gix::path::from_bstring(entry.filepath)?)
@@ -61,16 +62,19 @@ fn observe_nested(root: &Path, path: &Path) -> Value {
     if !safe_path(path) || !nested.canonicalize().is_ok_and(|actual| actual == nested) {
         return json!({"available":false});
     }
+    if checkout(&nested).ok().as_ref() != Some(&nested) {
+        return json!({"available":false});
+    }
     match inspect(&nested) {
-        Ok(state) if checkout(&nested).ok().as_ref() == Some(&nested) => json!({"available":true,"state":state}),
-        _ => json!({"available":false}),
+        Ok(state) => json!({"available":true,"state":state}),
+        Err(error) => json!({"available":false,"reason":error.to_string()}),
     }
 }
 
 pub(super) fn links(root: &Path, candidate: Option<&Path>, explicit: Option<&Path>) -> Result<Vec<Value>> {
     let mut links = selections(root)?;
     let repo = gix::open(root)?;
-    if let Some(peer) = candidate {
+    if let Some(peer) = candidate.filter(|_| explicit.is_none()) {
         let p = gix::open(peer)?;
         let remote = p.try_find_remote("origin").transpose()?;
         if let Some(url) = remote.as_ref().and_then(|r| r.url(gix::remote::Direction::Fetch)) {
