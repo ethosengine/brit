@@ -12,6 +12,8 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Pair {
     pub(super) roots: [PathBuf; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gitlink: Option<(usize, PathBuf)>,
     // Records written by pre-identity clients have paths only and cannot establish continuity.
     #[serde(default)]
     identities: Option<[Identity; 2]>,
@@ -93,10 +95,7 @@ impl Pair {
     fn select(repo: &Path, peer: &Path, initialize: bool) -> Result<(Self, PathBuf)> {
         let mut roots = [checkout(repo)?, checkout(peer)?];
         roots.sort();
-        ensure!(
-            !roots[1].starts_with(&roots[0]),
-            "peer worktrees must be independent roots"
-        );
+        ensure!(roots[1] != roots[0], "peer worktrees must be independent roots");
         ensure!(
             gix::open(&roots[0])?.common_dir().canonicalize()? != gix::open(&roots[1])?.common_dir().canonicalize()?,
             "two worktrees of the same repository cannot form a peer pair"
@@ -109,10 +108,18 @@ impl Pair {
         Ok((
             Self {
                 roots,
+                gitlink: None,
                 identities: Some(ids),
             },
             directory()?.join(format!("{key}.json")),
         ))
+    }
+
+    pub(super) fn gitlink(&self, index: usize) -> Option<&Path> {
+        self.gitlink
+            .as_ref()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, path)| path.as_path())
     }
 
     fn load(file: &Path) -> Result<Self> {
@@ -160,15 +167,34 @@ pub(super) fn attached(repo: &Path, peer: &Path) -> Result<(Pair, PathBuf)> {
     Ok((stored, file))
 }
 
-pub(super) fn attach(repo: &Path, peer: &Path) -> Result<Pair> {
-    let (pair, file) = Pair::select(repo, peer, true)?;
+pub(super) fn attach(repo: &Path, peer: &Path, gitlink: Option<&Path>) -> Result<Pair> {
+    let consumer = checkout(repo)?;
+    let candidate = checkout(peer)?;
+    let nested = candidate.starts_with(&consumer) || consumer.starts_with(&candidate);
+    if let Some(path) = gitlink {
+        super::mixed::validate_link(&consumer, path)?;
+        ensure!(
+            !nested || consumer.join(path) == candidate,
+            "nested checkout must be the exact declared gitlink"
+        );
+    } else {
+        ensure!(
+            !nested,
+            "peer worktrees must be independent roots unless an explicit gitlink is registered"
+        );
+    }
+    let (mut pair, file) = Pair::select(repo, peer, true)?;
     let mut dirs = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
     dirs.recursive(true).create(directory()?)?;
     let mut writer = lock(&file)?;
     if file.try_exists()? {
-        return Ok(attached(repo, peer)?.0);
+        pair = attached(repo, peer)?.0;
+    }
+    if let Some(path) = gitlink {
+        let index = usize::from(pair.roots[1] == consumer);
+        pair.gitlink = Some((index, path.to_owned()));
     }
     pair.verify()?;
     serde_json::to_writer(&mut writer, &pair)?;
@@ -192,8 +218,43 @@ pub(super) fn rebind(repo: &Path, old_root: &Path, new_root: &Path) -> Result<Pa
         .context("old root does not identify the attached peer")?;
     ensure!(destination != old, "select the moved peer's new checkout root");
     stored.roots[index] = destination;
+    for i in 0..2 {
+        if let Ok(relative) = stored.roots[1 - i].strip_prefix(&stored.roots[i]) {
+            ensure!(
+                stored.gitlink(i) == Some(relative),
+                "moving under another checkout requires an explicit nested association"
+            );
+        }
+    }
     stored.verify()?;
     serde_json::to_writer(&mut writer, &stored)?;
     writer.commit()?;
     Ok(stored)
+}
+
+pub(super) fn detach(repo: &Path, peer: &Path) -> Result<Pair> {
+    let focus = checkout(repo)?;
+    let other = peer.canonicalize().or_else(|_| std::path::absolute(peer))?;
+    let other = gix::path::normalize(other.into(), &std::env::current_dir()?).context("invalid peer path")?;
+    ensure!(other.as_ref() != focus, "select the other checkout");
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory()?)? {
+        let file = entry?.path();
+        if file.extension().is_some_and(|ext| ext == "json") {
+            let pair = Pair::load(&file)?;
+            if pair.recognizes_focus(&focus) && pair.roots.iter().any(|r| r == other.as_ref()) {
+                found.push(file);
+            }
+        }
+    }
+    ensure!(found.len() == 1, "need one identifiable local attachment to detach");
+    let file = &found[0];
+    let _lock = lock(file)?;
+    let pair = Pair::load(file)?;
+    ensure!(
+        pair.recognizes_focus(&focus) && pair.roots.iter().any(|r| r == other.as_ref()),
+        "attachment changed"
+    );
+    fs::remove_file(file)?;
+    Ok(pair)
 }

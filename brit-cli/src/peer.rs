@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod binding;
+mod mixed;
 use binding::{attached, Pair};
 mod check;
 use check::{check, last_check};
@@ -22,6 +23,23 @@ pub(crate) enum Command {
     /// Attach two existing worktrees in this user's local workspace.
     Attach {
         checkout: PathBuf,
+        /// Bind the named gitlink in the focus to this particular checkout.
+        #[arg(long)]
+        gitlink: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Drop this local attachment while preserving both checkouts and Git history.
+    Detach {
+        checkout: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Compare a consumer gitlink with the attached checkout, without changing either.
+    Diff {
+        checkout: PathBuf,
+        #[arg(long)]
+        gitlink: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
@@ -165,27 +183,6 @@ fn review(root: &Path, target: &str, source: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-/// Match configured URLs only as a local navigation aid. A matching URL conveys no standing.
-fn matching_pins(consumer: &Path, peer: &Path) -> Result<Vec<Value>> {
-    let consumer = gix::open(consumer)?;
-    let peer = gix::open(peer)?;
-    let Some(remote) = peer.try_find_remote("origin").transpose()? else {
-        return Ok(Vec::new());
-    };
-    let Some(origin) = remote.url(gix::remote::Direction::Fetch) else {
-        return Ok(Vec::new());
-    };
-    let mut pins = Vec::new();
-    for module in consumer.submodules()?.into_iter().flatten() {
-        if module.resolved_url()? == *origin {
-            if let Some(commit) = module.head_id()? {
-                pins.push(json!({"path":module.path()?.to_string(),"commit":commit.to_string()}));
-            }
-        }
-    }
-    Ok(pins)
-}
-
 fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&String, &String)>) -> Result<Value> {
     let focus = checkout(repo)?;
     let mut pairs = Vec::new();
@@ -229,7 +226,12 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
         let mut members = Vec::new();
         for (index, state) in states.iter().enumerate() {
             let mut member = serde_json::to_value(state)?;
-            member["matchingGitlinks"] = serde_json::to_value(matching_pins(&state.root, &states[1 - index].root)?)?;
+            let links = mixed::links(&state.root, Some(&states[1 - index].root), pair.gitlink(index))?;
+            member["matchingGitlinks"] = json!(links
+                .iter()
+                .filter(|v| v["association"] == "explicit" || v["association"] == "origin-hint")
+                .collect::<Vec<_>>());
+            member["gitlinks"] = json!(links);
             let selected = if state.root == focus { refs } else { peer_refs.or(refs) };
             if let Some((target, source)) = selected {
                 let started = std::time::Instant::now();
@@ -239,18 +241,43 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
             }
             members.push(member);
         }
-        pairs.push(json!({"members":members,"lastCheck":evidence}));
+        let representations: std::collections::BTreeSet<_> = members
+            .iter()
+            .filter_map(|member| member["gitlinks"].as_array())
+            .flatten()
+            .filter_map(|link| link["representation"].as_str())
+            .filter(|r| *r != "gitlink-only")
+            .collect();
+        let representations = if representations.is_empty() {
+            vec!["peer-only"]
+        } else {
+            representations.into_iter().collect()
+        };
+        pairs.push(json!({"members":members,"representations":representations,"lastCheck":evidence}));
     }
     pairs.sort_by_cached_key(Value::to_string);
-    Ok(json!({"focus":focus,"pairs":pairs}))
+    Ok(json!({"focus":focus,"gitlinks":mixed::links(&focus,None,None)?,"pairs":pairs}))
 }
 
 pub(crate) fn run(command: Command) -> crate::error::Result<()> {
     match command {
-        Command::Attach { checkout, repo } => {
-            let pair = binding::attach(&repo, &checkout)?;
+        Command::Attach {
+            checkout,
+            repo,
+            gitlink,
+        } => {
+            let pair = binding::attach(&repo, &checkout, gitlink.as_deref())?;
             crate::output::print_json_after_change(&pair)
         }
+        Command::Detach { repo, checkout } => {
+            let pair = binding::detach(&repo, &checkout)?;
+            crate::output::print_json_after_change(&pair)
+        }
+        Command::Diff {
+            repo,
+            checkout,
+            gitlink,
+        } => crate::output::print_json(&mixed::diff(&repo, &checkout, gitlink.as_deref())?),
         Command::Rebind {
             repo,
             old_root,
@@ -276,6 +303,9 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
                 return crate::output::print_json(&reading);
             }
             crate::output::print_line(&format!("Workspace focus {}", reading["focus"]))?;
+            for link in reading["gitlinks"].as_array().into_iter().flatten() {
+                crate::output::print_json(link)?;
+            }
             for pair in reading["pairs"].as_array().into_iter().flatten() {
                 if let Some(reason) = pair.get("reason") {
                     crate::output::print_line(&format!("  {} unavailable: {reason}", pair["roots"]))?;
@@ -291,8 +321,8 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
                         member["commit"],
                         if member["dirty"] == true { "dirty" } else { "clean" }
                     ))?;
-                    for pin in member["matchingGitlinks"].as_array().into_iter().flatten() {
-                        crate::output::print_line(&format!("    pinned {} at {}", pin["path"], pin["commit"]))?;
+                    for pin in member["gitlinks"].as_array().into_iter().flatten() {
+                        crate::output::print_json(pin)?;
                     }
                     if let Some(review) = member.get("review") {
                         crate::output::print_json(review)?;
