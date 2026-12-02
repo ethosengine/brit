@@ -104,6 +104,29 @@ lists the sender's target refs and recipient options. `brit peer discover`
 uses EPR's authenticated discovery with the recipient's local checkouts.
 Use `brit peer read` to verify a saved discovery receipt against local anchors.
 
+### Resolve a repository before checkout
+
+An invited reader can verify the repository using the founding CID, the original
+steward's independently trusted public key, and a local copy of the holder's
+CID-addressed records. Obtain the intended root and invitation CID through the
+governing circle's addressed channel. Keep the recipient's private key on the
+reader's device.
+
+```sh
+brit peer resolve "$root" --from "$invitation" --store ./holder-records \
+  --trust-founder "$founder_public_key" --recipient-key ./reader.key
+```
+
+The result identifies the pinned envelope, NodeSeed, interfaces, governing anchor
+and signed branch heads. It verifies the historical chain at that pin. The holder
+directory may be copied offline. This command performs no network discovery.
+After provisioning the checkout, `peer identity bind --help` shows how to enroll
+it against an exact signed branch and founding Git commit. `peer identity show`
+and `peer status` read enrolled evidence after the holder disconnects. Each
+repository's governing evaluator still decides review and release standing.
+`peer identity --help` lists the founding, envelope, rotation and invitation
+operations.
+
 ### Not yet a drop-in daily driver
 
 Command names are not a promise of Git porcelain parity. In particular, current

@@ -184,11 +184,13 @@ fn read_record<T: ContentNode>(store: &LocalObjectStore, id: &BritCid, copy: Opt
 struct Lineage {
     node: RepoContentNode,
     founding: Founding,
+    selected_seed: NodeSeed,
     ancestors: Vec<BritCid>,
 }
 fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectStore>) -> Result<Lineage> {
     let mut next = Some(leaf.clone());
     let mut notes = Vec::new();
+    let mut selected_seed = None;
     while let Some(id) = next.take() {
         ensure!(notes.len() < 256, "repository lineage exceeds 256 envelopes");
         let note: EnvelopeNote<RepoContentNode> = read_record(store, &id, copy)?;
@@ -209,6 +211,9 @@ fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectSt
             seed.epr_meta_version == 1 && seed.repo == body.root.to_string(),
             "NodeSeed addresses a different repository or unsupported version"
         );
+        if selected_seed.is_none() {
+            selected_seed = Some(seed);
+        }
         next.clone_from(&body.previous);
         notes.push((id, body));
     }
@@ -236,6 +241,7 @@ fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectSt
     Ok(Lineage {
         node: notes[0].1.clone(),
         founding,
+        selected_seed: selected_seed.context("missing repository seed")?,
         ancestors: notes.into_iter().map(|(id, _)| id).collect(),
     })
 }
@@ -262,7 +268,7 @@ fn resolve(
 }
 impl Lineage {
     fn view(&self) -> Value {
-        json!({"root":self.node.root.to_string(),"envelope":self.ancestors[0].to_string(),"genesis":self.founding.genesis,"founder":self.founding.original_steward,"title":self.node.title,"steward":self.node.next_steward,"seed":self.node.seed.to_string(),"anchor":self.node.anchor.to_string(),"heads":self.node.heads,"pinned":true})
+        json!({"root":self.node.root.to_string(),"envelope":self.ancestors[0].to_string(),"genesis":self.founding.genesis,"founder":self.founding.original_steward,"title":self.node.title,"steward":self.node.next_steward,"seed":self.node.seed.to_string(),"anchor":self.node.anchor.to_string(),"heads":self.node.heads,"pinned":true,"imports":self.selected_seed.imports,"exports":self.selected_seed.exports})
     }
 }
 
@@ -299,6 +305,9 @@ fn enrolled(repo: &gix::Repository) -> Result<Option<Lineage>> {
         &enrollment.recipient,
         None,
     )?))
+}
+pub(super) fn bound_reading(repo: &gix::Repository) -> Result<Option<Value>> {
+    Ok(enrolled(repo)?.map(|r| r.view()))
 }
 pub(super) fn bound_root(repo: &gix::Repository) -> Result<Option<String>> {
     Ok(enrolled(repo)?.map(|r| r.node.root.to_string()))

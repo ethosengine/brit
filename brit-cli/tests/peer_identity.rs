@@ -11,7 +11,13 @@ use std::{fs, path::Path, process::Command};
 fn peer(dir: &Path, args: &[&str], ok: bool) -> Value {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_brit"));
     gix_testtools::configure_git_environment(&mut cmd, dir);
-    let out = cmd.current_dir(dir).arg("peer").args(args).output().unwrap();
+    let out = cmd
+        .current_dir(dir)
+        .env("XDG_STATE_HOME", dir.join("private-state"))
+        .arg("peer")
+        .args(args)
+        .output()
+        .unwrap();
     assert_eq!(
         out.status.success(),
         ok,
@@ -88,7 +94,7 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     assert_ne!(root, fork);
     fs::write(
         dir.join("seed.json"),
-        json!({"repo":root,"eprMetaVersion":1,"eprMetas":[]}).to_string(),
+        json!({"repo":root,"eprMetaVersion":1,"eprMetas":[],"exports":[{"kind":"capability","role":"export","ref":"fixture/build","cid":null,"drift":null,"desc":null}]}).to_string(),
     )
     .unwrap();
     let anchor = BritCid::compute(b"fixture governing record").to_string();
@@ -158,6 +164,7 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     let direct = cold("one", &root, &a, "reader", true);
     assert_eq!(cold("two", &root, &a, "reader", true), direct);
     assert_eq!(direct["title"], "After rename");
+    assert_eq!(direct["exports"][0]["ref"], "fixture/build");
     assert_eq!(direct["root"], root);
     assert_eq!(direct["steward"], b);
     cold("one", &fork, &a, "reader", false);
@@ -227,6 +234,23 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     bind(&old_invite, false);
     fs::rename(dir.join("one"), dir.join("unavailable-holder")).unwrap();
     assert_eq!(identity(dir, &["show", "--repo", "producer"], true), direct);
+    let scope = dir.join("scope.json");
+    fs::write(
+        &scope,
+        json!({"repositories":{"client":{"cache":producer,"acceptedRef":"refs/heads/main","repoCid":root}},"edges":[]})
+            .to_string(),
+    )
+    .unwrap();
+    let graph = peer(dir, &["graph", "--scope", "scope.json", "--focus", "client"], true);
+    assert_eq!(graph["revision"], head);
+    gix_testtools::git(dir, "clone -q producer companion").unwrap();
+    peer(dir, &["attach", "companion", "--repo", "producer"], true);
+    let from_peer = peer(dir, &["status", "--json", "--repo", "companion"], true);
+    let members = from_peer["pairs"][0]["members"].as_array().unwrap();
+    let bound = members.iter().find(|m| m["root"] == json!(producer)).unwrap();
+    assert_eq!(bound["repositoryIdentity"]["root"], root);
+    assert_eq!(bound["repositoryIdentity"]["anchor"], anchor);
+    assert_eq!(bound["repositoryIdentity"]["exports"][0]["ref"], "fixture/build");
     let corrupt = dir.join("two").join(&renamed);
     fs::write(corrupt, b"wrong object").unwrap();
     cold("two", &root, &a, "reader", false);

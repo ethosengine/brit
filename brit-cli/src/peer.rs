@@ -202,8 +202,11 @@ fn review(root: &Path, target: &str, source: &str) -> Result<Value> {
 fn member_reading(state: &State, links: &[Value]) -> Result<Value> {
     let mut member = serde_json::to_value(state)?;
     member["available"] = json!(true);
-    match identity::bound_root(&gix::open(&state.root)?) {
-        Ok(Some(cid)) => member["repositoryIdentity"] = json!({"status":"verified","root":cid}),
+    match identity::bound_reading(&gix::open(&state.root)?) {
+        Ok(Some(mut reading)) => {
+            reading["status"] = json!("verified");
+            member["repositoryIdentity"] = reading;
+        }
         Ok(None) => (),
         Err(e) => member["repositoryIdentity"] = json!({"status":"held","reason":e.to_string()}),
     }
