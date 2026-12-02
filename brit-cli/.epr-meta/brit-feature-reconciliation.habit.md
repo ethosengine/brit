@@ -41,3 +41,5 @@ strict Clippy/format. Standalone memory bootstrap and independent operational
 acceptance remain explicit stations; installed epr was not replaced.
 
 DELTA 2026-12-02: Both checkouts resolve the same local pair and receipt. The public CLI journey exercised tracked runtime input, wrong-origin refusal, stale and dirty readings, and a missing peer. Native reviewer policy and scoped disclosure remain EPR responsibilities.
+
+DELTA 2026-12-02: The max-pure peer CLI journey rechecked sparse worktree inputs. An edited or missing dependency or nonexecutable check made prior evidence historical, and sharing withheld its CID.

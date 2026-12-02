@@ -5,16 +5,15 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use serde_json::Value;
 
-fn run(state: &Path, repo: &Path, args: &[&str]) -> std::process::Output {
+fn cli(state: &Path, repo: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
     gix_testtools::configure_git_environment(&mut command, repo);
+    command.current_dir(repo).env("XDG_STATE_HOME", state).arg("peer");
     command
-        .current_dir(repo)
-        .env("XDG_STATE_HOME", state)
-        .arg("peer")
-        .args(args)
-        .output()
-        .expect("run brit peer")
+}
+
+fn run(state: &Path, repo: &Path, args: &[&str]) -> std::process::Output {
+    cli(state, repo).args(args).output().expect("run brit peer")
 }
 
 #[test]
@@ -94,6 +93,61 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
         evidence["cid"]
     );
     assert!(!receipt.to_string().contains(temp.path().to_str().expect("temp path")));
+    let inspector = temp.path().join("test-epr");
+    fs::create_dir(&inspector)?;
+    fs::write(inspector.join("epr"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")?;
+    fs::set_permissions(inspector.join("epr"), fs::Permissions::from_mode(0o755))?;
+    let share_carries_evidence = || {
+        let result = cli(&state, &a)
+            .env("PATH", &inspector)
+            .args([
+                "share",
+                "../team-b",
+                "--to",
+                "fixture",
+                "--listen",
+                "127.0.0.1:0",
+                "--left-ref",
+                "refs/heads/main",
+                "--right-ref",
+                "refs/heads/main",
+            ])
+            .output()
+            .expect("inspect forwarded share arguments");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8(result.stdout)
+            .expect("UTF-8 arguments")
+            .lines()
+            .any(|arg| arg == "--evidence")
+    };
+    assert!(share_carries_evidence());
+    // A Git-clean sparse worktree can omit or replace precisely the input the check used.
+    gix_testtools::git(&b, "update-index --skip-worktree lib")?;
+    fs::write(b.join("lib"), "different")?;
+    assert_eq!(
+        invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        false
+    );
+    assert!(!share_carries_evidence());
+    fs::remove_file(b.join("lib"))?;
+    assert_eq!(
+        invoke(&b, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        false
+    );
+    fs::write(b.join("lib"), "hello\n")?;
+    gix_testtools::git(&b, "update-index --no-skip-worktree lib")?;
+    gix_testtools::git(&a, "update-index --skip-worktree check")?;
+    fs::set_permissions(a.join("check"), fs::Permissions::from_mode(0o644))?;
+    assert_eq!(
+        invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        false
+    );
+    fs::set_permissions(a.join("check"), fs::Permissions::from_mode(0o755))?;
+    gix_testtools::git(&a, "update-index --no-skip-worktree check")?;
+    assert_eq!(
+        invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        true
+    );
     fs::write(b.join("untracked"), "local")?;
     assert_eq!(
         invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
