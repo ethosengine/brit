@@ -692,9 +692,9 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
         if let Some(option) = matches
             .ids()
             .filter(|id| {
-                !matches!(id.as_str(), "wait" | "capture-quiet")
-                    && !(namespace == "peer" && id.as_str() == "change_dir")
-                    && command.get_arguments().any(|arg| arg.get_id() == *id)
+                let supported = matches!(id.as_str(), "wait" | "capture-quiet")
+                    || (namespace == "peer" && id.as_str() == "change_dir");
+                !supported && command.get_arguments().any(|arg| arg.get_id() == *id)
             })
             .find(|id| matches.value_source(id.as_str()) == Some(ValueSource::CommandLine))
         {
