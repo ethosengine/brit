@@ -57,13 +57,11 @@ tempfile = "3"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 
-[target.'cfg(windows)'.dependencies]
-winapi-util = "0.1"
-
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
 
 [dev-dependencies]
