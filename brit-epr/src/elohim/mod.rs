@@ -14,3 +14,5 @@ pub use parse::parse_pillar_trailers;
 pub use pillar_trailers::{PillarTrailers, TrailerKey};
 pub use schema::ElohimProtocolSchema;
 pub use validate::{validate_pillar_trailers, PillarValidationError};
+
+pub mod repository;

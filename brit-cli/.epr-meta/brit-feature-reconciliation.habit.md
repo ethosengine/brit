@@ -49,3 +49,5 @@ DELTA 2026-12-02: The public mixed-checkout tests compared the committed gitlink
 DELTA 2026-12-02: Both peer focuses read the same accepted consumer ref and release OID alongside independent HEAD and index selections. A conflicting declaration and gitlink at the accepted revision held selection and exposed both OIDs.
 
 DELTA 2026-12-02: Moving an explicitly registered sibling offline preserves the consumer's local relationship and accepted selection. The status regression distinguishes detach, replacement of either working tree, and a missing consumer whose release cannot be read.
+
+DELTA 2026-12-02: Two separate local holders served the same CID-addressed repository reading before checkout. The public CLI preserved its root across rename and authorized rotation, distinguished founders and explicit forks on identical Git history, and refused an unappointed signer's correctly hashed replacement lineage.

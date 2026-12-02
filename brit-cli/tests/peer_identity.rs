@@ -1,0 +1,235 @@
+//! Addressed resolution is possible without Git; checkout enrollment is a separate verified act.
+use brit_epr::{
+    attestation::EnvelopeNote,
+    elohim::repository::{RepoContentNode, RepositoryInvitation},
+    engine::signing::AgentKey,
+    BritCid, LocalObjectStore,
+};
+use serde_json::{json, Value};
+use std::{fs, path::Path, process::Command};
+
+fn peer(dir: &Path, args: &[&str], ok: bool) -> Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brit"));
+    gix_testtools::configure_git_environment(&mut cmd, dir);
+    let out = cmd.current_dir(dir).arg("peer").args(args).output().unwrap();
+    assert_eq!(
+        out.status.success(),
+        ok,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if ok {
+        serde_json::from_slice(&out.stdout).unwrap()
+    } else {
+        Value::Null
+    }
+}
+fn identity(dir: &Path, args: &[&str], ok: bool) -> Value {
+    let mut all = vec!["identity"];
+    all.extend(args);
+    peer(dir, &all, ok)
+}
+fn string(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap().to_owned()
+}
+#[test]
+fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
+    let tmp = gix_testtools::tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let producer = dir.join("producer");
+    fs::create_dir(&producer).unwrap();
+    let fixture = |args: &str| gix_testtools::git(&producer, args).unwrap();
+    fixture("init -b main");
+    fixture("commit --allow-empty -m founding");
+    let genesis = format!("sha1:{}", fixture("rev-parse HEAD").trim());
+    fixture("commit --allow-empty -m release");
+    let head = fixture("rev-parse HEAD").trim().to_owned();
+    let selected = format!("refs/heads/main=sha1:{head}");
+    for (name, seed) in [("a", 1), ("b", 2), ("reader", 3)] {
+        fs::write(dir.join(name), [seed; 32]).unwrap();
+    }
+    let key = |name| string(&identity(dir, &["key", "--key", name], true), "publicKey");
+    let a = key("a");
+    let b = key("b");
+    let recipient = key("reader");
+    let found = |key| {
+        string(
+            &identity(
+                dir,
+                &["found", "--key", key, "--genesis", &genesis, "--store", "one"],
+                true,
+            ),
+            "root",
+        )
+    };
+    let root = found("a");
+    assert_eq!(root, found("a"));
+    assert_ne!(root, found("b"));
+    let fork = string(
+        &identity(
+            dir,
+            &[
+                "found",
+                "--key",
+                "a",
+                "--genesis",
+                &genesis,
+                "--store",
+                "one",
+                "--parent",
+                &root,
+                "--fork-nonce",
+                "3d81db11-5a35-4e43-b2eb-ea7da86ec101",
+            ],
+            true,
+        ),
+        "root",
+    );
+    assert_ne!(root, fork);
+    fs::write(
+        dir.join("seed.json"),
+        json!({"repo":root,"eprMetaVersion":1,"eprMetas":[]}).to_string(),
+    )
+    .unwrap();
+    let anchor = BritCid::compute(b"fixture governing record").to_string();
+    let make = |signer: &str, title: &str, prev: Option<&str>, next: Option<&str>, ok| {
+        let mut args = vec![
+            "envelope",
+            "--key",
+            signer,
+            "--store",
+            "one",
+            "--root",
+            &root,
+            "--title",
+            title,
+            "--anchor",
+            &anchor,
+            "--head",
+            &selected,
+            "--seed",
+            "seed.json",
+        ];
+        if let Some(p) = prev {
+            args.extend(["--previous", p]);
+        }
+        if let Some(k) = next {
+            args.extend(["--next-steward", k]);
+        }
+        identity(dir, &args, ok)
+    };
+    let original = string(&make("a", "Before", None, None, true), "envelope");
+    let invite = |signer: &str, e: &str, to: &str, ok| {
+        identity(
+            dir,
+            &["invite", "--key", signer, "--store", "one", "--envelope", e, "--to", to],
+            ok,
+        )
+    };
+    let old_invite = string(&invite("a", &original, &recipient, true), "invitation");
+    let rotated = string(&make("a", "Handover", Some(&original), Some(&b), true), "envelope");
+    make("a", "unappointed predecessor", Some(&rotated), None, false);
+    let renamed = string(&make("b", "After rename", Some(&rotated), None, true), "envelope");
+    invite("a", &renamed, &recipient, false);
+    let inv = string(&invite("b", &renamed, &recipient, true), "invitation");
+    fs::create_dir(dir.join("two")).unwrap();
+    for entry in fs::read_dir(dir.join("one")).unwrap() {
+        let e = entry.unwrap();
+        fs::copy(e.path(), dir.join("two").join(e.file_name())).unwrap();
+    }
+    let cold = |holder, root: &str, founder: &str, reader, ok| {
+        peer(
+            dir,
+            &[
+                "resolve",
+                root,
+                "--from",
+                &inv,
+                "--store",
+                holder,
+                "--trust-founder",
+                founder,
+                "--recipient-key",
+                reader,
+            ],
+            ok,
+        )
+    };
+    let direct = cold("one", &root, &a, "reader", true);
+    assert_eq!(cold("two", &root, &a, "reader", true), direct);
+    assert_eq!(direct["title"], "After rename");
+    assert_eq!(direct["root"], root);
+    assert_eq!(direct["steward"], b);
+    cold("one", &fork, &a, "reader", false);
+    cold("one", &root, &b, "reader", false);
+    cold("one", &root, &a, "a", false);
+    // A malicious holder can rehash and freshly sign records. An authentic
+    // alien signature still cannot inherit the authority of a predecessor.
+    let objects = LocalObjectStore::new(dir.join("two"));
+    let attacker = AgentKey::load(&dir.join("reader")).unwrap();
+    let mut false_node: EnvelopeNote<RepoContentNode> = objects.get(&renamed.parse().unwrap()).unwrap();
+    false_node.body.steward = attacker.agent_id();
+    false_node.body.next_steward = attacker.agent_id();
+    let false_envelope = objects
+        .put(&EnvelopeNote::sign(false_node.body, &attacker).unwrap())
+        .unwrap();
+    let replay = RepositoryInvitation {
+        steward: attacker.agent_id(),
+        recipient: recipient.clone(),
+        root: root.parse().unwrap(),
+        envelope: false_envelope,
+    };
+    let false_inv = objects
+        .put(&EnvelopeNote::sign(replay, &attacker).unwrap())
+        .unwrap()
+        .to_string();
+    peer(
+        dir,
+        &[
+            "resolve",
+            &root,
+            "--from",
+            &false_inv,
+            "--store",
+            "two",
+            "--trust-founder",
+            &a,
+            "--recipient-key",
+            "reader",
+        ],
+        false,
+    );
+    let bind = |inv: &str, ok| {
+        identity(
+            dir,
+            &[
+                "bind",
+                "--repo",
+                "producer",
+                "--branch",
+                "refs/heads/main",
+                "--invitation",
+                inv,
+                "--expect-root",
+                &root,
+                "--store",
+                "one",
+                "--trust-founder",
+                &a,
+                "--recipient-key",
+                "reader",
+            ],
+            ok,
+        )
+    };
+    bind(&old_invite, true);
+    assert_eq!(bind(&inv, true), direct);
+    bind(&old_invite, false);
+    fs::rename(dir.join("one"), dir.join("unavailable-holder")).unwrap();
+    assert_eq!(identity(dir, &["show", "--repo", "producer"], true), direct);
+    let corrupt = dir.join("two").join(&renamed);
+    fs::write(corrupt, b"wrong object").unwrap();
+    cold("two", &root, &a, "reader", false);
+    gix_testtools::git(dir, "clone -q producer clone").unwrap();
+    identity(dir, &["show", "--repo", "clone"], false);
+}

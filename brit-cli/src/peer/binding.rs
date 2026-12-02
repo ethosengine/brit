@@ -35,6 +35,10 @@ fn lock(file: &Path) -> Result<gix::lock::File> {
     )?)
 }
 
+pub(super) fn physical_token(root: &Path, initialize: bool) -> Result<String> {
+    Ok(BritCid::compute_bytes(&serde_json::to_vec(&identity(root,initialize)?)?).to_string())
+}
+
 fn token(path: &Path) -> Result<Uuid> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(

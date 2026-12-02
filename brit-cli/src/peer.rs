@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod binding;
+pub(super) mod identity;
 mod materialize;
 mod mixed;
 use binding::{attached, Pair};
@@ -21,6 +22,13 @@ use check::{check, last_check};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Resolve an invited repository by its founding CID before obtaining a checkout.
+    Resolve(identity::Resolve),
+    /// Found, describe, invite, resolve or locally bind an addressed repository.
+    Identity {
+        #[command(subcommand)]
+        command: identity::Command,
+    },
     /// Reproduce an exact Git selection offline in an isolated directory.
     Materialize(materialize::Options),
     /// Trace locally authorized dependency paths from an exact consumer revision.
@@ -194,6 +202,11 @@ fn review(root: &Path, target: &str, source: &str) -> Result<Value> {
 fn member_reading(state: &State, links: &[Value]) -> Result<Value> {
     let mut member = serde_json::to_value(state)?;
     member["available"] = json!(true);
+    match identity::bound_root(&gix::open(&state.root)?) {
+        Ok(Some(cid)) => member["repositoryIdentity"] = json!({"status":"verified","root":cid}),
+        Ok(None) => (),
+        Err(e) => member["repositoryIdentity"] = json!({"status":"held","reason":e.to_string()}),
+    }
     member["matchingGitlinks"] = json!(links
         .iter()
         .filter(|v| v["commit"].is_string() && matches!(v["association"].as_str(), Some("explicit" | "origin-hint")))
@@ -313,6 +326,8 @@ fn status(
 
 pub(crate) fn run(command: Command) -> crate::error::Result<()> {
     match command {
+        Command::Resolve(command) => identity::addressed(command),
+        Command::Identity { command } => identity::run(command),
         Command::Materialize(options) => materialize::run(options),
         Command::Graph(options) => materialize::graph(options),
         Command::Attach {
