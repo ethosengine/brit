@@ -39,3 +39,5 @@ fresh-process median 0.272s after projection (not OS-cache-cold). Native owning 
 passed 1,142 tests; final view polish passed 281 library + 12 acceptance tests and
 strict Clippy/format. Standalone memory bootstrap and independent operational
 acceptance remain explicit stations; installed epr was not replaced.
+
+DELTA 2026-12-02: Both checkouts resolve the same local pair and receipt. The public CLI journey exercised tracked runtime input, wrong-origin refusal, stale and dirty readings, and a missing peer. Native reviewer policy and scoped disclosure remain EPR responsibilities.

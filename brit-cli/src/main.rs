@@ -12,6 +12,7 @@ mod error;
 mod feedback;
 mod native_task;
 mod output;
+mod peer;
 mod repository;
 mod surface;
 mod tree;
@@ -91,6 +92,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum BuildNamespace {
+    /// Work with independent repository checkouts and their scoped review decisions.
+    #[command(subcommand)]
+    Peer(peer::Command),
     /// Integrate one locally approved acceptance through installed epr; never pushes.
     Integrate {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -675,17 +679,21 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
     }
     if matches!(
         matches.subcommand_name(),
-        Some("build" | "snapshot" | "context" | "integrate")
+        Some("build" | "snapshot" | "context" | "integrate" | "peer")
     ) {
         let namespace = matches.subcommand_name().unwrap_or("native");
         // Native writes use the same guards. Only a `--wait` before the first passed-through
         // argument is Brit's; later tokens belong to the namespace (to epr for `context` and `integrate`).
+        if namespace == "peer" && plumbing::change_dirs(&change_dirs_before_command(&args, &command)).is_err() {
+            return Err(error::CliError::ContextExit(128));
+        }
         let wait = matches.get_one::<plumbing::MutationWait>("wait").copied();
         plumbing::configure_mutation_guards(wait, &command).map_err(|err| error::CliError::Git(err.into()))?;
         if let Some(option) = matches
             .ids()
             .filter(|id| {
                 !matches!(id.as_str(), "wait" | "capture-quiet")
+                    && !(namespace == "peer" && id.as_str() == "change_dir")
                     && command.get_arguments().any(|arg| arg.get_id() == *id)
             })
             .find(|id| matches.value_source(id.as_str()) == Some(ValueSource::CommandLine))
@@ -703,6 +711,7 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
         let build = BuildNamespace::from_arg_matches(&matches).map_err(|e| error::CliError::Args(e.to_string()))?;
         match build {
             BuildNamespace::Integrate { args } => context::integrate(args),
+            BuildNamespace::Peer(command) => peer::run(command),
             BuildNamespace::Context { args } => context::run(args),
             BuildNamespace::Build(command) => run_build(command),
             BuildNamespace::Snapshot(command) => tree::run(command).map_err(error::CliError::Git),
