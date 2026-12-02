@@ -7,12 +7,13 @@ use std::{
     process::Command as Process,
 };
 
-use anyhow::{ensure, Context, Result};
-use brit_epr::BritCid;
+use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod binding;
+use binding::{attached, Pair};
 mod check;
 use check::{check, last_check};
 
@@ -21,6 +22,13 @@ pub(crate) enum Command {
     /// Attach two existing worktrees in this user's local workspace.
     Attach {
         checkout: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Restore an existing attachment after moving its original checkout.
+    Rebind {
+        old_root: PathBuf,
+        new_root: PathBuf,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
@@ -98,11 +106,6 @@ fn checkout(path: &Path) -> Result<PathBuf> {
         .context("resolve checkout")
 }
 
-#[derive(Serialize, Deserialize)]
-struct Pair {
-    roots: [PathBuf; 2],
-}
-
 fn directory() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -110,21 +113,6 @@ fn directory() -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .context("set XDG_STATE_HOME to an absolute directory")?;
     Ok(base.join("brit/peers"))
-}
-
-fn pair(repo: &Path, peer: &Path) -> Result<(Pair, PathBuf)> {
-    let mut roots = [checkout(repo)?, checkout(peer)?];
-    roots.sort();
-    ensure!(
-        !roots[1].starts_with(&roots[0]),
-        "peer worktrees must be independent roots"
-    );
-    ensure!(
-        gix::open(&roots[0])?.common_dir().canonicalize()? != gix::open(&roots[1])?.common_dir().canonicalize()?,
-        "two worktrees of the same repository cannot form a peer pair"
-    );
-    let key = BritCid::compute_bytes(&serde_json::to_vec(&roots)?);
-    Ok((Pair { roots }, directory()?.join(format!("{key}.json"))))
 }
 
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -162,21 +150,6 @@ fn inspect(root: &Path) -> Result<State> {
         commit,
         dirty,
     })
-}
-
-impl Pair {
-    fn states(&self) -> Result<[State; 2]> {
-        Ok([inspect(&self.roots[0])?, inspect(&self.roots[1])?])
-    }
-
-    fn attached(&self, file: &Path) -> Result<()> {
-        let stored: Pair = serde_json::from_reader(fs::File::open(file).context("attach the checkout first")?)?;
-        ensure!(
-            self.roots == stored.roots,
-            "attachment does not match the selected checkouts"
-        );
-        Ok(())
-    }
 }
 
 fn review(root: &Path, target: &str, source: &str) -> Result<Value> {
@@ -233,7 +206,18 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
         let states = match pair.states() {
             Ok(states) => states,
             Err(error) => {
-                pairs.push(json!({"roots":pair.roots,"status":"unavailable","reason":error.to_string()}));
+                let evidence = if pair.recognizes_focus(&focus) {
+                    last_check(&path)?
+                        .map(|c| -> Result<Value> {
+                            Ok(json!({"cid":c.receipt.cid()?, "current":false,"receipt":c.receipt}))
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
+                pairs.push(
+                    json!({"roots":pair.roots,"status":"unavailable","reason":error.to_string(),"lastCheck":evidence}),
+                );
                 continue;
             }
         };
@@ -264,12 +248,15 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
 pub(crate) fn run(command: Command) -> crate::error::Result<()> {
     match command {
         Command::Attach { checkout, repo } => {
-            let (pair, file) = pair(&repo, &checkout)?;
-            let mut dirs = fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-            dirs.recursive(true).create(directory()?)?;
-            persist(&file, &pair)?;
+            let pair = binding::attach(&repo, &checkout)?;
+            crate::output::print_json_after_change(&pair)
+        }
+        Command::Rebind {
+            repo,
+            old_root,
+            new_root,
+        } => {
+            let pair = binding::rebind(&repo, &old_root, &new_root)?;
             crate::output::print_json_after_change(&pair)
         }
         Command::Status {
@@ -292,6 +279,9 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
             for pair in reading["pairs"].as_array().into_iter().flatten() {
                 if let Some(reason) = pair.get("reason") {
                     crate::output::print_line(&format!("  {} unavailable: {reason}", pair["roots"]))?;
+                    if let Some(cid) = pair["lastCheck"]["cid"].as_str() {
+                        crate::output::print_line(&format!("  Historical check {cid}"))?;
+                    }
                     continue;
                 }
                 for member in pair["members"].as_array().into_iter().flatten() {
@@ -335,8 +325,7 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
             left_source,
             right_source,
         } => {
-            let (pair, file) = pair(&repo, &other)?;
-            pair.attached(&file)?;
+            let (pair, file) = attached(&repo, &other)?;
             let left = checkout(&repo)?;
             let right = checkout(&other)?;
             let mut args = vec![

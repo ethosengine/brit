@@ -501,6 +501,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
+ "winapi-util",
  "windows-sys 0.61.2",
 ]
 

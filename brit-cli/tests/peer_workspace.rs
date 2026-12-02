@@ -93,6 +93,53 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
         evidence["cid"]
     );
     assert!(!receipt.to_string().contains(temp.path().to_str().expect("temp path")));
+    // A fresh clone at the old path shares every commit, but cannot consume this attachment.
+    let moved = temp.path().join("z-moved");
+    fs::rename(&a, &moved)?;
+    gix_testtools::git(temp.path(), "clone z-moved team-a")?;
+    // Even copying the old administrative marker cannot turn the clone into the moved worktree.
+    fs::copy(
+        moved.join(".git/brit-peer-checkout-id"),
+        a.join(".git/brit-peer-checkout-id"),
+    )?;
+    assert!(!run(&state, &b, &["attach", "../z-moved"]).status.success());
+    let refused = run(
+        &state,
+        &a,
+        &[
+            "share",
+            "../team-b",
+            "--to",
+            "x",
+            "--listen",
+            "127.0.0.1:0",
+            "--left-ref",
+            "refs/heads/main",
+            "--right-ref",
+            "refs/heads/main",
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("attach the checkout first"));
+    assert!(invoke(&a, &["status", "--json"])["pairs"][0]["lastCheck"].is_null());
+    let history = invoke(&b, &["status", "--json"]);
+    assert_eq!(history["pairs"][0]["status"], "unavailable");
+    assert_eq!(history["pairs"][0]["lastCheck"]["cid"], evidence["cid"]);
+    assert_eq!(history["pairs"][0]["lastCheck"]["current"], false);
+    assert!(!run(&state, &a, &["check", "--peer", "../team-b", "--", "check"])
+        .status
+        .success());
+    assert!(!run(&state, &b, &["rebind", "../team-a", "../team-a"]).status.success());
+    invoke(&b, &["rebind", "../team-a", "../z-moved"]);
+    let rebound = invoke(&moved, &["status", "--json"]);
+    assert_eq!(rebound["pairs"][0]["lastCheck"], *evidence);
+    assert!(invoke(&a, &["status", "--json"])["pairs"]
+        .as_array()
+        .expect("pairs")
+        .is_empty());
+    let replacement = a;
+    // Continue exercising the original receipt in its moved checkout.
+    let a = moved;
     let inspector = temp.path().join("test-epr");
     fs::create_dir(&inspector)?;
     fs::write(inspector.join("epr"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")?;
@@ -165,5 +212,14 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
     assert!(invoke(&b, &["status", "--json"])["pairs"][0]["lastCheck"].is_null());
     fs::rename(&a, temp.path().join("moved"))?;
     assert_eq!(invoke(&b, &["status", "--json"])["pairs"][0]["status"], "unavailable");
+    invoke(&replacement, &["attach", "../team-b"]);
+    assert!(invoke(&replacement, &["status", "--json"])["pairs"][0]["lastCheck"].is_null());
+    let legacy = serde_json::json!({"roots":[replacement,b]});
+    fs::write(state.join("brit/peers/legacy.json"), serde_json::to_vec(&legacy)?)?;
+    assert!(invoke(&replacement, &["status", "--json"])["pairs"]
+        .as_array()
+        .expect("pairs")
+        .iter()
+        .any(|pair| pair["status"] == "unavailable" && pair["reason"].as_str().is_some_and(|r| r.contains("legacy"))));
     Ok(())
 }
