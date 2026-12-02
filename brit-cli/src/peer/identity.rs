@@ -1,4 +1,5 @@
 //! Portable repository records and private, physically scoped checkout enrollment.
+mod history;
 use anyhow::{ensure, Context, Result};
 use brit_epr::{
     attestation::EnvelopeNote,
@@ -27,6 +28,9 @@ pub(crate) struct Arrival {
     expect_root: BritCid,
     #[arg(long)]
     recipient_key: PathBuf,
+    /// Verify explicitly granted raw Git first-parent commit metadata.
+    #[arg(long)]
+    include_commit_metadata: bool,
 }
 #[derive(Args)]
 pub(crate) struct Resolve {
@@ -42,6 +46,9 @@ pub(crate) struct Resolve {
     trust_founder: String,
     #[arg(long)]
     recipient_key: PathBuf,
+    /// Verify explicitly granted raw Git first-parent commit metadata.
+    #[arg(long)]
+    include_commit_metadata: bool,
 }
 pub(super) fn addressed(command: Resolve) -> crate::error::Result<()> {
     run(Command::Resolve(Arrival {
@@ -50,6 +57,7 @@ pub(super) fn addressed(command: Resolve) -> crate::error::Result<()> {
         trust_founder: command.trust_founder,
         expect_root: command.repo_epr,
         recipient_key: command.recipient_key,
+        include_commit_metadata: command.include_commit_metadata,
     }))
 }
 
@@ -109,6 +117,12 @@ pub(crate) enum Command {
         envelope: BritCid,
         #[arg(long)]
         to: String,
+        /// Explicitly grant first-parent commit metadata on this branch to this recipient.
+        #[arg(long, requires = "history_repo")]
+        commit_metadata_for: Option<String>,
+        /// Publisher checkout whose accepted review policy authorizes this metadata grant.
+        #[arg(long, requires = "commit_metadata_for")]
+        history_repo: Option<PathBuf>,
     },
     /// List only the records the inviting steward authorized for this recipient and root.
     Disclosure {
@@ -124,6 +138,12 @@ pub(crate) enum Command {
         to: String,
         #[arg(long)]
         key: PathBuf,
+        /// Recheck the exact signed branch and current metadata grant in the publisher checkout.
+        #[arg(long, requires = "include_commit_metadata")]
+        history_repo: Option<PathBuf>,
+        /// Include the invitation's expressly granted commit metadata in this delivery.
+        #[arg(long, requires = "history_repo")]
+        include_commit_metadata: bool,
     },
     /// Resolve an addressed invitation entirely from the holder's records.
     Resolve(Arrival),
@@ -215,6 +235,7 @@ struct Lineage {
     founding: Founding,
     selected_seed: NodeSeed,
     seeds: Vec<BritCid>,
+    metadata: Option<BritCid>,
     ancestors: Vec<BritCid>,
 }
 fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectStore>) -> Result<Lineage> {
@@ -271,6 +292,7 @@ fn lineage(store: &LocalObjectStore, leaf: &BritCid, copy: Option<&LocalObjectSt
     Ok(Lineage {
         node: notes[0].1.clone(),
         founding,
+        metadata: None,
         selected_seed: selected_seed.context("missing repository seed")?,
         seeds: notes.iter().map(|(_, node)| node.seed.clone()).collect(),
         ancestors: notes.into_iter().map(|(id, _)| id).collect(),
@@ -288,7 +310,8 @@ fn resolve(
         note.verify()? && note.body.recipient == recipient,
         "invalid or differently addressed invitation"
     );
-    let repo = lineage(store, &note.body.envelope, copy)?;
+    let mut repo = lineage(store, &note.body.envelope, copy)?;
+    repo.metadata = note.body.commit_metadata;
     ensure!(
         repo.founding.original_steward == trust
             && repo.node.root == note.body.root
@@ -445,6 +468,8 @@ fn execute(cmd: Command) -> Result<Value> {
             key,
             envelope,
             to,
+            commit_metadata_for,
+            history_repo,
         } => {
             let store = LocalObjectStore::new(store);
             let repo = lineage(&store, &envelope, None)?;
@@ -454,8 +479,13 @@ fn execute(cmd: Command) -> Result<Value> {
                 key.agent_id() == repo.node.next_steward,
                 "key is not authorized to invite"
             );
+            let commit_metadata = commit_metadata_for
+                .zip(history_repo)
+                .map(|(branch, path)| history::issue(&store, &repo, &branch, &to, &gix::open(super::checkout(&path)?)?))
+                .transpose()?;
             let invitation = store.put(&EnvelopeNote::sign(
                 RepositoryInvitation {
+                    commit_metadata,
                     root: repo.node.root,
                     envelope,
                     steward: key.agent_id(),
@@ -472,14 +502,44 @@ fn execute(cmd: Command) -> Result<Value> {
             trust_founder,
             to,
             key,
+            include_commit_metadata,
+            history_repo,
         } => {
-            let verified = resolve(&LocalObjectStore::new(store), &invitation, &trust_founder, &to, None)?;
+            let verified = resolve(
+                &LocalObjectStore::new(store.clone()),
+                &invitation,
+                &trust_founder,
+                &to,
+                None,
+            )?;
             ensure!(verified.node.root == expect_root, "unexpected repository root");
             ensure!(
                 verified.node.next_steward == AgentKey::load(&key)?.agent_id(),
                 "only the inviting steward may disclose"
             );
+            let metadata = if include_commit_metadata {
+                let (id, proof) = history::verify(&store, &verified, &to, None)?;
+                let repo = gix::open(super::checkout(
+                    &history_repo.context("metadata disclosure needs publisher checkout")?,
+                )?)?;
+                let head = git_oid(
+                    verified
+                        .node
+                        .heads
+                        .get(&proof.branch)
+                        .context("unsigned metadata head")?,
+                )?;
+                ensure!(
+                    repo.find_reference(proof.branch.as_str())?.peel_to_commit()?.id == head,
+                    "publisher accepted branch moved"
+                );
+                history::permit(&repo, head, &to, &verified)?;
+                Some(id)
+            } else {
+                None
+            };
             let mut records = verified.ancestors;
+            records.extend(metadata);
             records.extend(verified.seeds);
             records.extend([invitation, expect_root]);
             let mut records: Vec<_> = records.iter().map(ToString::to_string).collect();
@@ -489,7 +549,7 @@ fn execute(cmd: Command) -> Result<Value> {
         }
         Command::Resolve(arrival) => {
             let verified = resolve(
-                &LocalObjectStore::new(arrival.store),
+                &LocalObjectStore::new(arrival.store.clone()),
                 &arrival.invitation,
                 &arrival.trust_founder,
                 &AgentKey::load(&arrival.recipient_key)?.agent_id(),
@@ -499,7 +559,14 @@ fn execute(cmd: Command) -> Result<Value> {
                 verified.node.root == arrival.expect_root,
                 "invitation addresses a different repository"
             );
-            Ok(verified.view())
+            let mut view = verified.view();
+            if arrival.include_commit_metadata {
+                let recipient = AgentKey::load(&arrival.recipient_key)?.agent_id();
+                let (id, proof) = history::verify(&arrival.store, &verified, &recipient, None)?;
+                view["commitMetadata"] =
+                    json!({"cid":id.to_string(),"branch":proof.branch,"commits":proof.commits.len()});
+            }
+            Ok(view)
         }
         Command::Show {
             repo,
@@ -527,7 +594,7 @@ fn execute(cmd: Command) -> Result<Value> {
             let root = super::checkout(&repo)?;
             let repo = gix::open(&root)?;
             let dest = LocalObjectStore::for_git_dir(repo.git_dir());
-            let store = LocalObjectStore::new(arrival.store);
+            let store = LocalObjectStore::new(arrival.store.clone());
             let recipient = AgentKey::load(&arrival.recipient_key)?.agent_id();
             let verified = resolve(&store, &arrival.invitation, &arrival.trust_founder, &recipient, None)?;
             ensure!(
@@ -543,12 +610,17 @@ fn execute(cmd: Command) -> Result<Value> {
             )?;
             let actual = repo.find_reference(branch.as_str())?.peel_to_commit()?.id;
             let genesis = git_oid(&verified.founding.genesis)?;
-            ensure!(
-                actual == head
-                    && repo.find_commit(genesis)?.parent_ids().next().is_none()
-                    && (actual == genesis || repo.is_ancestor(genesis, actual)?),
-                "local branch does not reproduce authorized head and genesis"
-            );
+            ensure!(actual == head, "local branch differs from signed head");
+            if arrival.include_commit_metadata {
+                history::verify(&arrival.store, &verified, &recipient, Some(&branch))?;
+                history::permit(&repo, actual, &recipient, &verified)?;
+            } else {
+                ensure!(
+                    repo.find_commit(genesis)?.parent_ids().next().is_none()
+                        && (actual == genesis || repo.is_ancestor(genesis, actual)?),
+                    "local branch does not reproduce authorized head and genesis"
+                );
+            }
             let path = enrollment_path(&repo);
             fs::create_dir_all(path.parent().unwrap())?;
             let mut lock =

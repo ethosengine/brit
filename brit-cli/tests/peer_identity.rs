@@ -212,6 +212,7 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
         .put(&EnvelopeNote::sign(false_node.body, &attacker).unwrap())
         .unwrap();
     let replay = RepositoryInvitation {
+        commit_metadata: None,
         steward: attacker.agent_id(),
         recipient: recipient.clone(),
         root: root.parse().unwrap(),
@@ -314,4 +315,199 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     cold("two", &root, &a, "reader", false);
     gix_testtools::git(dir, "clone -q producer clone").unwrap();
     identity(dir, &["show", "--repo", "clone"], false);
+}
+
+#[test]
+fn first_parent_metadata_needs_explicit_recipient_policy_and_preserves_hidden_trees() {
+    use brit_epr::elohim::repository::FirstParentProof;
+    let tmp = gix_testtools::tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let producer = dir.join("producer");
+    fs::create_dir(&producer).unwrap();
+    let vcs = |args: &str| gix_testtools::git(&producer, args).unwrap().trim().to_owned();
+    vcs("init -b main");
+    fs::write(producer.join("private.txt"), "private old tree").unwrap();
+    vcs("add private.txt");
+    vcs("commit -m genesis");
+    let genesis = vcs("rev-parse HEAD");
+    let hidden = vcs("rev-parse HEAD:private.txt");
+    vcs("rm private.txt");
+    vcs("commit -m retirement");
+    for (key, byte) in [("owner", 1), ("reader", 2), ("stranger", 3)] {
+        fs::write(dir.join(key), [byte; 32]).unwrap();
+    }
+    let public = |key: &str| string(&identity(dir, &["key", "--key", key], true), "publicKey");
+    let founder = public("owner");
+    let reader = public("reader");
+    let stranger = public("stranger");
+    let root = string(
+        &identity(
+            dir,
+            &[
+                "found",
+                "--store",
+                "obj",
+                "--key",
+                "owner",
+                "--genesis",
+                &format!("sha1:{genesis}"),
+            ],
+            true,
+        ),
+        "root",
+    );
+    let meta = producer.join(".epr-meta");
+    fs::create_dir(&meta).unwrap();
+    fs::write(
+        meta.join("review.json"),
+        json!({"version":1,"firstParentMetadataRecipients":[reader]}).to_string(),
+    )
+    .unwrap();
+    fs::write(meta.join("collective.json"), "fixture anchor").unwrap();
+    vcs("add .epr-meta");
+    vcs("commit -m target");
+    let head = vcs("rev-parse HEAD");
+    let branch = "refs/heads/main";
+    fs::write(
+        dir.join("seed"),
+        json!({"repo":root,"eprMetaVersion":1,"eprMetas":[]}).to_string(),
+    )
+    .unwrap();
+    let envelope = string(
+        &identity(
+            dir,
+            &[
+                "envelope",
+                "--store",
+                "obj",
+                "--key",
+                "owner",
+                "--root",
+                &root,
+                "--seed",
+                "seed",
+                "--title",
+                "fixture",
+                "--anchor",
+                &BritCid::compute_raw(b"fixture anchor").to_string(),
+                "--head",
+                &format!("{branch}=sha1:{head}"),
+            ],
+            true,
+        ),
+        "envelope",
+    );
+    let invite = |to: &str, ok| {
+        identity(
+            dir,
+            &[
+                "invite",
+                "--store",
+                "obj",
+                "--key",
+                "owner",
+                "--envelope",
+                &envelope,
+                "--to",
+                to,
+                "--commit-metadata-for",
+                branch,
+                "--history-repo",
+                "producer",
+            ],
+            ok,
+        )
+    };
+    invite(&stranger, false);
+    let invitation = string(&invite(&reader, true), "invitation");
+    let mut disclose = vec![
+        "disclosure",
+        "--store",
+        "obj",
+        "--invitation",
+        &invitation,
+        "--expect-root",
+        &root,
+        "--trust-founder",
+        &founder,
+        "--to",
+        &reader,
+        "--key",
+        "owner",
+    ];
+    let ordinary = identity(dir, &disclose, true);
+    disclose.extend(["--include-commit-metadata", "--history-repo", "producer"]);
+    let extra = identity(dir, &disclose, true);
+    let only: Vec<_> = extra["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| !ordinary["records"].as_array().unwrap().contains(v))
+        .collect();
+    assert_eq!(only.len(), 1);
+    let id: BritCid = only[0].as_str().unwrap().parse().unwrap();
+    let proof: FirstParentProof = LocalObjectStore::new(dir.join("obj")).get(&id).unwrap();
+    assert_eq!(proof.commits.len(), 3);
+    for commit in &proof.commits {
+        assert!(!commit
+            .windows(b"private old tree".len())
+            .any(|w| w == b"private old tree"));
+    }
+    let cold = |key: &str, ok| {
+        peer(
+            dir,
+            &[
+                "resolve",
+                &root,
+                "--from",
+                &invitation,
+                "--store",
+                "obj",
+                "--trust-founder",
+                &founder,
+                "--recipient-key",
+                key,
+                "--include-commit-metadata",
+            ],
+            ok,
+        )
+    };
+    assert_eq!(cold("reader", true)["commitMetadata"]["commits"], 3);
+    cold("stranger", false);
+    let file = dir.join("obj").join(id.to_string());
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&file, b"tampered").unwrap();
+    cold("reader", false);
+    fs::write(&file, bytes).unwrap();
+    gix_testtools::git(dir, "clone --no-hardlinks producer receiver").unwrap();
+    for object in [&genesis, &hidden] {
+        fs::remove_file(dir.join("receiver/.git/objects").join(&object[..2]).join(&object[2..])).unwrap();
+    }
+    let mut bind = vec![
+        "bind",
+        "--repo",
+        "receiver",
+        "--branch",
+        branch,
+        "--store",
+        "obj",
+        "--invitation",
+        &invitation,
+        "--expect-root",
+        &root,
+        "--trust-founder",
+        &founder,
+        "--recipient-key",
+        "reader",
+    ];
+    identity(dir, &bind, false);
+    bind.push("--include-commit-metadata");
+    identity(dir, &bind, true);
+    assert!(!dir
+        .join("receiver/.git/objects")
+        .join(&hidden[..2])
+        .join(&hidden[2..])
+        .exists());
+    vcs("commit --allow-empty -m moved");
+    identity(dir, &disclose, false);
 }
