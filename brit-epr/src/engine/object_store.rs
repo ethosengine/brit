@@ -1,7 +1,7 @@
 //! `LocalObjectStore` — stores ContentNodes as canonical DAG-CBOR files under
 //! `.git/brit/objects/`, addressed by their BritCid.
 
-use std::{fs, path::PathBuf};
+use std::{fs, io::Write, path::PathBuf};
 
 use crate::engine::{cid::BritCid, content_node::ContentNode};
 
@@ -30,10 +30,11 @@ impl LocalObjectStore {
         fs::create_dir_all(&self.base_dir).map_err(ObjectStoreError::Io)?;
         let name = cid.to_string();
         let path = self.base_dir.join(&name);
-        // Atomic write: temp file + rename prevents partial writes on crash.
-        let tmp_path = self.base_dir.join(format!("{name}.tmp"));
-        fs::write(&tmp_path, &bytes).map_err(ObjectStoreError::Io)?;
-        fs::rename(&tmp_path, &path).map_err(ObjectStoreError::Io)?;
+        // Concurrent holders may publish the same immutable object. Each writes
+        // a private temporary file before atomically replacing the addressed path.
+        let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir).map_err(ObjectStoreError::Io)?;
+        temp.write_all(&bytes).map_err(ObjectStoreError::Io)?;
+        temp.persist(&path).map_err(|e| ObjectStoreError::Io(e.error))?;
         Ok(cid)
     }
 

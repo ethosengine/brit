@@ -47,8 +47,9 @@ curve25519-dalek = { version = "5.1", default-features = false }
 rand = "0.8"
 hex = "0.4"
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 gix-testtools = { path = "../tests/tools", default-features = false, features = ["sha1", "sha256"] }
 
 [[test]]
