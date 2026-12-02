@@ -248,8 +248,10 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
             member["matchingGitlinks"] = serde_json::to_value(matching_pins(&state.root, &states[1 - index].root)?)?;
             let selected = if state.root == focus { refs } else { peer_refs.or(refs) };
             if let Some((target, source)) = selected {
+                let started = std::time::Instant::now();
                 member["review"] = review(&state.root, target, source)
                     .unwrap_or_else(|error| json!({"status":"unresolved","reason":error.to_string()}));
+                member["reviewLookupElapsedMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
             }
             members.push(member);
         }
@@ -304,6 +306,10 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
                     }
                     if let Some(review) = member.get("review") {
                         crate::output::print_json(review)?;
+                        crate::output::print_line(&format!(
+                            "    review lookup {} ms",
+                            member["reviewLookupElapsedMs"]
+                        ))?;
                     }
                 }
                 crate::output::print_line(&format!("  Last check {}", pair["lastCheck"]))?;

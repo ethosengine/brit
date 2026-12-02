@@ -97,6 +97,8 @@ Status displays matching gitlinks when a submodule fetch URL matches the
 attached checkout's origin. For a governance reading, add
 `--target refs/heads/main --source refs/heads/topic` to `peer status`.
 `--peer-target` and `--peer-source` select different branches in the sibling.
+Each member's `reviewLookupElapsedMs` measures the local evaluator round trip.
+The signed approval timestamps describe observed review turnaround.
 `brit peer review` forwards proposal actions to EPR. `brit peer share --help`
 lists the sender's target refs and recipient options. `brit peer discover`
 uses EPR's authenticated discovery with the recipient's local checkouts.

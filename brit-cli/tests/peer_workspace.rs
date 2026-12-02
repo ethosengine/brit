@@ -64,6 +64,22 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
     let before = invoke(&b, &["status", "--json"]);
     assert_eq!(before["pairs"].as_array().expect("pairs").len(), 1);
     assert!(before["pairs"][0]["lastCheck"].is_null());
+    assert!(before["pairs"][0]["members"][0].get("reviewLookupElapsedMs").is_none());
+    let timed = invoke(
+        &b,
+        &[
+            "status",
+            "--target",
+            "refs/heads/main",
+            "--source",
+            "refs/heads/change",
+            "--json",
+        ],
+    );
+    for member in timed["pairs"][0]["members"].as_array().expect("members") {
+        assert!(member["reviewLookupElapsedMs"].as_f64().is_some_and(|ms| ms >= 0.0));
+        assert!(member["review"].get("reviewLookupElapsedMs").is_none());
+    }
     invoke(&a, &["check", "--peer", "../team-b", "--", "check"]);
     let checked = invoke(&b, &["status", "--json"]);
     let evidence = &checked["pairs"][0]["lastCheck"];
