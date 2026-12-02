@@ -3,14 +3,16 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
-    sync::atomic::AtomicBool,
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Args;
-use gix::{objs::Write, ObjectId};
+use gix::ObjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+mod workspace;
+use workspace::{build_layout, local_snapshot, verify_closure, Mount};
 
 #[derive(Args)]
 pub(crate) struct GraphOptions {
@@ -44,11 +46,13 @@ pub(super) struct Scope {
     edges: Vec<Edge>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Cache {
     cache: PathBuf,
     accepted_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_cid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +139,25 @@ impl Edge {
         Ok((legacy, Some(selected)))
     }
 
+    fn mount_path(&self, tree: &gix::Tree<'_>, revision: ObjectId) -> Result<Option<PathBuf>> {
+        if let Some(path) = &self.path {
+            if gitlink(tree, path)? == Some(revision) {
+                return Ok(Some(tracked(path)?.to_owned()));
+            }
+        }
+        if let (Some(registry), Some(tool)) = (&self.registry, &self.tool) {
+            if let Some(declared) = declaration(tree, registry)? {
+                let source = &declared["tools"][tool]["source"];
+                if source["kind"] == "gitlink" {
+                    return Ok(Some(
+                        tracked(source["path"].as_str().context("missing gitlink path")?)?.to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn selection(&self, tree: &gix::Tree<'_>) -> Result<Option<ObjectId>> {
         let (legacy, declared) = self.selectors(tree)?;
         Self::resolve(legacy, declared)
@@ -187,8 +210,15 @@ impl Scope {
     fn repo(&self, name: &str) -> Result<gix::Repository> {
         let cache = self.repositories.get(name).context("unmapped focus")?;
         ensure!(cache.cache.is_absolute(), "cache path must be absolute");
-        gix::open_opts(&cache.cache, gix::open::Options::isolated().clone_without_trust())
-            .map_err(|_| anyhow!("local cache unavailable"))
+        let repo = gix::open_opts(&cache.cache, gix::open::Options::isolated().clone_without_trust())
+            .map_err(|_| anyhow!("local cache unavailable"))?;
+        if let Some(expected) = &cache.repo_cid {
+            ensure!(
+                super::identity::bound_root(&repo)?.as_ref() == Some(expected),
+                "checkout identity differs from scoped repoCid"
+            );
+        }
+        Ok(repo)
     }
 
     fn accepted_tip(&self, name: &str, focus: &gix::Repository) -> Result<(String, ObjectId)> {
@@ -274,6 +304,12 @@ impl Scope {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Reading {
+    accepted_reading: &'static str,
+    remote_standing: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_error: Option<String>,
     focus: String,
     revision: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -283,27 +319,37 @@ struct Reading {
     complete: bool,
 }
 
+fn archive_reading(dir: &Path, record: &Value) -> Result<()> {
+    let history = dir.join("materialization-history");
+    fs::create_dir_all(&history)?;
+    let path = history.join(digest(&serde_json::to_vec(record)?)?);
+    if !path.exists() {
+        checkpoint(&path, record)?;
+    }
+    Ok(())
+}
+
 fn save_progress(dir: &Path, reading: &Reading, finished: bool) -> Result<()> {
     let mut value = serde_json::to_value(reading)?;
     if !finished {
         value["complete"] = json!(false);
     }
-    checkpoint(
-        &dir.join("peer-materialization.json"),
-        &json!({"format":"brit-peer-materialization-v2","reading":value}),
-    )
+    let record = json!({"format":"brit-peer-materialization-v2","reading":value});
+    if finished {
+        archive_reading(dir, &record)?;
+    }
+    checkpoint(&dir.join("peer-materialization.json"), &record)
 }
 
 fn traverse(options: &GraphOptions, workspace: Option<&Path>, legacy_checkouts_retained: bool) -> Result<Reading> {
     let scope = Scope::read(&options.scope)?;
-    let focus = scope.repo(&options.focus)?;
-    let (_, tip) = scope.accepted_tip(&options.focus, &focus)?;
-    let revision = options.revision.as_deref().map(oid).transpose()?.unwrap_or(tip);
-    ensure!(
-        revision == tip || focus.is_ancestor(revision, tip)?,
-        "historical focus is outside the accepted ref"
-    );
+    let (revision, accepted_reading) = accepted_revision(&scope, options, workspace)?;
+    let mut mounts = Vec::new();
     let mut out = Reading {
+        accepted_reading,
+        remote_standing: "unmeasured",
+        build_root: None,
+        build_error: None,
         focus: options.focus.clone(),
         revision: revision.to_string(),
         legacy_checkouts_retained,
@@ -319,29 +365,16 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>, legacy_checkouts_r
     while let Some((name, id, depth)) = pending.pop_front() {
         // Names stay within the device scope. Hashing also keeps arbitrary repository
         // names out of filesystem paths (including slashes and case-folding collisions).
-        let repository_key = gix::objs::compute_hash(gix::hash::Kind::Sha256, gix::objs::Kind::Blob, name.as_bytes())?;
-        let checkout = format!("{repository_key}-{id}");
+        let checkout = checkout_name(&scope, &name, id)?;
         let result = (|| -> Result<&str> {
-            let repo = scope.repo(&name)?;
-            let commit = repo.find_commit(id).with_context(|| format!("missing commit {id}"))?;
-            let tree_id = commit.tree_id()?.detach();
-            let status = if let Some(dir) = workspace {
-                snapshot(&repo, id, dir, &checkout)?
+            let (repo, status) = if let Some(dir) = workspace {
+                local_snapshot(&scope, &name, id, dir, &checkout)?
             } else {
-                verify_closure(&repo, id, tree_id, |_| Ok(()))?;
-                "available"
+                let repo = scope.repo(&name)?;
+                verify_closure(&repo, id, repo.find_commit(id)?.tree_id()?.detach(), |_| Ok(()))?;
+                (repo, "available")
             };
-            // Read selectors only after the objects that authorize them have been verified.
-            // A resumed run also trusts its verified snapshot over a changed source cache.
-            let observed = workspace
-                .map(|dir| {
-                    gix::open_opts(
-                        dir.join(&checkout),
-                        gix::open::Options::isolated().clone_without_trust(),
-                    )
-                })
-                .transpose()?;
-            let tree = observed.as_ref().unwrap_or(&repo).find_commit(id)?.tree()?;
+            let tree = repo.find_commit(id)?.tree()?;
             for edge in scope.edges.iter().filter(|edge| edge.from == name) {
                 match edge.selection(&tree) {
                     Ok(Some(next)) => {
@@ -356,7 +389,16 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>, legacy_checkouts_r
                             pending.push_back((key.0, next, depth + 1));
                             "selected"
                         };
-                        out.edges.push(json!({"from":name,"fromCommit":id.to_string(),"to":edge.to,"commit":next.to_string(),"status":status}));
+                        let mount = edge.mount_path(&tree, next)?;
+                        if let Some(path) = &mount {
+                            mounts.push(Mount {
+                                parent: checkout.clone(),
+                                path: path.clone(),
+                                child: checkout_name(&scope, &edge.to, next)?,
+                                id: next.to_string(),
+                            });
+                        }
+                        out.edges.push(json!({"from":name,"fromCommit":id.to_string(),"to":edge.to,"commit":next.to_string(),"status":status,"gitlink":mount}));
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -368,6 +410,12 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>, legacy_checkouts_r
             Ok(status)
         })();
         let mut node = json!({"repository":name,"commit":id.to_string(),"algorithm":id.kind().to_string()});
+        let cache = &scope.repositories[&name];
+        let live = cache.cache.try_exists().unwrap_or(false);
+        node["sourceAvailability"] = json!(if live { "present" } else { "offline" });
+        if let Some(root) = &cache.repo_cid {
+            node["repoCid"] = json!(root);
+        }
         match result {
             Ok(status) => {
                 node["status"] = json!(status);
@@ -383,137 +431,76 @@ fn traverse(options: &GraphOptions, workspace: Option<&Path>, legacy_checkouts_r
         }
         out.nodes.push(node);
         if let Some(dir) = workspace {
-            save_progress(dir, &out, pending.is_empty())?;
+            save_progress(dir, &out, false)?;
         }
+    }
+    if let Some(dir) = workspace {
+        if out.complete {
+            mounts.sort();
+            mounts.dedup();
+            match build_layout(
+                dir,
+                &checkout_name(&scope, &options.focus, revision)?,
+                revision,
+                &mounts,
+            ) {
+                Ok(root) => out.build_root = Some(root),
+                Err(error) => {
+                    out.complete = false;
+                    out.build_error = Some(error.to_string());
+                }
+            }
+        }
+        save_progress(dir, &out, true)?;
     }
     Ok(out)
 }
 
-fn verify_closure(
-    repo: &gix::Repository,
-    id: ObjectId,
-    tree_id: ObjectId,
-    mut visit: impl FnMut(&gix::Object<'_>) -> Result<()>,
-) -> Result<()> {
-    let mut pending = vec![id, tree_id];
-    let mut seen = BTreeSet::new();
-    while let Some(next) = pending.pop() {
-        if !seen.insert(next) {
-            continue;
-        }
-        let object = repo
-            .find_object(next)
-            .with_context(|| format!("missing object {next}"))?;
-        ensure!(
-            gix::objs::compute_hash(next.kind(), object.kind, &object.data)? == next,
-            "object verification failed for {next}"
-        );
-        visit(&object)?;
-        if object.kind == gix::objs::Kind::Tree {
-            for entry in object.try_into_tree()?.iter() {
-                let entry = entry?;
-                if !entry.mode().is_commit() {
-                    pending.push(entry.object_id());
-                }
-            }
-        }
-    }
-    Ok(())
+fn digest(bytes: &[u8]) -> Result<String> {
+    Ok(gix::objs::compute_hash(gix::hash::Kind::Sha256, gix::objs::Kind::Blob, bytes)?.to_string())
 }
 
-fn link_or_copy(source: &Path, dest: &Path) -> Result<()> {
-    if fs::hard_link(source, dest).is_err() {
-        // Filesystems without hard links still support independent snapshots.
-        let mut out = fs::File::create_new(dest)?;
-        std::io::copy(&mut fs::File::open(source)?, &mut out)?;
-    }
-    Ok(())
+fn checkout_name(scope: &Scope, name: &str, id: ObjectId) -> Result<String> {
+    let key = match &scope.repositories[name].repo_cid {
+        Some(root) => digest(&serde_json::to_vec(&(name, root))?)?,
+        None => digest(name.as_bytes())?,
+    };
+    Ok(format!("{key}-{id}"))
 }
 
-/// Copy the commit and its tree closure. A gitlink is a separate scope decision;
-/// parents and unrelated refs are outside an isolated release snapshot.
-fn snapshot(source: &gix::Repository, id: ObjectId, dir: &Path, checkout: &str) -> Result<&'static str> {
-    let target = dir.join(checkout);
-    if target.try_exists()? {
+fn accepted_revision(scope: &Scope, options: &GraphOptions, dir: Option<&Path>) -> Result<(ObjectId, &'static str)> {
+    let cache = scope.repositories.get(&options.focus).context("unmapped focus")?;
+    ensure!(cache.cache.is_absolute(), "cache path must be absolute");
+    let key = digest(&serde_json::to_vec(&(&options.focus, cache))?)?;
+    let record = dir.map(|dir| dir.join("accepted-selections").join(key));
+    let requested = options.revision.as_deref().map(oid).transpose()?;
+    if cache.cache.try_exists()? || record.is_none() {
+        let focus = scope.repo(&options.focus)?;
+        let (reference, tip) = scope.accepted_tip(&options.focus, &focus)?;
+        let revision = requested.unwrap_or(tip);
         ensure!(
-            target.symlink_metadata()?.is_dir(),
-            "snapshot location is not an independent directory"
+            revision == tip || focus.is_ancestor(revision, tip)?,
+            "historical focus is outside the accepted ref"
         );
-        let state = super::inspect(&target)?;
-        ensure!(
-            oid(&state.commit)? == id && !state.dirty,
-            "existing snapshot changed; edits preserved"
-        );
-        let existing = gix::open_opts(&target, gix::open::Options::isolated().clone_without_trust())?;
-        verify_closure(&existing, id, existing.find_commit(id)?.tree_id()?.detach(), |_| Ok(()))?;
-        return Ok("reused");
-    }
-    let temp = tempfile::Builder::new().prefix(".snapshot-").tempdir_in(dir)?;
-    let repo = gix::ThreadSafeRepository::init_opts(
-        temp.path(),
-        gix::create::Kind::WithWorktree,
-        gix::create::Options {
-            object_hash: Some(id.kind()),
-            ..Default::default()
-        },
-        gix::open::Options::isolated().clone_without_trust(),
-    )?
-    .to_thread_local();
-    let tree_id = source.find_commit(id)?.tree_id()?.detach();
-    verify_closure(source, id, tree_id, |object| {
-        // Independent shallow repositories share immutable loose-object inodes.
-        // A checkout remains portable without access to another repository's refs or objects.
-        let hex = object.id.to_string();
-        let object_dir = repo.git_dir().join("objects").join(&hex[..2]);
-        let pool_dir = dir
-            .join("object-pool")
-            .join(object.id.kind().to_string())
-            .join(&hex[..2]);
-        fs::create_dir_all(&pool_dir)?;
-        let cached = pool_dir.join(&hex[2..]);
-        let loose = object_dir.join(&hex[2..]);
-        if cached.try_exists()? {
-            fs::create_dir_all(object_dir)?;
-            link_or_copy(&cached, &loose)?;
-            let stored = repo.find_object(object.id)?;
-            ensure!(
-                stored.kind == object.kind && stored.data == object.data,
-                "cached object differs at {}",
-                object.id
-            );
-        } else {
-            ensure!(
-                repo.objects.write_buf(object.kind, &object.data)? == object.id,
-                "object verification failed"
-            );
-            link_or_copy(&loose, &cached)?;
+        if let Some(record) = record {
+            fs::create_dir_all(&record)?;
+            let reading =
+                json!({"revision": revision.to_string(),"acceptedRef":reference,"acceptedTip":tip.to_string()});
+            checkpoint(&record.join(revision.to_string()), &reading)?;
+            checkpoint(&record.join("latest"), &reading)?;
         }
-        Ok(())
-    })?;
-    fs::write(repo.git_dir().join("HEAD"), format!("{id}\n"))?;
-    fs::write(repo.git_dir().join("shallow"), format!("{id}\n"))?;
-    let mut index = repo.index_from_tree(&tree_id)?;
-    let mut opts = repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
-    opts.destination_is_initially_empty = true;
-    opts.thread_limit = Some(1);
-    let outcome = gix::worktree::state::checkout::bounded::checkout(
-        &mut index,
-        temp.path(),
-        &repo.objects,
-        opts,
-        &gix::utils::stream::Budget::new(temp.path())?,
-        &AtomicBool::new(false),
+        return Ok((revision, "live-local-ref"));
+    }
+    let record = record.context("missing workspace")?;
+    let name = requested
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "latest".to_owned());
+    let reading: Value = serde_json::from_slice(
+        &fs::read(record.join(name)).context("no previously observed accepted selection for this offline focus")?,
     )?;
-    ensure!(
-        outcome.errors.is_empty()
-            && outcome.collisions.is_empty()
-            && outcome.delayed_paths_unprocessed.is_empty()
-            && outcome.delayed_paths_unknown.is_empty(),
-        "checkout could not reproduce every selected file"
-    );
-    index.write(Default::default())?;
-    fs::rename(temp.path(), target)?;
-    Ok("materialized")
+    let revision = oid(reading["revision"].as_str().context("invalid recorded revision")?)?;
+    ensure!(requested.is_none_or(|id| id == revision), "recorded selection mismatch");
+    Ok((revision, "previous-local-observation"))
 }
 
 fn checkpoint(path: &Path, value: &Value) -> Result<()> {
@@ -582,6 +569,7 @@ pub(super) fn run(mut options: Options) -> crate::error::Result<()> {
         p["format"] == "brit-peer-materialization-v1" || p["reading"]["legacyCheckoutsRetained"] == true
     });
     if let Some(previous) = prior {
+        archive_reading(&dir, &previous)?;
         let reading = &previous["reading"];
         if reading["complete"] == false && reading["focus"] == options.graph.focus && options.graph.revision.is_none() {
             options.graph.revision = reading["revision"].as_str().map(str::to_owned);
