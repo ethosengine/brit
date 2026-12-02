@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod binding;
-mod mixed;
 mod materialize;
+mod mixed;
 use binding::{attached, Pair};
 mod check;
 use check::{check, last_check};
@@ -234,7 +234,9 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
             let links = mixed::links(&state.root, Some(&states[1 - index].root), pair.gitlink(index))?;
             member["matchingGitlinks"] = json!(links
                 .iter()
-                .filter(|v| v["association"] == "explicit" || v["association"] == "origin-hint")
+                .filter(|v| v["commit"].is_string()
+                    && (v["association"] == "explicit" || v["association"] == "origin-hint"))
+                .map(|v| json!({"path":v["path"], "commit":v["commit"]}))
                 .collect::<Vec<_>>());
             member["gitlinks"] = json!(links);
             let selected = if state.root == focus { refs } else { peer_refs.or(refs) };
@@ -261,7 +263,7 @@ fn status(repo: &Path, refs: Option<(&String, &String)>, peer_refs: Option<(&Str
         pairs.push(json!({"members":members,"representations":representations,"lastCheck":evidence}));
     }
     pairs.sort_by_cached_key(Value::to_string);
-    Ok(json!({"focus":focus,"gitlinks":mixed::links(&focus,None,None)?,"pairs":pairs}))
+    Ok(json!({"focus":focus,"gitlinks":mixed::focus_links(&focus,&pairs)?,"pairs":pairs}))
 }
 
 pub(crate) fn run(command: Command) -> crate::error::Result<()> {

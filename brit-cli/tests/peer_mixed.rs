@@ -75,6 +75,9 @@ fn explicit_association_distinguishes_gitlink_index_checkout_and_candidate() {
     let reverse = read(&nested, &state, &["status", "--json"]);
     assert_eq!(reverse["pairs"][0]["representations"][0], "linked-nested");
     read(&a, &state, &["attach", "../producer", "--gitlink", "dependency"]);
+    let both = read(&a, &state, &["status", "--json"]);
+    assert_eq!(both["gitlinks"][0]["representation"], "mixed");
+    assert_eq!(both["gitlinks"][0]["associations"].as_array().unwrap().len(), 2);
     fs::write(b.join("lib"), "two").unwrap();
     fixture(&b, &["commit", "-qam", "two"]);
     let second = fixture(&b, &["rev-parse", "HEAD"]);

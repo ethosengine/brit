@@ -129,6 +129,44 @@ pub(super) fn links(root: &Path, candidate: Option<&Path>, explicit: Option<&Pat
     Ok(readings)
 }
 
+/// Collect associations from every visible pair without choosing between a nested and sibling binding.
+pub(super) fn focus_links(focus: &Path, pairs: &[Value]) -> Result<Vec<Value>> {
+    let mut inventory = links(focus, None, None)?;
+    let focus = json!(focus);
+    for link in &mut inventory {
+        let mut associations = Vec::new();
+        for pair in pairs {
+            let Some(members) = pair["members"].as_array() else {
+                continue;
+            };
+            let Some(index) = members.iter().position(|m| m["root"] == focus) else {
+                continue;
+            };
+            if let Some(observed) = members[index]["gitlinks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["path"] == link["path"] && entry["association"] != "unmapped")
+            {
+                associations.push(json!({"peer":members[1-index]["root"], "representation":observed["representation"], "association":observed["association"]}));
+            }
+        }
+        let representations: std::collections::BTreeSet<_> = associations
+            .iter()
+            .filter_map(|a| a["representation"].as_str())
+            .collect();
+        if let Some(representation) = representations.first() {
+            link["representation"] = if representations.len() == 1 {
+                json!(representation)
+            } else {
+                json!("mixed")
+            };
+        }
+        link["associations"] = json!(associations);
+    }
+    Ok(inventory)
+}
+
 fn revisions(repo: &gix::Repository, tip: gix::ObjectId, hide: gix::ObjectId) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for commit in repo.rev_walk([tip]).with_hidden([hide]).all()? {
