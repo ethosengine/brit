@@ -63,8 +63,17 @@ launcher_target() {
   [[ -n "$found" ]] && resolved_path "$found"
 }
 
+# The same EPR or jq may be needed by the diagnostics. A spent lookup budget
+# ends the hook before either tool can be invoked again.
+stop_on_timeout() {
+  case "$1" in
+    124|137) unmeasured "$2; asked epr ${epr_entry//[[:cntrl:]]/?} ($epr_source)" ;;
+  esac
+}
+
 epr_unmeasured() {
   local reason=$1 status=$2 path display_path store cid= byte_cid= version= identity= head line unsupported=
+  stop_on_timeout "$status" "$reason"
   path=$(resolved_path "$epr_entry" 2>/dev/null) || path=$epr_entry
   store=$(device_store 2>/dev/null) || store=
   if [[ "$store" == '~/'* && -n "${HOME:-}" ]]; then store=$HOME/${store:2}; fi
@@ -77,8 +86,7 @@ epr_unmeasured() {
       cid=${cid##*/}
       ;;
   esac
-  # A timeout already spent the lookup budget. Otherwise ask only the same epr for its identity.
-  if [[ -z "$cid" && "$status" != 124 && "$status" != 137 ]] &&
+  if [[ -z "$cid" ]] &&
     { "$timer" -k 1 1 "$epr_entry" --version >"$temporary/version"; } 2>/dev/null; then
     IFS= read -r version <"$temporary/version" || :
     if [[ "$version" == '{'* ]]; then
@@ -91,6 +99,8 @@ epr_unmeasured() {
       cid=${path%/epr}
       cid=${cid##*/}
     fi
+  else
+    stop_on_timeout "$?" "$reason"
   fi
   if [[ -n "${cid:-$byte_cid}" ]]; then
     identity=", CID ${cid:-$byte_cid}"

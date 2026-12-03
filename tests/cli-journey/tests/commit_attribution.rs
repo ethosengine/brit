@@ -543,11 +543,37 @@ fn prerequisites_parser_failures_and_path_resolution_preserve_the_message() -> R
 }
 
 #[test]
+fn timeout_status_ends_diagnostics_before_another_dependency_runs() -> Result<()> {
+    let fixture = Fixture::new(false)?;
+    let path = message(&fixture)?;
+    let store = fixture.root.join("installed-epr");
+    install_head(&store, "current-cid", NEW_EPR)?;
+    let tools = tool_path(&fixture, "jq", false)?;
+    executable(&tools.join("jq"), "#!/bin/sh\necho jq >> diagnostic-calls\nexit 1\n")?;
+    for status in [124, 137] {
+        executable(
+            &fixture.epr,
+            &format!("#!/bin/sh\n[ \"$1\" != --version ] || echo version >> diagnostic-calls\nexit {status}\n"),
+        )?;
+        let output = fixture
+            .hook_command(&path)
+            .env("PATH", &tools)
+            .env("EPR_STORE", &store)
+            .output()?;
+        preserved(&fixture, &path, output, true)?;
+        assert!(!fixture.root.join("diagnostic-calls").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn lookup_and_processing_timeouts_are_bounded_and_passive() -> Result<()> {
     for step in ["epr", "jq", "git"] {
         let fixture = Fixture::new(false)?;
         let path = message(&fixture)?;
         let tools = tool_path(&fixture, "none", false)?;
+        let store = fixture.root.join("installed-epr");
+        install_head(&store, "new-cid", NEW_EPR)?;
         let stalled = if step == "epr" {
             fixture.epr.clone()
         } else {
@@ -556,18 +582,24 @@ fn lookup_and_processing_timeouts_are_bounded_and_passive() -> Result<()> {
         };
         executable(
             &stalled,
-            "#!/bin/sh\ntrap '' TERM\nprintf 'partial output\\n'\nexec /bin/sleep 30\n",
+            "#!/bin/sh\necho called >> stalled-calls\ntrap '' TERM\nprintf 'partial output\\n'\nexec /bin/sleep 30\n",
         )?;
         let start = Instant::now();
-        let output = fixture.hook_command(&path).env("PATH", tools).output()?;
+        let output = fixture
+            .hook_command(&path)
+            .env("PATH", tools)
+            .env("EPR_STORE", &store)
+            .output()?;
         assert!(
             start.elapsed() >= Duration::from_secs(5),
             "real timeout must be reached"
         );
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "forced termination must bound the hook"
+            "forced termination must bound the hook after {step} timed out"
         );
+        assert_eq!(fs::read_to_string(fixture.root.join("stalled-calls"))?, "called\n");
+        assert!(!fixture.root.join("device-head-ran").exists());
         preserved(&fixture, &path, output, true)?;
     }
     Ok(())
