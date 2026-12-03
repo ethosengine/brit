@@ -306,7 +306,11 @@ fn cold_holders_and_checkout_verify_identity_before_and_after_succession() {
     peer(dir, &["attach", "companion", "--repo", "producer"], true);
     let from_peer = peer(dir, &["status", "--json", "--repo", "companion"], true);
     let members = from_peer["pairs"][0]["members"].as_array().unwrap();
-    let bound = members.iter().find(|m| m["root"] == json!(producer)).unwrap();
+    let producer_root = producer.canonicalize().expect("attached producer root");
+    let bound = members
+        .iter()
+        .find(|m| m["root"] == json!(producer_root))
+        .expect("producer member");
     assert_eq!(bound["repositoryIdentity"]["root"], root);
     assert_eq!(bound["repositoryIdentity"]["anchor"], anchor);
     assert_eq!(bound["repositoryIdentity"]["exports"][0]["ref"], "fixture/build");

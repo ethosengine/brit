@@ -293,7 +293,8 @@ fn both_focuses_read_accepted_consumer_release_separately_from_head_and_index() 
     let conflict = fixture(&consumer, &["rev-parse", "HEAD"]);
     pin(staged);
     let scope = base.join("scope.json");
-    fs::write(&scope,serde_json::json!({"repositories":{"consumer":{"cache":consumer,"acceptedRef":"refs/heads/accepted"},"producer":{"cache":producer}},
+    let producer_cache = consumer.join("..").join("producer");
+    fs::write(&scope,serde_json::json!({"repositories":{"consumer":{"cache":consumer,"acceptedRef":"refs/heads/accepted"},"producer":{"cache":producer_cache}},
         "edges":[{"from":"consumer","to":"producer","path":"dep","registry":"registry.json","tool":"producer"}]}).to_string()).unwrap();
     read(&consumer, &private, &["attach", "../producer", "--gitlink", "dep"]);
     let status = |root: &Path| {
@@ -322,6 +323,7 @@ fn both_focuses_read_accepted_consumer_release_separately_from_head_and_index() 
     assert_eq!(edge["gitlinkCommit"], *proposed);
     assert!(edge["releaseCommit"].is_null());
     fixture(&consumer, &["branch", "-f", "accepted", &accepted]);
+    let producer_root = producer.canonicalize().expect("attached producer root");
     let moved = base.join("offline-producer");
     fs::rename(&producer, &moved).unwrap();
     let offline = status(&consumer);
@@ -337,7 +339,7 @@ fn both_focuses_read_accepted_consumer_release_separately_from_head_and_index() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["root"] == serde_json::json!(producer))
+        .find(|m| m["root"] == serde_json::json!(producer_root))
         .unwrap();
     assert_eq!(absent["available"], false);
     assert!(absent.get("commit").is_none());

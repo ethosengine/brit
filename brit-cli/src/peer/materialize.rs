@@ -247,10 +247,18 @@ impl Scope {
             if !cache.cache.is_absolute() {
                 continue;
             }
-            // An offline endpoint can still be named by its recorded absolute path.
-            // Only verified endpoints may supply Git objects or current decisions.
+            // Resolve the directory containing the cache even when the checkout is missing.
+            // This names its recorded location; only verified endpoints may supply Git objects.
+            let location = cache
+                .cache
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .zip(cache.cache.file_name())
+                .map(|(parent, name)| parent.join(name));
             if let Some(i) = roots.iter().enumerate().position(|(i, root)| {
-                root == &cache.cache || (verified[i] && cache.cache.canonicalize().as_ref().ok() == Some(root))
+                root == &cache.cache
+                    || location.as_ref() == Some(root)
+                    || (verified[i] && cache.cache.canonicalize().as_ref().ok() == Some(root))
             }) {
                 ensure!(
                     names[i].replace(name).is_none(),

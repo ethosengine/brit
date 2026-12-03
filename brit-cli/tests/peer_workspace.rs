@@ -273,7 +273,7 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
     assert_eq!(invoke(&b, &["status", "--json"])["pairs"][0]["status"], "unavailable");
     invoke(&replacement, &["attach", "../team-b"]);
     assert!(invoke(&replacement, &["status", "--json"])["pairs"][0]["lastCheck"].is_null());
-    let legacy = serde_json::json!({"roots":[replacement,b]});
+    let legacy = serde_json::json!({"roots":[replacement.canonicalize()?,b.canonicalize()?]});
     fs::write(state.join("brit/peers/legacy.json"), serde_json::to_vec(&legacy)?)?;
     assert!(invoke(&replacement, &["status", "--json"])["pairs"]
         .as_array()

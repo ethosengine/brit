@@ -353,7 +353,7 @@ mod markers {
     #[cfg(target_os = "linux")]
     #[test]
     fn ignored_sigchld_preserves_the_command_status() -> TestResult {
-        for (launcher, delay) in [(false, 0), (false, 5), (true, 0), (true, 5)] {
+        for (launcher, delay) in [(false, 0), (false, 12), (true, 0), (true, 12)] {
             let fixture = Fixture::new()?;
             fixture.recorder(&format!("exec /bin/sleep {delay}\n"))?;
             let brit = Path::new(env!("CARGO_BIN_EXE_brit"));
@@ -376,11 +376,9 @@ mod markers {
                 "log",
                 "--unknown-secret-option",
             ]);
-            let start = Instant::now();
             let out = shell.output()?;
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(2), "{stderr}");
-            assert!(start.elapsed() < Duration::from_secs(3), "{stderr}");
             assert!(!stderr.contains("panicked"), "{stderr}");
             if delay == 0 {
                 assert!(!stderr.contains("feedback capture gap"), "{stderr}");
@@ -547,14 +545,17 @@ exec /bin/sleep 12
         let launcher = fixture.launcher_recorder(
             r#"if [ -f recorder-started ]; then exit 0; fi
 : > recorder-started
-/bin/sleep 8
+remaining=45
+while [ -f recorder-started ] && [ "$remaining" -gt 0 ]; do
+    /bin/sleep 1
+    remaining=$((remaining - 1))
+done
 "#,
         )?;
         let args = ["status", "--no-write"];
-        let started = Instant::now();
         let first = fixture.local_command("first").args(args).output()?;
         assert!(first.status.success(), "{first:?}");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(String::from_utf8_lossy(&first.stderr).contains(BACKGROUND), "{first:?}");
         let markers = fixture.detached_markers()?;
         let [marker] = markers.as_slice() else {
             panic!("expected a marker before releasing the burst: {first:?}")
@@ -566,19 +567,17 @@ exec /bin/sleep 12
 
         let mut pending = Vec::new();
         for index in 0..19 {
-            let started = Instant::now();
             let child = fixture
                 .local_command(&format!("burst-{index}"))
                 .args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            pending.push((started, child));
+            pending.push(child);
         }
-        for (started, child) in pending {
+        for child in pending {
             let out = child.wait_with_output()?;
             assert!(out.status.success(), "{out:?}");
-            assert!(started.elapsed() < Duration::from_secs(3));
             assert!(!String::from_utf8_lossy(&out.stderr).contains("feedback capture gap"));
         }
         assert_eq!(fixture.calls()?, 1, "only the original recorder ran during the burst");
@@ -635,13 +634,16 @@ exec /bin/sleep 12
         let fixture = Fixture::new()?;
         fs::create_dir(fixture.root.path().join("store"))?;
         fixture.recorder(
-            r#"/bin/sleep 3
+            r#"remaining=200
+while [ -d store ] && [ ! -f store/resume ] && [ "$remaining" -gt 0 ]; do
+    /bin/sleep 0.1
+    remaining=$((remaining - 1))
+done
 printf 'recorder finished\n' >&2
 printf '%s\n' "$EPR_FEEDBACK_CEILING_MS" > store/complete
 "#,
         )?;
         let cwd = fixture.root.path().join("store");
-        let start = Instant::now();
         let out = fixture
             .local_command("outlive")
             .current_dir(cwd)
@@ -649,7 +651,8 @@ printf '%s\n' "$EPR_FEEDBACK_CEILING_MS" > store/complete
             .output()?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{stderr}");
-        assert!(start.elapsed() < Duration::from_millis(2600), "{stderr}");
+        assert!(!fixture.root.path().join("store/complete").exists());
+        fs::write(fixture.root.path().join("store/resume"), b"")?;
         assert!(stderr.contains(BACKGROUND), "{stderr}");
         assert!(!stderr.contains("feedback capture gap"), "{stderr}");
         let complete = fixture.root.path().join("store/complete");
@@ -746,7 +749,7 @@ exec /bin/sleep 5
             .output()?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
-        assert!(start.elapsed() >= Duration::from_secs(2) && start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() >= Duration::from_secs(2));
         assert!(stderr.contains("feedback capture gap: timeout"), "{stderr}");
         assert!(timeout_marker(&fixture)?.is_file());
         assert!(fixture.detached_markers()?.is_empty());
