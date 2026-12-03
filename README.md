@@ -84,6 +84,16 @@ brit -C /projects/team-a peer check --peer ../team-b -- tests/check-peer
 The check is a tracked executable relative to team-a. It gets the absolute
 team-b path in `BRIT_PEER_ROOT`. It runs its integration assertions, writes
 diagnostics to stderr, and reports one JSON object on stdout on success.
+A check that loads several peer files can print `{"loaded":[{"path":"/absolute/path","blob":"<Git blob ID>"}]}`.
+Brit verifies each file and records its checkout-relative path, sorted by path, in a version 2 receipt.
+Add `--subject <sha256-hex-or-cid>` before `--` to bind the caller's closure to that receipt.
+For reuse, compare the receipt subject with the expected closure and require `lastCheck.current`.
+Portable receipts are limited to 16 KiB. Share version 2 receipts with a version 2 capable EPR reader.
+
+`brit peer status` shows the peer-state directory and its source. Set an absolute `XDG_STATE_HOME`
+on a persistent volume when the workspace discards home-directory state.
+
+For a version 1 receipt, omit the subject and report one input.
 Report `loadedPath` from the dependency the runtime actually loaded and
 `loadedBlob` as the Git blob ID of the bytes it consumed. Brit compares both
 against the selected checkout and records the check and dependency paths and

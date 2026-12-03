@@ -45,6 +45,8 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
             "#!/bin/sh\nprintf '{\"loadedPath\":\"/bin/sh\",\"loadedBlob\":\"\"}'\n",
         )?;
         fs::set_permissions(dir.join("wrong"), fs::Permissions::from_mode(0o755))?;
+        fs::write(dir.join("multi"), "#!/bin/sh\nprintf '%s' \"$PEER_TEST_REPORT\"\n")?;
+        fs::set_permissions(dir.join("multi"), fs::Permissions::from_mode(0o755))?;
         gix_testtools::git(dir, "add .")?;
         gix_testtools::git(dir, "commit -m init")?;
     }
@@ -78,6 +80,63 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
     for member in timed["pairs"][0]["members"].as_array().expect("members") {
         assert!(member["reviewLookupElapsedMs"].as_f64().is_some_and(|ms| ms >= 0.0));
         assert!(member["review"].get("reviewLookupElapsedMs").is_none());
+    }
+    let entry = |name: &str| -> serde_json::Value {
+        let bytes = fs::read(b.join(name)).expect("tracked input");
+        let blob = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes).expect("blob");
+        serde_json::json!({"path": b.join(name), "blob": blob.to_string()})
+    };
+    let multi = |loaded: Value, subject: &str| {
+        cli(&state, &a)
+            .env("PEER_TEST_REPORT", loaded.to_string())
+            .args(["check", "--peer", "../team-b", "--subject", subject, "--", "multi"])
+            .output()
+            .expect("execute check")
+    };
+    let first = entry("lib");
+    let second = entry("identity");
+    let subject = "a".repeat(64);
+    let verify = |inputs: Value, subject: &str| {
+        let out = multi(serde_json::json!({"loaded":inputs}), subject);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).expect("receipt")
+    };
+    let forward = verify(serde_json::json!([first, second]), &subject);
+    assert_eq!(forward["receipt"]["version"], 2);
+    assert_eq!(forward["receipt"]["subject"], subject);
+    assert_eq!(forward["receipt"]["loaded"][0]["path"], "identity");
+    assert_eq!(verify(serde_json::json!([second, first]), &subject), forward);
+    assert_ne!(
+        verify(serde_json::json!([first, second]), forward["cid"].as_str().unwrap())["cid"],
+        forward["cid"]
+    );
+    for repo in [&a, &b] {
+        assert_eq!(
+            invoke(repo, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+            true
+        );
+    }
+    gix_testtools::git(&b, "update-index --assume-unchanged lib")?;
+    fs::write(b.join("lib"), "different")?;
+    assert_eq!(
+        invoke(&b, &["status", "--json"])["pairs"][0]["lastCheck"]["current"],
+        false
+    );
+    fs::write(b.join("lib"), "hello\n")?;
+    gix_testtools::git(&b, "update-index --no-assume-unchanged lib")?;
+    let mut wrong = first.clone();
+    wrong["blob"] = second["blob"].clone();
+    let mut outside = first.clone();
+    outside["path"] = serde_json::json!(a.join("lib"));
+    for invalid in [
+        serde_json::json!({"loaded":[]}),
+        serde_json::json!({"loaded":[first, first]}),
+        serde_json::json!({"loaded":[second, wrong]}),
+        serde_json::json!({"loaded":[first, outside]}),
+        serde_json::json!({"loaded":[first],"loadedPath":b.join("lib"),"loadedBlob":first["blob"]}),
+    ] {
+        assert!(!multi(invalid, &subject).status.success());
+        assert!(invoke(&b, &["status", "--json"])["pairs"][0]["lastCheck"].is_null());
     }
     invoke(&a, &["check", "--peer", "../team-b", "--", "check"]);
     let checked = invoke(&b, &["status", "--json"]);
@@ -221,5 +280,45 @@ printf '{"loadedPath":"%s","loadedBlob":"%s"}\n' "$lib" "$(git hash-object "$lib
         .expect("pairs")
         .iter()
         .any(|pair| pair["status"] == "unavailable" && pair["reason"].as_str().is_some_and(|r| r.contains("legacy"))));
+    Ok(())
+}
+
+#[test]
+fn state_directory_is_visible_before_attachment() -> gix_testtools::Result<()> {
+    let tmp = gix_testtools::tempfile::tempdir()?;
+    let home = tmp.path();
+    let xdg = home.join("state");
+    gix_testtools::git(home, "init")?;
+    for (setting, expected, source) in [
+        (Some(xdg.as_path()), xdg.join("brit/peers"), "xdg"),
+        (
+            Some(Path::new("relative")),
+            home.join(".local/state/brit/peers"),
+            "homeFallback",
+        ),
+        (None, home.join(".local/state/brit/peers"), "homeFallback"),
+    ] {
+        for json in [false, true] {
+            let mut cmd = cli(&xdg, home);
+            cmd.env("HOME", home).env_remove("XDG_STATE_HOME").arg("status");
+            if let Some(value) = setting {
+                cmd.env("XDG_STATE_HOME", value);
+            }
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd.output()?;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            if json {
+                let status: Value = serde_json::from_slice(&out.stdout)?;
+                assert_eq!(status["stateRoot"], serde_json::json!(expected));
+                assert_eq!(status["stateRootSource"], source);
+                assert_eq!(status["pairs"], serde_json::json!([]));
+            } else {
+                let text = String::from_utf8(out.stdout)?;
+                assert!(text.contains(expected.to_str().expect("temp path")) && text.contains(source));
+            }
+        }
+    }
     Ok(())
 }

@@ -24,6 +24,33 @@ for repo in consumer library; do
   git init --quiet "$repo"
   git -C "$repo" commit --quiet --allow-empty -m "$repo"
 done
+# A native tracked reporter runs under CreateProcess on Windows as well as exec on Unix.
+cat > reporter.rs <<'RUST'
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let peer = PathBuf::from(env::var_os("BRIT_PEER_ROOT").unwrap());
+    for name in ["first", "second"] {
+        assert_eq!(fs::read(peer.join(name)).unwrap(), name.as_bytes());
+    }
+    println!("{}", env::var("PEER_SMOKE_REPORT").unwrap());
+}
+RUST
+reporter=reporter
+case "$platform" in MINGW*|MSYS*) reporter=reporter.exe ;; esac
+rustc reporter.rs -o "consumer/$reporter"
+git -C consumer add -f "$reporter"
+git -C consumer update-index --chmod=+x "$reporter"
+git -C consumer commit --quiet -m 'Track the native check'
+for name in first second; do printf '%s' "$name" > "library/$name"; done
+git -C library add first second
+git -C library commit --quiet -m 'Track both inputs'
+peer_path="$fixture/library"
+case "$platform" in MINGW*|MSYS*) peer_path=$(cygpath -m "$peer_path") ;; esac
+PEER_SMOKE_REPORT=$(jq -cn --arg root "$peer_path" --arg first "$(git -C library rev-parse HEAD:first)" \
+  --arg second "$(git -C library rev-parse HEAD:second)" \
+  '{loaded:[{path:($root+"/second"),blob:$second},{path:($root+"/first"),blob:$first}]}')
+export PEER_SMOKE_REPORT
+subject=$(printf '%064d' 1)
 consumer=$(git -C consumer rev-parse HEAD)
 library=$(git -C library rev-parse HEAD)
 test "$consumer" != "$library"
@@ -45,9 +72,13 @@ RECORDER
 fi
 
 "$binary" -C consumer peer attach ../library >/dev/null
+"$binary" -C consumer peer check --peer ../library --subject "$subject" -- "$reporter" | jq -e --arg subject "$subject" '
+  .receipt.version == 2 and .receipt.subject == $subject and (.receipt.loaded | map(.path)) == ["first","second"]
+' >/dev/null
 for repo in consumer library; do
   "$binary" -C "$repo" peer status --json | jq -e --arg a "$consumer" --arg b "$library" '
-    (.pairs | length == 1) and
+    .stateRootSource == "xdg" and (.stateRoot | type == "string") and
+    .pairs[0].lastCheck.current and (.pairs | length == 1) and
     (.pairs[0].members | all(.available == true) and (map(.commit) | sort) == ([$a, $b] | sort))
   ' >/dev/null
 done

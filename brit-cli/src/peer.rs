@@ -89,6 +89,9 @@ pub(crate) enum Command {
         repo: PathBuf,
         #[arg(long)]
         peer: PathBuf,
+        /// Bind a caller closure digest or CID into the portable receipt.
+        #[arg(long, value_parser = check::subject)]
+        subject: Option<String>,
         /// Tracked executable in the focus followed by its arguments.
         #[arg(required = true, last = true)]
         command: Vec<String>,
@@ -141,12 +144,18 @@ fn checkout(path: &Path) -> Result<PathBuf> {
 }
 
 fn directory() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
+    Ok(state_directory()?.0)
+}
+
+fn state_directory() -> Result<(PathBuf, &'static str)> {
+    if let Some(base) = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .context("set XDG_STATE_HOME to an absolute directory")?;
-    Ok(base.join("brit/peers"))
+        .filter(|p| p.is_absolute())
+    {
+        return Ok((base.join("brit/peers"), "xdg"));
+    }
+    let home = std::env::var_os("HOME").context("set XDG_STATE_HOME to an absolute directory")?;
+    Ok((PathBuf::from(home).join(".local/state/brit/peers"), "homeFallback"))
 }
 
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -250,7 +259,8 @@ fn status(
     let focus = checkout(repo)?;
     let scope = scope.map(materialize::Scope::read).transpose()?;
     let mut pairs = Vec::new();
-    let entries = match fs::read_dir(directory()?) {
+    let (state_root, source) = state_directory()?;
+    let entries = match fs::read_dir(&state_root) {
         Ok(entries) => Some(entries),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
@@ -324,7 +334,9 @@ fn status(
         pairs.push(reading);
     }
     pairs.sort_by_cached_key(Value::to_string);
-    Ok(json!({"focus":focus,"gitlinks":mixed::focus_links(&focus,&pairs)?,"pairs":pairs}))
+    Ok(
+        json!({"stateRoot":state_root,"stateRootSource":source,"focus":focus,"gitlinks":mixed::focus_links(&focus,&pairs)?,"pairs":pairs}),
+    )
 }
 
 pub(crate) fn run(command: Command) -> crate::error::Result<()> {
@@ -377,6 +389,10 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
                 return crate::output::print_json(&reading);
             }
             crate::output::print_line(&format!("Workspace focus {}", reading["focus"]))?;
+            crate::output::print_line(&format!(
+                "Peer state {} ({})",
+                reading["stateRoot"], reading["stateRootSource"]
+            ))?;
             for link in reading["gitlinks"].as_array().into_iter().flatten() {
                 crate::output::print_json(link)?;
             }
@@ -416,8 +432,13 @@ pub(crate) fn run(command: Command) -> crate::error::Result<()> {
             }
             Ok(())
         }
-        Command::Check { repo, peer, command } => {
-            let report = check(&repo, &peer, command)?;
+        Command::Check {
+            repo,
+            peer,
+            subject,
+            command,
+        } => {
+            let report = check(&repo, &peer, subject, command)?;
             crate::output::print_json_after_change(&json!({"cid":report.cid()?, "receipt":report}))
         }
         Command::Review { args } => crate::context::installed(&["review"], args),
