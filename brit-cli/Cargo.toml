@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "brit-cli"
-version = "0.3.19"
+version = "0.3.20"
 description = "Unified Brit Git and build CLI"
 repository = "https://github.com/ethosengine/brit"
 authors = ["Matthew Dowell <matthew@ethosengine.com>"]
@@ -31,7 +31,7 @@ switch-test-faults = ["gitoxide/switch-test-faults"]
 anstream = "1"
 anyhow = "1.0.98"
 brit-bridge = { version = "0.1.9", path = "../brit-bridge", registry = "elohim" }
-brit-epr = { version = "0.2.3", path = "../brit-epr", registry = "elohim", default-features = false, features = ["elohim-protocol"] }
+brit-epr = { version = "0.2.9", path = "../brit-epr", registry = "elohim", default-features = false, features = ["elohim-protocol"] }
 eprfs-core = { version = "=0.3.3", registry = "elohim" }
 eprfs-host = { version = "=0.3.3", registry = "elohim" }
 eprfs-local = { version = "=0.3.4", registry = "elohim" }

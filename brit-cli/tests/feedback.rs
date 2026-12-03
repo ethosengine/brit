@@ -199,6 +199,8 @@ fn absent_or_stalled_recorder_cannot_change_command_results() {
                 .args(args)
                 .env("PATH", &bin)
                 .env("EPR_FEEDBACK_ROOT", fixture.path())
+                .env("CI", "true")
+                .env_remove("EPR_FEEDBACK_SYNC")
                 .env("ELOHIM_SESSION_ID", format!("{stalled}-{code}"))
                 .env_remove("EPR_FEEDBACK_INVOCATION")
                 .env("XDG_CACHE_HOME", fixture.path().join("cache"))
@@ -260,6 +262,9 @@ mod markers {
         fn command(&self, session: &str) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
             self.configure_command(&mut command, session);
+            // Legacy timeout/backoff contracts use the bounded CI recorder.
+            // Detached-recorder tests select local_command explicitly.
+            command.env("CI", "true");
             command
         }
 
@@ -348,16 +353,26 @@ mod markers {
     #[cfg(target_os = "linux")]
     #[test]
     fn ignored_sigchld_preserves_the_command_status() -> TestResult {
-        for delay in [0, 5] {
+        for (launcher, delay) in [(false, 0), (false, 5), (true, 0), (true, 5)] {
             let fixture = Fixture::new()?;
             fixture.recorder(&format!("exec /bin/sleep {delay}\n"))?;
+            let brit = Path::new(env!("CARGO_BIN_EXE_brit"));
+            let via_link = fixture.root.path().join("brit-launcher");
+            if launcher {
+                std::os::unix::fs::symlink(brit, &via_link)?;
+                let bin = fixture.root.path().join("bin");
+                fs::rename(bin.join("epr"), bin.join("recorder"))?;
+                fs::write(bin.join("launcher"), "#!/bin/sh\nexec ./bin/recorder \"$@\"\n")?;
+                fs::set_permissions(bin.join("launcher"), fs::Permissions::from_mode(0o700))?;
+                std::os::unix::fs::symlink("launcher", bin.join("epr"))?;
+            }
             let mut shell = Command::new("/bin/sh");
             fixture.configure_command(&mut shell, "ignore");
             shell.env_remove("CI").env_remove("GITHUB_ACTIONS").args([
                 "-c",
                 "trap '' CHLD; exec \"$@\"",
                 "sh",
-                env!("CARGO_BIN_EXE_brit"),
+                if launcher { &via_link } else { brit }.to_str().expect("fixture path"),
                 "log",
                 "--unknown-secret-option",
             ]);
@@ -384,6 +399,141 @@ mod markers {
             } else {
                 assert!(stderr.contains(BACKGROUND), "{stderr}");
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_until(timeout: Duration, description: &str, mut observed: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !observed() {
+            assert!(Instant::now() < deadline, "waiting for {description}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delayed_launcher_exec_defers_then_reclaims_without_signalling() -> TestResult {
+        let fixture = Fixture::new()?;
+        let root = fixture.root.path();
+        let executable = root.join("slow-recorder");
+        // A private copy gives the post-exec interpreter a distinct executable inode,
+        // including on Linux systems where /bin/sh is already a symlink to bash.
+        fs::copy("/bin/sh", &executable)?;
+        fixture.recorder(
+            r#"if [ -f first-launch ]; then exit 0; fi
+: > first-launch
+/bin/sleep 3
+exec ./slow-recorder -c '
+trap "echo TERM > signalled; exit 0" TERM
+echo ready > exec-done
+i=0
+while [ ! -f finish ] && [ "$i" -lt 85 ]; do /bin/sleep 1; i=$((i+1)); done
+echo done > stopped
+'
+"#,
+        )?;
+        let args = ["status", "--no-write"];
+        let first = fixture.local_command("initial").args(args).output()?;
+        assert!(first.status.success(), "{first:?}");
+        let markers = fixture.detached_markers()?;
+        let [marker] = markers.as_slice() else {
+            panic!("missing launcher marker: {first:?}")
+        };
+        let row: Value = serde_json::from_slice(&fs::read(marker)?)?;
+        let pid = row["pid"].as_u64().expect("pid");
+        let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        wait_until(Duration::from_secs(7), "real delayed exec", || {
+            root.join("exec-done").exists()
+        });
+        assert_eq!(proc_exe.canonicalize()?, executable.canonicalize()?);
+        assert_ne!(row["exe"], serde_json::to_value(executable.canonicalize()?)?);
+        let run = |session| fixture.local_command(session).args(args).output();
+        assert!(run("recent")?.status.success());
+        assert!(marker.exists());
+        assert_eq!(fixture.calls()?, 1);
+        assert_eq!(fs::read_dir(fixture.deferred_dir())?.count(), 1);
+
+        // Exercise the actual cutoff against the original, unedited marker.
+        let spawned = chrono::DateTime::parse_from_rfc3339(row["spawned_at"].as_str().expect("spawned_at"))?;
+        let cutoff =
+            SystemTime::from(spawned) + Duration::from_millis(2 * row["ceiling_ms"].as_u64().expect("ceiling") + 250);
+        if let Ok(remaining) = cutoff.duration_since(SystemTime::now()) {
+            std::thread::sleep(remaining);
+        }
+        let later = run("after-cutoff")?;
+        assert!(later.status.success(), "{later:?}");
+        assert!(String::from_utf8_lossy(&later.stderr).contains(UNVERIFIED), "{later:?}");
+        assert!(!marker.exists());
+        assert_eq!(fixture.calls()?, 2);
+        assert_eq!(proc_exe.canonicalize()?, executable.canonicalize()?);
+        fs::write(root.join("finish"), b"")?;
+        wait_until(Duration::from_secs(3), "unsignalled recorder exit", || {
+            root.join("stopped").exists()
+        });
+        assert!(!root.join("signalled").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waiting_brit_queues_and_killed_holder_releases_uninherited_startup_lock() -> TestResult {
+        use std::process::Stdio;
+        for kill_holder in [false, true] {
+            let fixture = Fixture::new()?;
+            fixture.recorder(
+                r#"if [ -f recorder-pid ]; then exit 0; fi
+echo "$$" > recorder-pid
+exec /bin/sleep 12
+"#,
+            )?;
+            let spawn = |name| {
+                fixture
+                    .local_command(name)
+                    .args(["status", "--no-write"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            };
+            let mut first = spawn("first")?;
+            let root = fixture.root.path();
+            wait_until(Duration::from_secs(4), "startup lock holder to launch recorder", || {
+                fs::read_to_string(root.join("recorder-pid")).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
+            });
+            let recorder: u32 = fs::read_to_string(root.join("recorder-pid"))?.trim().parse()?;
+            let locks = root.join("cache/brit/feedback-inflight-locks");
+            let lock = fs::read_dir(&locks)?.next().expect("root lock")?.path();
+            let probe = fs::File::open(&lock)?;
+            assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            assert!(
+                !fs::read_dir(format!("/proc/{recorder}/fd"))?
+                    .filter_map(Result::ok)
+                    .any(|e| fs::read_link(e.path()).ok().as_ref() == Some(&lock)),
+                "recorder inherited startup lock"
+            );
+            let mut waiter = spawn("waiter")?;
+            let waiter_pid = waiter.id().to_string();
+            wait_until(Duration::from_secs(2), "second Brit queued in kernel flock", || {
+                fs::read_to_string("/proc/locks").is_ok_and(|rows| {
+                    rows.lines()
+                        .any(|row| row.contains("-> FLOCK") && row.split_whitespace().any(|field| field == waiter_pid))
+                })
+            });
+            if kill_holder {
+                first.kill()?;
+                assert!(!first.wait()?.success());
+                assert!(waiter.wait()?.success());
+                assert_eq!(fixture.calls()?, 2, "new capture after crash before marker publication");
+            } else {
+                assert!(first.wait()?.success());
+                assert!(waiter.wait()?.success());
+                assert_eq!(fixture.detached_markers()?.len(), 1);
+                assert_eq!(fixture.calls()?, 1, "waiter rechecked the published marker");
+                assert_eq!(fs::read_dir(fixture.deferred_dir())?.count(), 1);
+            }
+            let _exe = fs::read_link(format!("/proc/{recorder}/exe"))?;
+            probe.try_lock()?;
         }
         Ok(())
     }
@@ -735,7 +885,12 @@ while [ "$count" -lt 100 ]; do /bin/sleep 0.1; count=$((count + 1)); done
         assert!(row["pid"].is_u64());
         assert!(row["start"].is_u64());
         #[cfg(target_os = "linux")]
-        let expected_exe = Path::new("/bin/sleep").canonicalize()?;
+        let expected_exe = {
+            // Coreutils multicall installations may exec a different file from /bin/sleep.
+            // Compare with the kernel-observed executable of the actual fixture recorder.
+            let pid = row["pid"].as_u64().expect("marker PID");
+            fs::canonicalize(format!("/proc/{pid}/exe"))?
+        };
         #[cfg(not(target_os = "linux"))]
         let expected_exe = fixture.root.path().join("bin/epr").canonicalize()?;
         assert_eq!(row["exe"].as_str(), expected_exe.to_str());
@@ -997,7 +1152,9 @@ exec /bin/sleep 30
     }
 
     fn full_spool_notice(cause: &str) -> String {
-        format!("brit: feedback spool full (256 entries); recorder gaps are not kept until epr drains it; command result unchanged [fb epr/recorder-unavailable:{cause}]\n")
+        format!(
+            "brit: feedback spool full (256 entries); recorder gaps are not kept until epr drains it; command result unchanged [fb epr/recorder-unavailable:{cause}]\n"
+        )
     }
 
     #[test]

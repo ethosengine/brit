@@ -154,6 +154,7 @@ jobs:
             "$VERSION_TAG" "$FEATURE" "$TARGET" "$PROFILE" "$SOURCE_SHA" \
             >> "$GITHUB_ENV"
       - name: Qualify peer attach, status, and detach from the delivery archive
+        timeout-minutes: 2
         run: |
           set -euo pipefail
           extracted=$(mktemp -d)
@@ -169,7 +170,7 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
-          python3 scripts/ci/verify-packaged-peer.py "$binary"
+          bash scripts/ci/verify-packaged-peer.sh "$binary"
       - name: Qualify extracted Unix installation and operational journeys
         if: runner.os != 'Windows'
         run: |

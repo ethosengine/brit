@@ -151,6 +151,20 @@ For a later capture on the same root, Brit checks the marker before spawning.
   `brit: feedback recorder marker could not be verified; removed it` once
   per root and session.
 
+Brit holds a root-scoped startup flock while it checks for an existing recorder,
+starts one and publishes its detached marker. A waiting invocation takes the
+lock and reads the marker before deciding whether to defer. The recorder does
+not inherit the lock. If Brit dies before publishing the marker, the kernel
+releases the lock and a subsequent invocation may start a second recorder.
+
+Single-recorder operation is best effort. A launcher that execs after the
+two-second observation can leave the original process alive with a different
+executable. Once twice the ceiling has elapsed, an invoking Brit can reclaim
+that marker and start a second recorder while the first is still running.
+The same overlap is possible with an overdue live process whose start time is
+unavailable. Recorders sharing a store must coordinate their writes and drain
+deferred records safely even during such overlap.
+
 An epr that ignores the ceiling is subject to the SIGTERM check only when a
 later Brit capture runs for that root. Without another capture, Brit places
 no bound on the recorder's lifetime. A recorder that also ignores SIGTERM
