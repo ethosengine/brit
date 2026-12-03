@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Exercise the extracted CLI in two independent repositories with private state.
 set -euo pipefail
-trap 'printf "packaged peer fixture failed at line %s\n" "$LINENO" >&2' ERR
+report_failure() {
+  printf 'packaged peer fixture failed at line %s\n' "$1" >&2
+  if [[ -f "${fixture:-}/reading.json" ]]; then cat "$fixture/reading.json" >&2; fi
+}
+trap 'report_failure "$LINENO"' ERR
 [ "$#" -eq 1 ] && [ -x "$1" ] || { echo 'usage: verify-packaged-peer.sh <extracted-brit>' >&2; exit 2; }
 binary=$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")
 fixture=$(mktemp -d)
@@ -77,15 +81,17 @@ RECORDER
 fi
 
 "$binary" -C consumer peer attach ../library >/dev/null
-"$binary" -C consumer peer check --peer ../library --subject "$subject" -- "$reporter" | tee /dev/stderr | jq -e --arg subject "$subject" '
+"$binary" -C consumer peer check --peer ../library --subject "$subject" -- "$reporter" > "$fixture/reading.json"
+jq -e --arg subject "$subject" '
   .receipt.version == 2 and .receipt.subject == $subject and (.receipt.loaded | map(.path)) == ["first","second"]
-' >/dev/null
+' "$fixture/reading.json" >/dev/null
 for repo in consumer library; do
-  "$binary" -C "$repo" peer status --json | tee /dev/stderr | jq -e --arg a "$consumer" --arg b "$library" '
+  "$binary" -C "$repo" peer status --json > "$fixture/reading.json"
+  jq -e --arg a "$consumer" --arg b "$library" '
     .stateRootSource == "xdg" and (.stateRoot | type == "string") and
     .pairs[0].lastCheck.current and (.pairs | length == 1) and
     (.pairs[0].members | all(.available == true) and (map(.commit) | sort) == ([$a, $b] | sort))
-  ' >/dev/null
+  ' "$fixture/reading.json" >/dev/null
 done
 
 if [[ "$platform" == Linux ]]; then
