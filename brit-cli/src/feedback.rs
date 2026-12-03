@@ -1,12 +1,17 @@
 //! Optional local EPR capture through the installed executable, like the context adapter.
 //! Capture sends a fixed argument list and compiled claim IDs to the local recorder.
 pub(crate) mod claims;
+#[cfg(unix)]
+mod deferred;
+#[cfg(unix)]
+mod inflight;
 mod markers;
 
 use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc::Receiver,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -90,7 +95,7 @@ impl Capture {
         let Some(root) = root else { return };
         let Some(emitter) = markers::emitter() else { return };
         let outcome = self.outcome.unwrap_or(if code == 0 { "passed" } else { "failed" });
-        let session = gap_notice_key();
+        let session = gap_notice_key(true);
         self.observe(&root, &session, &emitter, self.claim, outcome, false);
         if let Some(claim) = self.cured_claim.filter(|_| code == 0 && outcome == "passed") {
             self.observe(&root, &session, &emitter, claim, "passed", true);
@@ -115,6 +120,54 @@ impl Capture {
             None
         };
         let root_scope = markers::root_scope(session, root);
+        let sync = std::env::var_os("EPR_FEEDBACK_SYNC").is_some_and(|value| value == "1");
+        #[cfg(unix)]
+        let local = ["CI", "GITHUB_ACTIONS"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()));
+        #[cfg(unix)]
+        let canonical_root = local.then(|| markers::canonical_root(root));
+        #[cfg(unix)]
+        let root = canonical_root.as_deref().unwrap_or(root);
+        #[cfg(unix)]
+        let inflight = canonical_root
+            .as_deref()
+            .and_then(|root| inflight::InFlight::lock(root, &gap_notice_key(false)));
+        // Another process can finish or defer the observation while we wait for the root lock.
+        #[cfg(unix)]
+        if inflight.is_some() && success.as_ref().is_some_and(|path| path.is_file()) {
+            return;
+        }
+        let observation = || Observation {
+            root,
+            claim,
+            operation: self.operation,
+            outcome,
+            emitter,
+            invocation: invocation_id(),
+            elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        #[cfg(unix)]
+        if inflight.as_ref().is_some_and(inflight::InFlight::still_running) {
+            match deferred::write(&observation()) {
+                Ok(GapWrite::Stored) => {
+                    if let Some(path) = &success {
+                        let _ = markers::mark(path);
+                    }
+                }
+                Ok(GapWrite::Full) => {
+                    let scope = markers::root_scope(&gap_notice_key(false), root);
+                    if self.gap_is_visible() && markers::claim_notice(&format!("{scope}.deferred-full")) {
+                        brit_epr::diagnostic::emit(format_args!(
+                            "brit: feedback spool full ({} entries); deferred captures are not kept until epr drains it; command result unchanged",
+                            markers::SPOOL_MAX_ENTRIES
+                        ));
+                    }
+                }
+                Err(_) => {}
+            }
+            return;
+        }
         let recorder = Recorder::resolve();
         let mut spool = recorder.spool_file(session);
         let full_spool = spool.as_deref().and_then(markers::full_spool_marker);
@@ -165,14 +218,26 @@ impl Capture {
             return;
         }
 
-        let result = self.record(root, claim, outcome, emitter, &recorder);
+        let result = record(
+            &observation(),
+            &recorder,
+            sync,
+            #[cfg(unix)]
+            local,
+            #[cfg(unix)]
+            inflight.as_ref(),
+        );
+        #[cfg(unix)]
+        if matches!(result, Ok(Completion::PendingOrUnknown)) {
+            return;
+        }
         if !matches!(&result, Err(gap) if matches!(gap.cause, RecorderCause::Timeout)) {
             if let Some(path) = &timeout_marker {
                 let _ = markers::clear_timeout(path);
             }
         }
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if let Some(path) = success {
                     let _ = markers::mark(&path);
                 }
@@ -223,108 +288,205 @@ impl Capture {
             }
         }
     }
+}
 
-    fn record(
-        &self,
-        root: &Path,
-        claim: claims::Claim,
-        outcome: &str,
-        emitter: &str,
-        recorder: &Recorder,
-    ) -> Result<(), RecorderFailure> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        // A supported host adapter may pass its opaque correlation token explicitly. Other
-        // environment values are never retained; absent support gets a fresh invocation.
-        let invocation = std::env::var("EPR_FEEDBACK_INVOCATION")
-            .ok()
-            .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .unwrap_or_else(|| format!("{}-{nanos}", std::process::id()));
-        let elapsed = self.started.elapsed().as_millis().to_string();
-        let mut child = Command::new("epr")
-            .args([
-                "feedback",
-                "capture",
-                "--producer",
-                "brit",
-                "--operation",
-                self.operation,
-                "--outcome",
-                outcome,
-                "--invocation",
-                &invocation,
-                "--elapsed-ms",
-                &elapsed,
-                "--root",
-            ])
-            .arg(root)
-            .env("EPR_FEEDBACK_CLAIM", claim.id())
-            .env("EPR_FEEDBACK_EMITTER", emitter)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                let cause = if error.kind() == ErrorKind::NotFound && !recorder.found() {
-                    RecorderCause::NotFound
+const RECORDER_CEILING_MS: u64 = 30_000;
+
+struct Observation<'a> {
+    root: &'a Path,
+    claim: claims::Claim,
+    operation: &'a str,
+    outcome: &'a str,
+    emitter: &'a str,
+    invocation: String,
+    elapsed_ms: u64,
+}
+
+fn invocation_id() -> String {
+    // A supported host adapter may pass its opaque correlation token explicitly. Other
+    // environment values are never retained; absent support gets a fresh invocation.
+    std::env::var("EPR_FEEDBACK_INVOCATION")
+        .ok()
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!("{}-{nanos}", std::process::id())
+        })
+}
+
+enum Completion {
+    Captured,
+    #[cfg(unix)]
+    PendingOrUnknown,
+}
+
+fn record(
+    observation: &Observation<'_>,
+    recorder: &Recorder,
+    sync: bool,
+    #[cfg(unix)] local: bool,
+    #[cfg(unix)] inflight: Option<&inflight::InFlight>,
+) -> Result<Completion, RecorderFailure> {
+    #[cfg(unix)]
+    let mut command = if local {
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new(recorder.executable().unwrap_or_else(|| Path::new("epr")));
+        command
+            .arg0("epr")
+            .process_group(0)
+            .current_dir(observation.root)
+            .stderr(
+                inflight
+                    .and_then(|state| state.open_stderr().ok())
+                    .map_or_else(Stdio::null, Stdio::from),
+            );
+        command
+    } else {
+        piped_recorder()
+    };
+    #[cfg(not(unix))]
+    let mut command = piped_recorder();
+    let elapsed = observation.elapsed_ms.to_string();
+    #[cfg(unix)]
+    let spawned_at = SystemTime::now();
+    let mut child = command
+        .args([
+            "feedback",
+            "capture",
+            "--producer",
+            "brit",
+            "--operation",
+            observation.operation,
+            "--outcome",
+            observation.outcome,
+            "--invocation",
+            &observation.invocation,
+            "--elapsed-ms",
+            &elapsed,
+            "--root",
+        ])
+        .arg(observation.root)
+        .env("EPR_FEEDBACK_CLAIM", observation.claim.id())
+        .env("EPR_FEEDBACK_EMITTER", observation.emitter)
+        .env("EPR_FEEDBACK_CEILING_MS", RECORDER_CEILING_MS.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            #[cfg(unix)]
+            if let Some(inflight) = inflight {
+                inflight.remove();
+            }
+            let cause = if error.kind() == ErrorKind::NotFound && !recorder.found() {
+                RecorderCause::NotFound
+            } else {
+                RecorderCause::SpawnFailed
+            };
+            RecorderFailure::new(cause, None)
+        })?;
+    let wait_ms = if sync { RECORDER_CEILING_MS } else { 2_000 };
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    #[cfg(unix)]
+    if local {
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break Ok(Completion::Captured),
+                Ok(Some(_)) => break Err(RecorderCause::Refused),
+                Err(_) => break Ok(Completion::PendingOrUnknown),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) if sync => {
+                    stop(&mut child);
+                    break Err(RecorderCause::Timeout);
+                }
+                Ok(None) => {
+                    if let Some(inflight) = inflight {
+                        inflight.detach(child.id(), recorder.executable(), spawned_at);
+                    } else {
+                        brit_epr::diagnostic::emit("brit: feedback recorder still running; continuing in background");
+                    }
+                    return Ok(Completion::PendingOrUnknown);
+                }
+            }
+        };
+        let result =
+            result.map_err(|cause| RecorderFailure::new(cause, inflight.and_then(inflight::InFlight::read_stderr)));
+        if let Some(inflight) = inflight {
+            inflight.remove();
+        }
+        return result;
+    }
+
+    let receive = match drain_stderr(&mut child) {
+        Ok(receive) => receive,
+        Err(_) => {
+            stop(&mut child);
+            return Err(RecorderFailure::new(RecorderCause::SpawnFailed, None));
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(Completion::Captured),
+            Ok(Some(_)) => {
+                let stderr = receive
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()
+                    .flatten();
+                return Err(RecorderFailure::new(RecorderCause::Refused, stderr));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let cause = if result.is_ok() {
+                    RecorderCause::Timeout
                 } else {
                     RecorderCause::SpawnFailed
                 };
-                RecorderFailure::new(cause, None)
-            })?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut stderr = child.stderr.take().expect("the recorder stderr is piped");
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        // Drain concurrently to keep a verbose refusal from blocking on a full pipe.
-        // A descendant can hold the pipe open, so wait for its first line only until the deadline.
-        if std::thread::Builder::new()
-            .name("feedback-stderr".into())
-            .spawn(move || {
-                let mut line = Vec::new();
-                let diagnostic = BufReader::new(stderr.by_ref().take((markers::STDERR_LIMIT + 4) as u64))
-                    .read_until(b'\n', &mut line)
-                    .ok()
-                    .filter(|count| *count != 0)
-                    .map(|_| {
-                        let line = String::from_utf8_lossy(&line);
-                        let line = line.trim_end_matches(['\r', '\n']);
-                        line[..line.floor_char_boundary(markers::STDERR_LIMIT)].to_owned()
-                    });
-                let _ = send.send(diagnostic);
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            })
-            .is_err()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(RecorderFailure::new(RecorderCause::SpawnFailed, None));
-        }
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(_)) => {
-                    let stderr = receive
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .ok()
-                        .flatten();
-                    return Err(RecorderFailure::new(RecorderCause::Refused, stderr));
-                }
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-                result => {
-                    let cause = if result.is_ok() {
-                        RecorderCause::Timeout
-                    } else {
-                        RecorderCause::SpawnFailed
-                    };
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RecorderFailure::new(cause, receive.try_recv().ok().flatten()));
-                }
+                stop(&mut child);
+                return Err(RecorderFailure::new(cause, receive.try_recv().ok().flatten()));
             }
         }
     }
+}
+
+fn piped_recorder() -> Command {
+    let mut command = Command::new("epr");
+    command.stderr(Stdio::piped());
+    command
+}
+
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn first_stderr_line(stderr: impl Read) -> Option<String> {
+    let mut line = Vec::new();
+    if BufReader::new(stderr.take((markers::STDERR_LIMIT + 4) as u64))
+        .read_until(b'\n', &mut line)
+        .ok()?
+        == 0
+    {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&line);
+    let line = line.trim_end_matches(['\r', '\n']);
+    Some(line[..line.floor_char_boundary(markers::STDERR_LIMIT)].to_owned())
+}
+
+fn drain_stderr(child: &mut Child) -> std::io::Result<Receiver<Option<String>>> {
+    let mut stderr = child.stderr.take().expect("the recorder stderr is piped");
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // Drain concurrently to keep a verbose refusal from blocking on a full pipe.
+    // A descendant can hold the pipe open, so wait for its first line only until the deadline.
+    std::thread::Builder::new()
+        .name("feedback-stderr".into())
+        .spawn(move || {
+            let _ = send.send(first_stderr_line(&mut stderr));
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        })?;
+    Ok(receive)
 }
 
 /// The `--operation` words every installed `epr feedback capture` accepts. It refuses any
@@ -382,7 +544,7 @@ impl RecorderFailure {
     }
 }
 
-fn gap_notice_key() -> String {
+fn gap_notice_key(include_invocation: bool) -> String {
     // EPR accepts ELOHIM_SESSION_ID as a declaration. Claude and Codex also
     // export native session IDs. These values are only a local reporting hint.
     let session = [
@@ -397,9 +559,13 @@ fn gap_notice_key() -> String {
     .find(|value| !value.trim().is_empty());
     // A declared invocation (EPR_FEEDBACK_INVOCATION, as `epr feedback` qualification sets per
     // probe) is its own reporting unit: each one shows its gap once, inside any session.
-    let invocation = std::env::var("EPR_FEEDBACK_INVOCATION")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
+    let invocation = include_invocation
+        .then(|| {
+            std::env::var("EPR_FEEDBACK_INVOCATION")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .flatten();
     if session.is_some() || invocation.is_some() {
         let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha256);
         hasher.update(session.as_deref().unwrap_or_default().trim().as_bytes());

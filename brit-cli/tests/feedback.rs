@@ -259,8 +259,13 @@ mod markers {
 
         fn command(&self, session: &str) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
+            self.configure_command(&mut command, session);
+            command
+        }
+
+        fn configure_command(&self, command: &mut Command, session: &str) {
             let root = self.root.path();
-            gix_testtools::configure_git_environment(&mut command, root);
+            gix_testtools::configure_git_environment(command, root);
             command
                 .current_dir(root)
                 .env("PATH", root.join("bin"))
@@ -271,8 +276,8 @@ mod markers {
                 .env("ELOHIM_SESSION_ID", session)
                 .env_remove("EPR_FEEDBACK_INVOCATION")
                 .env_remove("EPR_BIN_RECORD")
-                .env_remove("BRIT_QUIET");
-            command
+                .env_remove("BRIT_QUIET")
+                .env_remove("EPR_FEEDBACK_SYNC");
         }
 
         fn run(&self, session: &str, args: &[&str], code: i32) -> TestResult<Output> {
@@ -284,6 +289,459 @@ mod markers {
         fn calls(&self) -> TestResult<usize> {
             Ok(fs::read_to_string(self.root.path().join("calls"))?.lines().count())
         }
+    }
+
+    const BACKGROUND: &str = "brit: feedback recorder still running; continuing in background";
+
+    #[cfg(target_os = "linux")]
+    const UNVERIFIED: &str = "brit: feedback recorder marker could not be verified; removed it";
+
+    impl Fixture {
+        fn local_command(&self, session: &str) -> Command {
+            let mut command = self.command(session);
+            command
+                .env_remove("CI")
+                .env_remove("GITHUB_ACTIONS")
+                .env_remove("EPR_FEEDBACK_SYNC");
+            command
+        }
+
+        fn marker_dir(&self) -> PathBuf {
+            self.root.path().join("cache/brit/feedback-markers")
+        }
+
+        fn detached_markers(&self) -> TestResult<Vec<PathBuf>> {
+            if !self.marker_dir().is_dir() {
+                return Ok(Vec::new());
+            }
+            let mut markers = Vec::new();
+            for entry in fs::read_dir(self.marker_dir())? {
+                let path = entry?.path();
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"inflight-"))
+                    && path.extension().is_some_and(|ext| ext == "json")
+                {
+                    markers.push(path);
+                }
+            }
+            Ok(markers)
+        }
+
+        fn deferred_dir(&self) -> PathBuf {
+            self.root.path().join("state/brit/feedback-deferred")
+        }
+
+        #[cfg(target_os = "linux")]
+        fn launcher_recorder(&self, body: &str) -> TestResult<PathBuf> {
+            let launcher = self.root.path().join("bin/epr");
+            fs::write(&launcher, "#!/bin/sh\nexec /bin/sh ./real-recorder \"$@\"\n")?;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
+            fs::write(
+                self.root.path().join("real-recorder"),
+                format!("printf '%s\\n' called >> \"$FEEDBACK_TEST_CALLS\"\n{body}"),
+            )?;
+            Ok(launcher.canonicalize()?)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ignored_sigchld_preserves_the_command_status() -> TestResult {
+        for delay in [0, 5] {
+            let fixture = Fixture::new()?;
+            fixture.recorder(&format!("exec /bin/sleep {delay}\n"))?;
+            let mut shell = Command::new("/bin/sh");
+            fixture.configure_command(&mut shell, "ignore");
+            shell.env_remove("CI").env_remove("GITHUB_ACTIONS").args([
+                "-c",
+                "trap '' CHLD; exec \"$@\"",
+                "sh",
+                env!("CARGO_BIN_EXE_brit"),
+                "log",
+                "--unknown-secret-option",
+            ]);
+            let start = Instant::now();
+            let out = shell.output()?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{stderr}");
+            assert!(start.elapsed() < Duration::from_secs(3), "{stderr}");
+            assert!(!stderr.contains("panicked"), "{stderr}");
+            if delay == 0 {
+                assert!(!stderr.contains("feedback capture gap"), "{stderr}");
+                assert!(
+                    fixture.detached_markers()?.is_empty(),
+                    "an auto-reaped child has no marker"
+                );
+                if fixture.marker_dir().exists() {
+                    assert!(
+                        !fixture.marker_dir().read_dir()?.any(|entry| {
+                            entry.is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "stderr"))
+                        }),
+                        "an auto-reaped child has no stderr file"
+                    );
+                }
+            } else {
+                assert!(stderr.contains(BACKGROUND), "{stderr}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_burst_defers_nineteen_captures() -> TestResult {
+        use std::process::Stdio;
+
+        let fixture = Fixture::new()?;
+        let launcher = fixture.launcher_recorder(
+            r#"if [ -f recorder-started ]; then exit 0; fi
+: > recorder-started
+/bin/sleep 8
+"#,
+        )?;
+        let args = ["status", "--no-write"];
+        let started = Instant::now();
+        let first = fixture.local_command("first").args(args).output()?;
+        assert!(first.status.success(), "{first:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let markers = fixture.detached_markers()?;
+        let [marker] = markers.as_slice() else {
+            panic!("expected a marker before releasing the burst: {first:?}")
+        };
+        // Emulate an exe recorded before exec, or a fallback when /proc was unreadable.
+        let mut marker_row: Value = serde_json::from_slice(&fs::read(marker)?)?;
+        marker_row["exe"] = serde_json::to_value(launcher)?;
+        fs::write(marker, serde_json::to_vec(&marker_row)?)?;
+
+        let mut pending = Vec::new();
+        for index in 0..19 {
+            let started = Instant::now();
+            let child = fixture
+                .local_command(&format!("burst-{index}"))
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            pending.push((started, child));
+        }
+        for (started, child) in pending {
+            let out = child.wait_with_output()?;
+            assert!(out.status.success(), "{out:?}");
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("feedback capture gap"));
+        }
+        assert_eq!(fixture.calls()?, 1, "only the original recorder ran during the burst");
+        let mut rows = fs::read_dir(fixture.deferred_dir())?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 19, "one deferred record per remaining capture");
+        let entry = rows.pop().expect("a deferred capture");
+        assert_eq!(entry.file_name().as_encoded_bytes().len(), 37);
+        let row: Value = serde_json::from_slice(&fs::read(entry.path())?)?;
+        assert_eq!(row.as_object().expect("deferred object").len(), 10);
+        assert_eq!(row["v"], 1);
+        assert_eq!(row["producer"], "brit");
+        assert_eq!(row["operation"], "status");
+        assert_eq!(row["outcome"], "passed");
+        assert_eq!(row["claim"], "brit/command:status");
+        assert_eq!(row["root"].as_str(), fixture.root.path().canonicalize()?.to_str());
+        assert!(row["elapsed_ms"].is_u64());
+        assert!(row["at"].as_str().is_some_and(|value| value.ends_with('Z')));
+        assert!(row["emitter"].is_string());
+        assert!(row["invocation"].is_string());
+        let repeat = fixture.local_command("burst-0").args(args).output()?;
+        assert!(repeat.status.success(), "{repeat:?}");
+        assert_eq!(
+            fs::read_dir(fixture.deferred_dir())?.count(),
+            19,
+            "deferred capture deduplicates"
+        );
+        assert_eq!(fixture.calls()?, 1, "only the original recorder ran");
+
+        marker_row["spawned_at"] = "2000-01-01T00:00:00Z".into();
+        fs::write(marker, serde_json::to_vec(&marker_row)?)?;
+        let out = fixture.local_command("overdue-mismatch").args(args).output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains(UNVERIFIED), "{stderr}");
+        assert!(
+            !marker.exists(),
+            "clear the marker with the wrong executable once overdue"
+        );
+        assert_eq!(
+            fixture.calls()?,
+            2,
+            "capture can spawn after the mismatched marker expires"
+        );
+        let pid = marker_row["pid"].as_u64().expect("marker PID");
+        assert!(
+            Path::new(&format!("/proc/{pid}/exe")).canonicalize().is_ok(),
+            "the original recorder survives the executable mismatch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_outlives_brit() -> TestResult {
+        let fixture = Fixture::new()?;
+        fs::create_dir(fixture.root.path().join("store"))?;
+        fixture.recorder(
+            r#"/bin/sleep 3
+printf 'recorder finished\n' >&2
+printf '%s\n' "$EPR_FEEDBACK_CEILING_MS" > store/complete
+"#,
+        )?;
+        let cwd = fixture.root.path().join("store");
+        let start = Instant::now();
+        let out = fixture
+            .local_command("outlive")
+            .current_dir(cwd)
+            .args(["-r", ".", "log", "--unknown-secret-option"])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(start.elapsed() < Duration::from_millis(2600), "{stderr}");
+        assert!(stderr.contains(BACKGROUND), "{stderr}");
+        assert!(!stderr.contains("feedback capture gap"), "{stderr}");
+        let complete = fixture.root.path().join("store/complete");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(&complete).ok().as_deref() != Some("30000\n") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(complete)?,
+            "30000\n",
+            "the recorder survived with its stderr open and ceiling set"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_waits_for_the_qualification_pair() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder(
+            r#"/bin/sleep 3
+printf '%s\n' "$EPR_FEEDBACK_CLAIM" "$@" > "$FEEDBACK_TEST_ARGS"
+"#,
+        )?;
+        let captured = fixture.root.path().join("recorder-input");
+        let run = |session: &str, args: &[&str], code| -> TestResult {
+            let out = fixture
+                .local_command(session)
+                .env("EPR_FEEDBACK_SYNC", "1")
+                .env("FEEDBACK_TEST_ARGS", &captured)
+                .args(args)
+                .output()?;
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            assert!(out.stderr.is_empty() || code == 2, "{out:?}");
+            assert!(fixture.detached_markers()?.is_empty());
+            assert!(!fixture.deferred_dir().exists());
+            Ok(())
+        };
+        let status = ["status", "--no-write"];
+        run("first", &status, 0)?;
+        assert_eq!(fixture.calls()?, 1);
+        let input = fs::read_to_string(&captured)?;
+        assert!(input.starts_with("brit/command:status\n"));
+        assert!(input.contains("--operation\nstatus\n--outcome\npassed\n"));
+        run("first", &["log", "--unknown-secret-option"], 2)?;
+        assert_eq!(fixture.calls()?, 2);
+        let input = fs::read_to_string(&captured)?;
+        assert!(input.contains("--operation\nlog\n--outcome\nrefused\n"));
+        assert!(!input.contains("unknown-secret-option"));
+        run("first", &status, 0)?;
+        assert_eq!(fixture.calls()?, 2);
+        run("second", &status, 0)?;
+        assert_eq!(fixture.calls()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_kills_and_records_a_gap_at_thirty_seconds_in_ci() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder("exec /bin/sleep 40\n")?;
+        let start = Instant::now();
+        let out = fixture
+            .local_command("sync-timeout")
+            .env("CI", "true")
+            .env("EPR_FEEDBACK_SYNC", "1")
+            .args(["status", "--no-write"])
+            .output()?;
+        let elapsed = start.elapsed();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(35),
+            "{elapsed:?}: {stderr}"
+        );
+        assert!(stderr.contains("feedback capture gap: timeout"), "{stderr}");
+        assert!(timeout_marker(&fixture)?.is_file());
+        assert!(fixture.detached_markers()?.is_empty());
+        assert!(!fixture.deferred_dir().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ci_timeout_kills_the_recorder_and_backs_off() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder(
+            r#"printf '%s\n' "$EPR_FEEDBACK_CEILING_MS" > "$FEEDBACK_TEST_CALLS.ceiling"
+exec /bin/sleep 5
+"#,
+        )?;
+        let start = Instant::now();
+        let out = fixture
+            .local_command("ci")
+            .env("CI", "true")
+            .args(["status", "--no-write"])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(start.elapsed() >= Duration::from_secs(2) && start.elapsed() < Duration::from_secs(3));
+        assert!(stderr.contains("feedback capture gap: timeout"), "{stderr}");
+        assert!(timeout_marker(&fixture)?.is_file());
+        assert!(fixture.detached_markers()?.is_empty());
+        assert!(!fixture.deferred_dir().exists());
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("calls.ceiling"))?,
+            "30000\n"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_marker_cannot_signal_a_mismatched_process() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder("exit 0\n")?;
+        let root = fixture.root.path().canonicalize()?;
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha256);
+        let root_bytes = root.as_os_str().as_encoded_bytes();
+        hasher.update(&(root_bytes.len() as u64).to_le_bytes());
+        hasher.update(root_bytes);
+        let hash = hasher.try_finalize()?.to_string();
+        fs::create_dir_all(fixture.marker_dir())?;
+        let marker = fixture.marker_dir().join(format!("inflight-{}.json", &hash[..32]));
+        // Use this test process's pid. A TERM sent despite the mismatch fails the test binary.
+        fs::write(
+            &marker,
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "pid": std::process::id(), "start": u64::MAX, "exe": std::env::current_exe()?.canonicalize()?,
+                "spawned_at": "2000-01-01T00:00:00Z", "ceiling_ms": 30000
+            }))?,
+        )?;
+        let out = fixture.local_command("stale").args(["status", "--no-write"]).output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains(UNVERIFIED), "{stderr}");
+        assert!(!marker.exists(), "remove the marker with the wrong start time");
+        assert_eq!(fixture.calls()?, 1, "the stale marker did not suppress capture");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overdue_launcher_signals_only_the_recorder() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.launcher_recorder(
+            r#"trap 'printf "TERM\n" > terminated; exit 0' TERM
+/bin/sh -c '
+trap "printf TERM > other-terminated; exit 0" TERM
+count=0
+while [ "$count" -lt 80 ]; do
+    if [ -f check-peer ]; then
+        printf "alive\n" > peer-survived
+        exit 0
+    fi
+    /bin/sleep 0.1
+    count=$((count + 1))
+done
+' &
+count=0
+while [ "$count" -lt 100 ]; do /bin/sleep 0.1; count=$((count + 1)); done
+"#,
+        )?;
+        let args = ["status", "--no-write"];
+        let first = fixture.local_command("first").args(args).output()?;
+        assert!(first.status.success(), "{first:?}");
+        let markers = fixture.detached_markers()?;
+        let [marker] = markers.as_slice() else {
+            panic!("expected a detached marker: {first:?}")
+        };
+        let mut row: Value = serde_json::from_slice(&fs::read(marker)?)?;
+        row["spawned_at"] = "2000-01-01T00:00:00Z".into();
+        fs::write(marker, serde_json::to_vec(&row)?)?;
+        let out = fixture.local_command("overdue").args(args).output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("brit: feedback recorder exceeded its ceiling; sent it SIGTERM"),
+            "{stderr}"
+        );
+        let terminated = fixture.root.path().join("terminated");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_to_string(&terminated).ok().as_deref() != Some("TERM\n") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(terminated)?, "TERM\n");
+        fs::write(fixture.root.path().join("check-peer"), b"")?;
+        let peer = fixture.root.path().join("peer-survived");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_to_string(&peer).ok().as_deref() != Some("alive\n") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(peer)?,
+            "alive\n",
+            "the recorder's process-group peer survived"
+        );
+        assert!(!fixture.root.path().join("other-terminated").exists());
+        assert_eq!(fixture.calls()?, 1);
+        assert_eq!(fs::read_dir(fixture.deferred_dir())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn marker_holds_no_capture_content() -> TestResult {
+        let fixture = Fixture::new()?;
+        let root = fixture.root.path().join("private-root-sentinel");
+        fs::create_dir(&root)?;
+        fixture.recorder("exec /bin/sleep 5\n")?;
+        let out = fixture
+            .local_command("sentinels")
+            .env("EPR_FEEDBACK_ROOT", &root)
+            .env("EPR_FEEDBACK_INVOCATION", "private-invocation-sentinel")
+            .env("EPR_BIN_RECORD", "private-emitter-sentinel")
+            .args(["status", "--no-write"])
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        let markers = fixture.detached_markers()?;
+        let [marker] = markers.as_slice() else {
+            panic!("expected one marker: {out:?}")
+        };
+        let bytes = fs::read_to_string(marker)?;
+        for sentinel in [
+            "brit/command:status",
+            "status",
+            "passed",
+            "private-root-sentinel",
+            "private-invocation-sentinel",
+            "private-emitter-sentinel",
+        ] {
+            assert!(!bytes.contains(sentinel), "marker leaked {sentinel}: {bytes}");
+        }
+        let row: Value = serde_json::from_str(&bytes)?;
+        assert_eq!(row.as_object().expect("marker object").len(), 6);
+        assert_eq!(row["v"], 1);
+        assert!(row["pid"].is_u64());
+        assert!(row["start"].is_u64());
+        #[cfg(target_os = "linux")]
+        let expected_exe = Path::new("/bin/sleep").canonicalize()?;
+        #[cfg(not(target_os = "linux"))]
+        let expected_exe = fixture.root.path().join("bin/epr").canonicalize()?;
+        assert_eq!(row["exe"].as_str(), expected_exe.to_str());
+        assert!(row["spawned_at"].as_str().is_some_and(|value| value.ends_with('Z')));
+        assert_eq!(row["ceiling_ms"], 30000);
+        Ok(())
     }
 
     /// Epr's `feedback qualify` depends on this pair, so changing it is a cross-repo break.

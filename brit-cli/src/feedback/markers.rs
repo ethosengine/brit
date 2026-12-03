@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use super::claims::{Claim, RecorderCause};
 
-const SPOOL_LIMIT: usize = 1024;
+pub(super) const SPOOL_LIMIT: usize = 1024;
 pub(super) const SPOOL_MAX_ENTRIES: usize = 256;
 const SPOOL_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
 const MARKER_MAX_ENTRIES: usize = 4096;
 const MARKER_MAX_AGE: Duration = Duration::from_hours(7 * 24);
 pub(super) const STDERR_LIMIT: usize = 256;
 
-fn xdg_dir(variable: &str, default: &str) -> Option<PathBuf> {
+pub(super) fn xdg_dir(variable: &str, default: &str) -> Option<PathBuf> {
     let xdg = env::var_os(variable);
     let home = env::var_os("HOME");
     let windows = cfg!(windows);
@@ -72,6 +72,11 @@ impl Recorder {
         }))
     }
 
+    #[cfg(unix)]
+    pub fn executable(&self) -> Option<&Path> {
+        self.0.as_ref().map(|exe| exe.path.as_path())
+    }
+
     pub fn found(&self) -> bool {
         self.0.is_some()
     }
@@ -96,9 +101,14 @@ impl Recorder {
 }
 
 pub(super) fn root_scope(session: &str, root: &Path) -> String {
-    let resolved = root.canonicalize().or_else(|_| std::path::absolute(root));
-    let root = resolved.as_deref().unwrap_or(root);
+    let root = canonical_root(root);
     digest(&[session.as_bytes(), root.as_os_str().as_encoded_bytes()])
+}
+
+pub(super) fn canonical_root(root: &Path) -> PathBuf {
+    root.canonicalize()
+        .or_else(|_| std::path::absolute(root))
+        .unwrap_or_else(|_| root.to_owned())
 }
 
 pub(super) fn full_spool_marker(spool_file: &Path) -> Option<PathBuf> {
@@ -170,7 +180,7 @@ impl Executable {
     }
 }
 
-fn unix_nanos(time: SystemTime) -> i128 {
+pub(super) fn unix_nanos(time: SystemTime) -> i128 {
     let nanos = |duration: std::time::Duration| {
         i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos())
     };
@@ -180,7 +190,7 @@ fn unix_nanos(time: SystemTime) -> i128 {
     }
 }
 
-fn digest(parts: &[&[u8]]) -> String {
+pub(super) fn digest(parts: &[&[u8]]) -> String {
     let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha256);
     for part in parts {
         hasher.update(&(part.len() as u64).to_le_bytes());
@@ -192,7 +202,7 @@ fn digest(parts: &[&[u8]]) -> String {
         .to_string()
 }
 
-fn markers_dir() -> Option<PathBuf> {
+pub(super) fn markers_dir() -> Option<PathBuf> {
     Some(xdg_dir("XDG_CACHE_HOME", ".cache")?.join("feedback-markers"))
 }
 
@@ -410,37 +420,11 @@ pub(super) fn write_gap(
     if path.is_file() {
         return Ok(GapWrite::Stored);
     }
-    // A clock within an hour of the epoch has nothing old enough to prune.
-    let cutoff = SystemTime::now().checked_sub(SPOOL_TEMP_MAX_AGE).unwrap_or(UNIX_EPOCH);
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.as_encoded_bytes();
-        if name.starts_with(b".tmp")
-            && !name.ends_with(b".json")
-            && entry
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < cutoff))
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-    let mut count = 0;
-    for entry in fs::read_dir(directory)? {
-        if !entry?.file_name().as_encoded_bytes().ends_with(b".json") {
-            continue;
-        }
-        count += 1;
-        if count == SPOOL_MAX_ENTRIES {
-            return Ok(GapWrite::Full);
-        }
+    if !spool_has_space(directory)? {
+        return Ok(GapWrite::Full);
     }
 
-    let now = i64::try_from(unix_nanos(SystemTime::now()).div_euclid(1_000_000_000)).ok();
-    let at = now
-        .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0))
-        .ok_or_else(|| io::Error::other("system time is outside the RFC 3339 range"))?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let at = utc_seconds(SystemTime::now())?;
     let executable = recorder.0.as_ref();
     let mut session_hash = gix::hash::hasher(gix::hash::Kind::Sha256);
     session_hash.update(session.as_bytes());
@@ -473,8 +457,51 @@ pub(super) fn write_gap(
             return Err(io::Error::other("recorder gap exceeds the spool limit"));
         }
     };
+    publish_record(path, &bytes)
+}
+
+pub(super) fn utc_seconds(time: SystemTime) -> io::Result<String> {
+    let now = i64::try_from(unix_nanos(time).div_euclid(1_000_000_000)).ok();
+    Ok(now
+        .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0))
+        .ok_or_else(|| io::Error::other("system time is outside the RFC 3339 range"))?
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+pub(super) fn spool_has_space(directory: &Path) -> io::Result<bool> {
+    // A clock within an hour of the epoch has nothing old enough to prune.
+    let cutoff = SystemTime::now().checked_sub(SPOOL_TEMP_MAX_AGE).unwrap_or(UNIX_EPOCH);
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name.starts_with(b".tmp")
+            && !name.ends_with(b".json")
+            && entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < cutoff))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(directory)? {
+        if !entry?.file_name().as_encoded_bytes().ends_with(b".json") {
+            continue;
+        }
+        count += 1;
+        if count == SPOOL_MAX_ENTRIES {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+pub(super) fn publish_record(path: &Path, bytes: &[u8]) -> io::Result<GapWrite> {
+    let directory = path.parent().expect("a spool file has a directory");
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    temp.write_all(&bytes)?;
+    temp.write_all(bytes)?;
     match temp.persist_noclobber(path) {
         Ok(_) => Ok(GapWrite::Stored),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(GapWrite::Stored),

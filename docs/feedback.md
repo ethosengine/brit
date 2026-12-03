@@ -84,14 +84,98 @@ After a timeout, a retry marker in `brit/feedback-markers/` stores the
 consecutive-timeout count. Its modification time records the last timeout.
 Brit waits 30 s before retrying, doubles the delay for each consecutive timeout,
 and caps it at 15 minutes. A completed capture clears the retry marker, including
-when the recorder refuses. Each recorder attempt still has a 2 s wait limit.
+when the recorder refuses. The default recorder wait limit is 2 s.
 
 Both directories have the same limits:
 
 | Store | Limit |
 | --- | --- |
-| `feedback-markers/`, `feedback-notices/` | 4096 entries each. At the limit, Brit removes regular files last modified more than 7 days ago and never removes `*.lock` files. If the directory is still at 4096 entries, Brit skips writing the marker: the recorder may run again, or the notice may print again, but no record is lost. |
+| `feedback-markers/`, `feedback-notices/` | Brit enforces 4096 entries per directory when writing success, timeout, and notice markers. At the limit, Brit removes regular files last modified more than 7 days ago and leaves `*.lock` files in place. If the directory is still at 4096 entries, Brit skips writing the marker. A recorder may run again or a notice may print again. |
 | `feedback-spool/` | 256 `.json` records, at most 1024 bytes each. See [Spool v1](#spool-v1). |
+
+## Detached recorder (0.3.20)
+
+Brit sets `EPR_FEEDBACK_CEILING_MS=30000` on every recorder process. On Unix,
+when both `CI` and `GITHUB_ACTIONS` are unset or empty, Brit starts the
+recorder in its own process group with the feedback root as its working
+directory. Stdin and stdout go to the null device. Brit truncates
+`brit/feedback-markers/inflight-<K>.stderr` in the cache and directs the
+recorder's stderr there. If the recorder exits before the deadline, Brit
+handles its exit as usual and uses the file's first line for any gap
+diagnostic. If the wait returns an error, such as when ignored `SIGCHLD`
+causes the child to be reaped automatically, Brit treats the status as unknown
+and leaves the command's result intact. In either case Brit removes the
+stderr file and any in-flight marker.
+
+If the recorder is still running after 2 s, Brit publishes an in-flight
+marker atomically at `brit/feedback-markers/inflight-<K>.json` and returns
+while the recorder continues. Brit prints `brit: feedback recorder still
+running; continuing in background` once per root and session. Detaching
+writes no timeout gap and leaves the timeout backoff alone. `K` is the first
+32 hex characters of SHA-256 over the canonical root's native path bytes,
+framed by a little-endian `u64` byte length. Root resolution uses the same
+fallbacks as timeout keying.
+
+The in-flight marker contains only process facts in the person's private
+record area.
+
+| Key | Value |
+| --- | --- |
+| `v` | `1` |
+| `pid` | Recorder process ID as a `u32`. |
+| `start` | Process start time as a `u64`. Linux uses field 22 of `/proc/<pid>/stat` in clock ticks. Brit stores `0` when start time is unavailable, including on macOS. |
+| `exe` | Canonical executable observed through `/proc/<pid>/exe` at the 2 s detach deadline on Linux, after a launcher may have called `exec`. Brit uses the canonical launched path when it cannot read the observed path. |
+| `spawned_at` | Spawn time in RFC 3339 UTC seconds with a `Z` suffix. |
+| `ceiling_ms` | `30000`. |
+
+For a later capture on the same root, Brit checks the marker before spawning.
+
+- On Linux, a live PID with a matching start time is in flight. Until more
+  than twice the ceiling has elapsed since `spawned_at`, Brit defers the
+  capture without checking the executable, spawning a recorder, or writing
+  a gap.
+- Once that time has elapsed, Brit sends SIGTERM only if the PID is alive,
+  its start time matches, and the current canonical `/proc/<pid>/exe`
+  matches `exe`. The signal uses a PID file descriptor to target the
+  verified process across PID reuse. Brit defers the capture even if the
+  signal cannot be delivered. On delivery it prints `brit: feedback recorder
+  exceeded its ceiling; sent it SIGTERM` once per root and session.
+- On macOS and other Unix platforms without a start time (`start: 0`), a
+  live PID defers the capture until more than twice the ceiling has elapsed.
+  Brit never signals a recorder whose start time is unavailable.
+- If the process has exited, Brit silently removes the marker and stderr
+  file and proceeds with capture.
+- A start time mismatch, an overdue live PID without a start time, or an
+  overdue executable that differs or cannot be read causes Brit to remove
+  the marker and stderr file and proceed without signalling. Brit prints
+  `brit: feedback recorder marker could not be verified; removed it` once
+  per root and session.
+
+An epr that ignores the ceiling is subject to the SIGTERM check only when a
+later Brit capture runs for that root. Without another capture, Brit places
+no bound on the recorder's lifetime. A recorder that also ignores SIGTERM
+can continue after the check.
+
+Deferred captures go to `brit/feedback-deferred/<32 hex>.json` under the same
+resolved state directory as the spool, with the same permissions and
+temporary-file cleanup. The name uses the first 32 hex characters of SHA-256
+over the length-framed invocation, claim ID, and decimal Unix nanoseconds of
+the capture time. Brit publishes records atomically without overwriting.
+Each record contains `v: 1`, `at` (RFC 3339 UTC seconds with a `Z` suffix),
+`producer: "brit"`, `operation`, `outcome`, `invocation`, `elapsed_ms`
+(a `u64`), `root` (canonical path), `claim`, and `emitter`. These are the
+capture values for the recorder. The directory holds at most 256 JSON records
+of at most 1024 bytes each. Brit drops a capture if it exceeds the byte limit
+or the directory is full and issues a spool-full notice with the usual quiet
+rules. A stored deferred capture counts toward the existing success
+deduplication for the emitter, claim, outcome, and session.
+
+On Windows and with either CI variable nonempty, Brit retains the 2 s wait,
+recorder kill, timeout gap, and backoff. On every platform,
+`EPR_FEEDBACK_SYNC=1` extends the wait for a spawned recorder to 30 s and
+uses the same kill, gap, and backoff if it times out. Other values leave the
+default wait in place. SYNC leaves the recorder inputs and record formats
+unchanged.
 
 ## Qualification pair
 
@@ -108,6 +192,8 @@ worktree untouched, and needs no network. The refusal keeps the unknown
 option text out of the recorder input. For the same emitter, a successful
 capture is recorded once per claim, outcome, and session. A fresh session ID
 records it again. The `qualification_pair_contract` test pins this behavior.
+Run both probes with `EPR_FEEDBACK_SYNC=1` so newly spawned recorders have
+up to 30 s to complete before Brit returns.
 
 ## Spool v1
 
