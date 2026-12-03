@@ -153,6 +153,23 @@ jobs:
             "$build_root/$TARGET/$PROFILE/$binary" . "$archive" \
             "$VERSION_TAG" "$FEATURE" "$TARGET" "$PROFILE" "$SOURCE_SHA" \
             >> "$GITHUB_ENV"
+      - name: Qualify peer attach, status, and detach from the delivery archive
+        run: |
+          set -euo pipefail
+          extracted=$(mktemp -d)
+          case "$ASSET" in
+            *.zip)
+              archive="$PWD/$ASSET"
+              (cd "$extracted" && 7z x "$archive" >/dev/null)
+              binary="$extracted/${ASSET%.zip}/brit.exe"
+              ;;
+            *.tar.gz)
+              tar -xzf "$ASSET" -C "$extracted"
+              binary="$extracted/${ASSET%.tar.gz}/brit"
+              ;;
+            *) exit 1 ;;
+          esac
+          python3 scripts/ci/verify-packaged-peer.py "$binary"
       - name: Qualify extracted Unix installation and operational journeys
         if: runner.os != 'Windows'
         run: |
