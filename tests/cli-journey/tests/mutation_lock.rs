@@ -344,6 +344,70 @@ fn pause_dir(scratch: &tempfile::TempDir, name: &str) -> Result<PathBuf> {
 }
 
 #[test]
+fn paused_replay_allows_an_independent_commit_through_its_hook() -> Result<()> {
+    let Lanes {
+        repo, other, scratch, ..
+    } = lanes("replay-sibling")?;
+    let main = repo.path();
+    let upstream = repo.commit_file("base", "main change\n")?;
+    fs::write(other.join("base"), "replay change\n")?;
+    git(&other, &["commit", "-qam", "replay input"])?;
+    pausing_hook(main, &scratch.path().join("hooks"), "pre-commit")?;
+    git(main, &["symbolic-ref", "refs/heads/alias", "refs/heads/lane-b"])?;
+    let original = git(&other, &["rev-parse", "HEAD"])?;
+    ensure_refusal_names(&brit(&other, &["rebase", "main"])?, "conflicting rebase", &["conflict"])?;
+    ensure_refusal_names(
+        &brit(main, &["branch", "create", "shared-change"])?,
+        "shared writer",
+        &["pending replay"],
+    )?;
+
+    // A foreign tool can attach a second worktree to the branch replay owns.
+    // Even with the replay owner detached, that branch cannot be published here.
+    git(main, &["symbolic-ref", "HEAD", "refs/heads/lane-b"])?;
+    ensure_refusal_names(
+        &brit(main, &["commit", "--allow-empty", "-m", "overlap"])?,
+        "overlapping commit",
+        &["pending replay"],
+    )?;
+    git(main, &["symbolic-ref", "HEAD", "refs/heads/alias"])?;
+    ensure_refusal_names(
+        &brit(main, &["commit", "--allow-empty", "-m", "alias"])?,
+        "overlapping symbolic alias",
+        &["pending replay"],
+    )?;
+    git(main, &["symbolic-ref", "HEAD", "refs/heads/main"])?;
+
+    fs::write(main.join("independent"), "sibling work\n")?;
+    let add = brit(main, &["add", "independent"])?;
+    ensure!(add.status.success(), "sibling stage: {}", add.stderr);
+    let pause = pause_dir(&scratch, "commit-pause")?;
+    let mut commit = Background::spawn(main, &["commit", "-m", "sibling"], &[("BRIT_TEST_PAUSE", &pause)])?;
+    await_file(&pause.join("started"), &mut commit)?;
+    fs::write(other.join("base"), "resolved\n")?;
+    let staged = brit(&other, &["rebase", "--stage", "--", "base"])?;
+    // Always release the test hook, including on an unexpected refusal.
+    fs::write(pause.join("release"), "")?;
+    ensure!(
+        staged.status.success(),
+        "stage owner during sibling hook: {}",
+        staged.stderr
+    );
+    let committed = commit.finish()?;
+    ensure!(committed.status.success(), "sibling publication: {}", committed.stderr);
+    assert_eq!(git(main, &["rev-parse", "HEAD^"])?, upstream);
+    let published = repo.head_id()?;
+
+    let aborted = brit(&other, &["rebase", "--abort"])?;
+    ensure!(aborted.status.success(), "abort owner: {}", aborted.stderr);
+    assert_eq!(git(&other, &["rev-parse", "HEAD"])?, original);
+    assert_eq!(repo.head_id()?, published);
+    assert_eq!(fs::read_to_string(other.join("base"))?, "replay change\n");
+    assert_eq!(fs::read_to_string(main.join("independent"))?, "sibling work\n");
+    Ok(())
+}
+
+#[test]
 fn push_paused_in_pre_push_hook_holds_its_worktree_and_leaves_others_writable() -> Result<()> {
     let Lanes {
         repo,

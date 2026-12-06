@@ -2806,6 +2806,34 @@ impl Session {
         Ok(())
     }
 
+    /// Worktree-local writers may append objects and publish their own branch.
+    /// A replay may have detached HEAD from the branch it will eventually update,
+    /// so compare against the original attachment in its checked journal.
+    pub(crate) fn permits_sibling_write(
+        owner: &gix::Repository,
+        writer: &gix::Repository,
+        has_authoring_child: bool,
+    ) -> Result<bool> {
+        let directory = owner.git_dir().join("brit-rebase");
+        let session = Self::open_directory_checked(owner, directory, "state.json", false)?;
+        if has_authoring_child && session.phase() != "authoring" {
+            return Ok(false);
+        }
+        let head = writer.find_reference("HEAD")?;
+        let target = head.target();
+        let Some(branch) = target.try_name() else {
+            return Ok(true);
+        };
+        let name = branch.as_bstr().as_bytes();
+        // Only a direct local branch (or an unborn one) belongs to this lane.
+        // A symbolic alias could otherwise point at the replay's shared ref.
+        Ok(name.starts_with(b"refs/heads/")
+            && session.state.attachment.as_deref() != Some(name)
+            && writer
+                .try_find_reference(branch)?
+                .is_none_or(|reference| reference.target().try_id().is_some()))
+    }
+
     /// Before a command reads this repository's journal, discard a successor
     /// record a killed command left unrenamed beside `state.json` (see the
     /// module's write-order table: it never took effect, and nothing live was

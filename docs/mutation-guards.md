@@ -70,8 +70,11 @@ really its ancestor.
 ## Recovery journals
 
 `switch`, `merge --ff-only`, `pull` and `rebase` journal their work under the worktree's Git directory, and
-while a journal is pending every writer in every worktree refuses and names the command that
-recovers it. Only that operation's own recovery command, run in the worktree that owns the
+a pending journal blocks shared mutations. During a pending replay, another worktree can stage
+and commit to its own direct branch or detached HEAD, including while commit hooks run. Brit
+checks the recorded original branch, since replay can temporarily detach its owner's HEAD.
+A pending switch or standalone conflict-authoring journal still blocks other writers.
+Only that operation's own recovery command, run in the worktree that owns the
 journal, removes it: a writer elsewhere holds the repository guard (perhaps only shared) and
 its own worktree's guard, never the owning worktree's, so clearing another worktree's journal
 would be a write the model reserves for `other_worktree_guard`.

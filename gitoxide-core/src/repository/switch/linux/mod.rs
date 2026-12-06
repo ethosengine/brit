@@ -325,19 +325,31 @@ fn present(name: &Path) -> Result<bool> {
 
 /// Block mutations in every worktree while explicit operation recovery is outstanding.
 pub fn ensure_no_pending(repo: &gix::Repository) -> Result<()> {
+    check_pending(repo, false)
+}
+
+fn check_pending(repo: &gix::Repository, worktree_local: bool) -> Result<()> {
     for worktree in repo.worktrees_including_main()? {
         let worktree = worktree?;
         super::ensure_no_replay_cleanup(&absolute(&worktree, worktree.git_dir()))?;
-        ensure!(
-            !present(&absolute(&worktree, worktree.git_dir()).join("brit-rebase"))?,
-            "pending replay in {}; recover its internal session",
-            worktree.git_dir().display()
-        );
-        ensure!(
-            !present(&absolute(&worktree, worktree.git_dir()).join("brit-authoring"))?,
-            "pending conflict authoring in {}; recover its internal session",
-            worktree.git_dir().display()
-        );
+        let dir = absolute(&worktree, worktree.git_dir());
+        let replay = present(&dir.join("brit-rebase"))?;
+        let authoring = present(&dir.join("brit-authoring"))?;
+        if replay {
+            ensure!(
+                worktree_local
+                    && directory_identity(&dir)? != directory_identity(&absolute(repo, repo.git_dir()))?
+                    && crate::repository::replay::Session::permits_sibling_write(&worktree, repo, authoring)?,
+                "pending replay in {}; recover its internal session",
+                worktree.git_dir().display()
+            );
+        } else {
+            ensure!(
+                !authoring,
+                "pending conflict authoring in {}; recover its internal session",
+                worktree.git_dir().display()
+            );
+        }
         if present(&journal(&worktree))? {
             ensure!(
                 !unrecorded(&worktree)?,
@@ -433,7 +445,7 @@ pub fn worktree_mutation_guard_waiting(
     wait: super::MutationWait,
 ) -> Result<guard::WorktreeGuard> {
     let lock = guard::acquire(repo, guard::Mode::Shared, true, wait)?;
-    ensure_no_pending(repo)?;
+    check_pending(repo, true)?;
     Ok(lock)
 }
 
@@ -451,14 +463,15 @@ pub fn push_guard(repo: &gix::Repository) -> Result<guard::Held> {
 
 /// Re-take the repository guard (shared) for send-pack after a passed pre-push hook.
 pub fn reacquire_for_send(held: &mut guard::Held, repo: &gix::Repository, wait: super::MutationWait) -> Result<()> {
-    reacquire_shared(held, repo, wait)
+    held.reacquire_repository(repo, guard::Mode::Shared, wait)?;
+    ensure_no_pending(repo)
 }
 
 /// Re-take the repository guard (shared) while the worktree guard stays held, and re-check
-/// pending recovery under it: commit publication after its hooks, push's send-pack.
+/// pending recovery under it before publishing a commit after its hooks.
 pub fn reacquire_shared(held: &mut guard::Held, repo: &gix::Repository, wait: super::MutationWait) -> Result<()> {
     held.reacquire_repository(repo, guard::Mode::Shared, wait)?;
-    ensure_no_pending(repo)
+    check_pending(repo, true)
 }
 
 /// Lock another worktree (`target`, opened on that worktree) without waiting, while the
