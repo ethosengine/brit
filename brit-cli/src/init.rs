@@ -260,7 +260,7 @@ fn git_init(directory: &Path, bare: bool, branch: Option<&str>) -> Result<()> {
             "incomplete Git repository; inspect its metadata before reinitialization"
         );
         ensure!(repo.is_bare() == bare, "existing repository has a different layout");
-        git_dir = repo.git_dir().to_owned();
+        repo.git_dir().clone_into(&mut git_dir);
         if let Some(branch) = branch {
             writeln!(
                 std::io::stderr().lock(),
