@@ -50,10 +50,7 @@ impl Repository {
         )? {
             Some(m) => Ok(Some(m)),
             None => {
-                let objects = crate::object::bounded::Source::new(
-                    self,
-                    gix_utils::stream::Budget::new(&std::env::temp_dir()).or_error()?,
-                )?;
+                let objects = crate::object::bounded::Source::deferred(self);
                 let id = match self.try_index()?.and_then(|index| {
                     index
                         .entry_by_path(submodule::MODULES_FILE.into())

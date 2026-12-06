@@ -11,6 +11,7 @@ pub(super) mod function {
 
     use bstr::ByteSlice;
     use gix_error::{ResultExt, message};
+    use gix_utils::stream::{DeferredBudget, ScratchBudget};
     use gix_worktree::stack::State;
 
     use crate::{
@@ -64,7 +65,7 @@ pub(super) mod function {
     {
         let mut tracked_file_modifications = options.tracked_file_modifications;
         tracked_file_modifications.fscache = options.fscache;
-        let budget = gix_utils::stream::Budget::new(&std::env::temp_dir()).or_error()?;
+        let budget = std::sync::Arc::new(DeferredBudget::default());
         let mut excludes = options
             .dirwalk
             .and_then(|_| match ctx.resource_cache.attr_stack.state() {
@@ -113,7 +114,7 @@ pub(super) mod function {
                                     let source = gix_object::find::WithStream {
                                         objects: &objects,
                                         streamed: &objects,
-                                        budget: &budget,
+                                        budget: budget.as_ref(),
                                         interrupt: ctx.should_interrupt,
                                     };
                                     let mut attribute_error = None;
@@ -213,7 +214,7 @@ pub(super) mod function {
                     let source = gix_object::find::WithStream {
                         objects: &objects,
                         streamed: &objects,
-                        budget: &budget,
+                        budget: budget.as_ref(),
                         interrupt: ctx.should_interrupt,
                     };
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
@@ -336,7 +337,7 @@ pub(super) mod function {
                                         path,
                                         kind,
                                         &objects,
-                                        &budget,
+                                        budget.scratch().or_error()?,
                                         limit,
                                         ctx.should_interrupt,
                                     )?,

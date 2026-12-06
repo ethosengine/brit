@@ -10,7 +10,7 @@ use filetime::FileTime;
 use gix_error::{ErrorExt, ResultExt, message};
 use gix_object::FindExt;
 use gix_parallel::{Reduce, in_parallel_if};
-use gix_utils::stream::{self, Budget};
+use gix_utils::stream::{self, DeferredBudget, ScratchBudget};
 use std::{
     io::Seek,
     sync::{Arc, atomic::AtomicBool},
@@ -114,7 +114,7 @@ where
     progress.init(entries.len().into(), gix_utils::progress::count("files"));
     let count = progress.counter();
 
-    let budget = Budget::new(&std::env::temp_dir()).or_error()?;
+    let budget = Arc::new(DeferredBudget::default());
     let new_state = {
         let options = &options;
         let (skipped_by_pathspec, skipped_by_entry_flags) = (&skipped_by_pathspec, &skipped_by_entry_flags);
@@ -248,7 +248,7 @@ struct State<'a, 'b> {
     /// requires attributes to drive the filter configuration.
     attr_stack: gix_worktree::Stack,
     filter: gix_filter::Pipeline,
-    budget: Arc<Budget>,
+    budget: Arc<DeferredBudget>,
     should_interrupt: &'a AtomicBool,
     path_backing: &'b gix_index::PathStorageRef,
     options: &'a Options,
@@ -299,7 +299,7 @@ impl<'index> State<'_, 'index> {
         let source = gix_object::find::WithStream {
             objects,
             streamed: objects,
-            budget: &self.budget,
+            budget: self.budget.as_ref(),
             interrupt: self.should_interrupt,
         };
         let mut attribute_error = None;
@@ -596,7 +596,7 @@ where
     buf: &'a mut Vec<u8>,
     path: &'a Path,
     rela_path: &'a BStr,
-    budget: &'a Arc<Budget>,
+    budget: &'a Arc<DeferredBudget>,
     file_len: u64,
     should_interrupt: &'a AtomicBool,
     entry: &'a gix_index::Entry,
@@ -650,7 +650,7 @@ where
             let source = gix_object::find::WithStream {
                 objects: &self.objects,
                 streamed: &self.objects,
-                budget: self.budget,
+                budget: self.budget.as_ref(),
                 interrupt: self.should_interrupt,
             };
             let platform = self
@@ -669,7 +669,8 @@ where
                     len: Some(self.file_len),
                 });
             }
-            let mut source = self.budget.spool().or_error()?;
+            let budget = self.budget.scratch().or_error()?;
+            let mut source = budget.spool().or_error()?;
             stream::copy(&mut file, &mut source, self.should_interrupt).or_error()?;
             source.rewind().or_error()?;
             let out = self
@@ -681,13 +682,13 @@ where
                         platform.matching_attributes(attrs);
                     },
                     &mut || {
-                        let (kind, object) = self.objects.find_stream(self.id, self.budget, self.should_interrupt)?;
+                        let (kind, object) = self.objects.find_stream(self.id, budget, self.should_interrupt)?;
                         if kind != gix_object::Kind::Blob {
                             return Err(gix_error::corruption("Index entry is not a blob").raise());
                         }
                         Ok(Some(object))
                     },
-                    self.budget,
+                    budget,
                     self.should_interrupt,
                 )
                 .or_raise(|| message("Could not convert worktree file to Git format"))?;

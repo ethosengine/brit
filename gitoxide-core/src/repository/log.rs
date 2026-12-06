@@ -101,10 +101,7 @@ pub fn log_with_pickaxe(
     if remaining == 0 {
         return Ok(());
     }
-    let source = Source::new(
-        &repo,
-        gix::utils::stream::Budget::new(&std::env::temp_dir()).or_error()?,
-    )?;
+    let source = Source::deferred(&repo);
     let mut paths = Vec::new();
     if needle.is_none() {
         paths = pathspecs

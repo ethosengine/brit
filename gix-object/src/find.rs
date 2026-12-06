@@ -63,19 +63,19 @@ impl Source for &dyn Source {
 /// Other failures are returned unchanged. The caller supplies the operation's scratch
 /// budget and cancellation flag; mapped bytes remain owned by the destination buffer.
 #[cfg(feature = "stream")]
-pub struct WithStream<'a> {
+pub struct WithStream<'a, B = std::sync::Arc<gix_utils::stream::Budget>> {
     /// The ordinary reader, including its configured allocation policy.
     pub objects: &'a dyn crate::Find,
     /// The same store's streaming reader.
     pub streamed: &'a dyn crate::FindStream,
     /// Scratch shared with the calling operation.
-    pub budget: &'a std::sync::Arc<gix_utils::stream::Budget>,
+    pub budget: &'a B,
     /// Cancellation for object decoding and copying.
     pub interrupt: &'a std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "stream")]
-impl Source for WithStream<'_> {
+impl<B: gix_utils::stream::ScratchBudget> Source for WithStream<'_, B> {
     fn try_find<'a>(&self, id: &gix_hash::oid, buffer: &'a mut Buffer) -> Result<Option<crate::Data<'a>>> {
         gix_utils::stream::check(self.interrupt).or_error()?;
         match self
@@ -95,7 +95,9 @@ impl Source for WithStream<'_> {
             Err(error) => return Err(error),
         }
         buffer.clear();
-        let (kind, spool) = self.streamed.find_stream(id, self.budget, self.interrupt)?;
+        let (kind, spool) = self
+            .streamed
+            .find_stream(id, self.budget.scratch().or_error()?, self.interrupt)?;
         Ok(Some(crate::Data::new(
             buffer.set_external(
                 spool

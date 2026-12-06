@@ -32,6 +32,32 @@ struct Account {
 
 static PROCESS_ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
 
+/// Obtain the shared quota when an object actually needs disk-backed processing.
+pub trait ScratchBudget {
+    /// Return the operation's private scratch space, creating it when necessary.
+    fn scratch(&self) -> io::Result<&Arc<Budget>>;
+}
+
+impl ScratchBudget for Arc<Budget> {
+    fn scratch(&self) -> io::Result<&Arc<Budget>> {
+        Ok(self)
+    }
+}
+
+/// Lazy process-temp scratch for buffered reads that usually need no disk writes.
+#[derive(Default)]
+pub struct DeferredBudget(OnceLock<Arc<Budget>>);
+
+impl ScratchBudget for DeferredBudget {
+    fn scratch(&self) -> io::Result<&Arc<Budget>> {
+        if let Some(existing) = self.0.get() {
+            return Ok(existing);
+        }
+        let candidate = Budget::new(&std::env::temp_dir())?;
+        Ok(self.0.get_or_init(|| candidate))
+    }
+}
+
 impl Budget {
     /// Make every subsequently created budget in this process share the fixed scratch quota.
     ///

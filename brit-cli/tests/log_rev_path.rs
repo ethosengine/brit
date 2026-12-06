@@ -105,6 +105,29 @@ fn fixture() -> (gix_testtools::tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn buffered_review_reads_need_no_temporary_directory() {
+    let (_tmp, dir) = fixture();
+    let unavailable = dir.join("top.txt"); // A regular file, including for privileged test runners.
+    for args in [&["log", "-n", "1"][..], &["status", "--no-write"][..]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_brit"));
+        gix_testtools::configure_git_environment(&mut command, &dir);
+        let output = command
+            .current_dir(&dir)
+            .env("TMPDIR", &unavailable)
+            .env("TMP", &unavailable)
+            .env("TEMP", &unavailable)
+            .args(args)
+            .output()
+            .expect("run Brit");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn revision_argument_starts_the_walk() {
     let (_tmp, dir) = fixture();
     for args in [
