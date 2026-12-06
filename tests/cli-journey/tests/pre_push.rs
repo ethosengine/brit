@@ -810,6 +810,7 @@ fn configured_hooks_that_cannot_run_refuse_the_push() -> Result<()> {
         ] {
             let output = brit(repo.path(), args)?;
             ensure!(!output.status.success(), "{source}, {cause}: the push must be refused");
+            ensure!(!output.stderr.contains("\x1b[2K") && !output.stdout.contains("\x1b[2K"));
             for needle in [path, cause, "--no-verify"] {
                 ensure!(
                     output.stderr.contains(needle),
@@ -850,6 +851,7 @@ fn configured_hooks_that_cannot_run_refuse_the_push() -> Result<()> {
     let new = repo.commit_file("payload", "no hook installed")?;
     let output = brit(repo.path(), &["push", "origin", "main:main"])?;
     ensure!(output.status.success(), "{}", output.stderr);
+    ensure!(!output.stderr.contains("\x1b[2K") && !output.stdout.contains("\x1b[2K"));
     assert_eq!(git(remote.path(), &["rev-parse", "main"])?, new);
     Ok(())
 }

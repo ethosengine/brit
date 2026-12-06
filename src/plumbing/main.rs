@@ -1253,7 +1253,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
             };
             prepare_and_run(
                 "push",
-                auto_verbose && !p.quiet,
+                auto_verbose && !p.quiet && std::io::stderr().is_terminal(),
                 core::repository::push::PROGRESS_RANGE,
                 move |progress, out, err| {
                     core::repository::push::push(
