@@ -10,6 +10,7 @@ mod commands;
 mod context;
 mod error;
 mod feedback;
+mod init;
 mod native_task;
 mod output;
 mod peer;
@@ -92,6 +93,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum BuildNamespace {
+    /// Found a local Elohim repository, or initialize Git storage with --compat=git.
+    Init(init::Options),
     /// Work with independent repository checkouts and their scoped review decisions.
     #[command(subcommand)]
     Peer(peer::Command),
@@ -252,6 +255,12 @@ fn public_command() -> clap::Command {
     FeedbackNamespace::augment_subcommands(BuildNamespace::augment_subcommands(plumbing::Args::command()))
         .version(env!("CARGO_PKG_VERSION"))
         .long_version(VERSION_DETAIL)
+        .arg(
+            clap::Arg::new("compat")
+                .long("compat")
+                .value_parser(["git"])
+                .help("Select a declared Git compatibility contract for this command (currently init)"),
+        )
         .arg(
             clap::Arg::new("capture-quiet")
                 .long("quiet")
@@ -621,6 +630,15 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
         .and_then(|submodule| submodule.find_subcommand("update"))
         .is_some();
     if let Some((line, claim)) = bridge::line(&args, command_index, native_submodule_update) {
+        let options = command
+            .clone()
+            .ignore_errors(true)
+            .try_get_matches_from(&args[..command_index]);
+        if options.is_ok_and(|m| m.get_one::<String>("compat").is_some()) {
+            return Err(error::CliError::Args(
+                "no --compat=git contract is declared for this bridge operation".into(),
+            ));
+        }
         brit_epr::diagnostic::emit_with_claim(line, claim.id());
         capture.claim = claim;
         capture.operation = "bridge";
@@ -658,6 +676,13 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
         }
         parse_exit(&error, capture)
     })?;
+    let git_compat = matches.get_one::<String>("compat").is_some();
+    if git_compat && !matches.subcommand_name().is_some_and(surface::has_git_contract) {
+        return Err(error::CliError::Args(format!(
+            "no --compat=git contract is declared for {}",
+            matches.subcommand_name().unwrap_or("this invocation")
+        )));
+    }
     if matches.subcommand_name() == Some("feedback") {
         capture.skip = true;
         *read_only = true;
@@ -679,12 +704,14 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
     }
     if matches!(
         matches.subcommand_name(),
-        Some("build" | "snapshot" | "context" | "integrate" | "peer")
+        Some("build" | "snapshot" | "context" | "integrate" | "peer" | "init")
     ) {
         let namespace = matches.subcommand_name().unwrap_or("native");
         // Native writes use the same guards. Only a `--wait` before the first passed-through
         // argument is Brit's; later tokens belong to the namespace (to epr for `context` and `integrate`).
-        if namespace == "peer" && plumbing::change_dirs(&change_dirs_before_command(&args, &command)).is_err() {
+        if matches!(namespace, "peer" | "init")
+            && plumbing::change_dirs(&change_dirs_before_command(&args, &command)).is_err()
+        {
             return Err(error::CliError::ContextExit(128));
         }
         let wait = matches.get_one::<plumbing::MutationWait>("wait").copied();
@@ -693,7 +720,8 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
             .ids()
             .filter(|id| {
                 let supported = matches!(id.as_str(), "wait" | "capture-quiet")
-                    || (namespace == "peer" && id.as_str() == "change_dir");
+                    || (matches!(namespace, "peer" | "init") && id.as_str() == "change_dir")
+                    || (namespace == "init" && id.as_str() == "compat");
                 !supported && command.get_arguments().any(|arg| arg.get_id() == *id)
             })
             .find(|id| matches.value_source(id.as_str()) == Some(ValueSource::CommandLine))
@@ -710,6 +738,7 @@ fn run(mut args: Vec<std::ffi::OsString>, capture: &mut feedback::Capture, read_
         }
         let build = BuildNamespace::from_arg_matches(&matches).map_err(|e| error::CliError::Args(e.to_string()))?;
         match build {
+            BuildNamespace::Init(options) => init::run(options, git_compat).map_err(error::CliError::Git),
             BuildNamespace::Integrate { args } => context::integrate(args),
             BuildNamespace::Peer(command) => peer::run(command),
             BuildNamespace::Context { args } => context::run(args),

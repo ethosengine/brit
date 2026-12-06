@@ -195,6 +195,20 @@ fn anchor_id(id: &BritCid) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) fn found(
+    store: &LocalObjectStore,
+    original_steward: String,
+    genesis: GitCommit,
+    fork: Option<Fork>,
+) -> Result<BritCid> {
+    Ok(store.put(&Founding {
+        kind: FoundingKind::Repository,
+        original_steward,
+        genesis,
+        fork,
+    })?)
+}
+
 fn git_oid(tag: &GitCommit) -> Result<gix::ObjectId> {
     let id: gix::ObjectId = tag.oid.parse()?;
     ensure!(
@@ -400,12 +414,7 @@ fn execute(cmd: Command) -> Result<Value> {
                 })
                 .transpose()?;
             let genesis = tagged(&genesis)?;
-            let root = LocalObjectStore::new(store).put(&Founding {
-                kind: FoundingKind::Repository,
-                genesis,
-                original_steward: founder.clone(),
-                fork,
-            })?;
+            let root = found(&LocalObjectStore::new(store), founder.clone(), genesis, fork)?;
             Ok(json!({"root":root.to_string(),"founder":founder}))
         }
         Command::Envelope {

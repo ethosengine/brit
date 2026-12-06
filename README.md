@@ -251,6 +251,38 @@ brit-verify HEAD
 `brit-verify HEAD` checks pillar trailers and may correctly reject an ordinary
 Git commit. `brit verify` instead checks repository/object integrity.
 
+## Found a repository
+
+`brit init <directory> --key <steward-key> --store <objects>` creates a local
+working repository and authors an empty, parentless founding commit. Use an
+existing steward key. The JSON result gives the tagged genesis commit, original
+steward and stable founding CID. Two projects founded with the same key get
+distinct genesis commits. The local pointer is stored at `.git/brit/founding`.
+If writing to the requested store fails, run the same command again to finish
+with the founding already in the checkout. Reading invitations, steward
+succession and elected heads are available through `brit peer identity`.
+
+An existing Git history can acquire a founding through `brit peer identity
+found` with its parentless commit. To join an addressed repository, use its
+verified invitation and `brit peer identity bind`. To found a fork, use
+`peer identity found --parent <root> --fork-nonce <nonce>`.
+
+`brit --compat=git init [directory]` creates an unborn branch. It accepts
+`--bare` and `-b <branch>` and preserves the branch and commits on ordinary
+reinitialization. Both contracts run locally through Brit. The compatibility
+contract covers these initialization effects. Its CLI rejects other Git init
+flags. Scripts that depend on Git's precise diagnostics, template upgrades,
+or alternative repository layouts can use stock Git.
+
+The global selector precedes the command and applies to a single invocation.
+`brit --cli-surface-json` lists the default route and explicit Git contract for
+every compiled top-level command, plus named external Git bridges.
+`existing-brit-command` identifies a command whose current behavior continues
+through the existing dispatcher. `elohim` identifies an authored native
+operation. For example, `brit snapshot seal` records a selected Git tree as an
+immutable local content closure. A command with an undeclared Git contract
+refuses the explicit selector before running.
+
 ## Stage and inspect local edits
 
 ```bash

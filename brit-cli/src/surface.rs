@@ -11,6 +11,50 @@ pub(crate) struct Surface {
     source_state: &'static str,
     frontend_presets: &'static str,
     command: CommandSurface,
+    /// Declared dispatch contracts, independently of parser spellings or parity evidence.
+    command_contracts: Vec<CommandContract>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandContract {
+    command: String,
+    native: &'static str,
+    git_compat: &'static str,
+}
+
+pub(crate) fn has_git_contract(command: &str) -> bool {
+    command == "init"
+}
+
+fn contracts(command: &Command) -> Vec<CommandContract> {
+    let mut rows: Vec<_> = command
+        .get_subcommands()
+        .filter(|sub| sub.get_name() != "help")
+        .map(|sub| {
+            let name = sub.get_name();
+            let native = match name {
+                "init" | "peer" | "context" | "integrate" | "snapshot" | "build" | "feedback" => "elohim",
+                _ => "existing-brit-command",
+            };
+            CommandContract {
+                command: name.to_owned(),
+                native,
+                git_compat: if has_git_contract(name) {
+                    "supported-forms"
+                } else {
+                    "undeclared"
+                },
+            }
+        })
+        .collect();
+    rows.extend(crate::bridge::BRIDGED.iter().map(|name| CommandContract {
+        command: (*name).to_owned(),
+        native: "external-git-guidance",
+        git_compat: "undeclared",
+    }));
+    rows.sort_by(|a, b| a.command.cmp(&b.command));
+    rows
 }
 
 #[derive(Serialize)]
@@ -55,6 +99,7 @@ pub(crate) fn introspect(mut command: Command) -> Surface {
         source_state: env!("BRIT_SOURCE_STATE"),
         frontend_presets: env!("BRIT_FEATURES"),
         command: command_surface(&command),
+        command_contracts: contracts(&command),
     }
 }
 
