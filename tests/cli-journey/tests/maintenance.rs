@@ -385,6 +385,9 @@ fn fetch_crossing_threshold_reduces_pack_count() -> Result<()> {
             let head = gix::ObjectId::from_hex(repo.head_id()?.as_bytes())?;
             assert!(reduced(path, true)?.find_object(head).is_err());
         }
+        let indexes_before = fs::read_dir(path.join(".git/objects/pack"))?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<std::collections::HashSet<_>>>()?;
         brit(path, &["fetch", "--dry-run", "origin"])?;
         assert_eq!(pack_count(path)?, packs, "dry-run fetch skips maintenance");
         brit(path, &["fetch", "origin"])?;
@@ -400,6 +403,16 @@ fn fetch_crossing_threshold_reduces_pack_count() -> Result<()> {
                 if packs == 24 { 8 } else { 18 },
                 "fetch repacks at most 24 inputs"
             );
+        }
+        for entry in fs::read_dir(path.join(".git/objects/pack"))? {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "idx") && !indexes_before.contains(&entry.file_name())
+            {
+                assert!(
+                    entry.path().with_extension("rev").is_file(),
+                    "every new fetch or maintenance pack has a reverse index"
+                );
+            }
         }
         assert_eq!(git(path, &["rev-parse", "origin/main"])?.trim(), advanced);
         assert_reads(&reduced(path, true)?, &git(path, &["rev-list", "--objects", "--all"])?)?;

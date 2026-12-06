@@ -36,6 +36,7 @@ pub struct Store {
     object_hash: gix::hash::Kind,
     target: usize,
     threshold: usize,
+    write_reverse_index: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -124,6 +125,7 @@ impl Store {
             object_hash: repo.object_hash(),
             target: count("brit.maintenanceTarget", TARGET, 1)?,
             threshold: count("brit.maintenanceFetchThreshold", FETCH_THRESHOLD, 2)?,
+            write_reverse_index: config.try_boolean("pack.writeReverseIndex")?.unwrap_or(true),
         })
     }
 
@@ -372,7 +374,7 @@ impl Store {
         drop(writer);
         fs::remove_dir_all(source).or_error()?;
 
-        let result = pack::Bundle::write_to_directory(
+        let result = pack::Bundle::write_to_directory_with_file_options(
             &mut BufReader::new(generated.reopen().or_error()?),
             Some(stage),
             &mut Discard,
@@ -383,6 +385,10 @@ impl Store {
                 thread_limit: Some(1),
                 ..Default::default()
             },
+            pack::bundle::write::FileOptions {
+                write_reverse_index: self.write_reverse_index,
+                permissions: None,
+            },
         )?;
         if result.index.num_objects != entries {
             bail!(validation(
@@ -391,6 +397,9 @@ impl Store {
         }
         for (ext, access) in ["pack", "idx"].into_iter().zip(inputs[0].access) {
             access.sync_replacement(&pack_path(stage, result.index.data_hash, ext))?;
+        }
+        if self.write_reverse_index {
+            inputs[0].access[1].sync_replacement(&pack_path(stage, result.index.data_hash, "rev"))?;
         }
         Ok(result.index.data_hash)
     }
@@ -418,7 +427,7 @@ impl Store {
 
     fn publish(&self, stage: &Path, receipt: &Transaction) -> Result<()> {
         let id = receipt.replacement;
-        for ext in ["pack", "idx"] {
+        for ext in ["pack", "rev", "idx"] {
             let staged = pack_path(stage, id, ext);
             let live = pack_path(&self.pack_dir, id, ext);
             if let (Some(new), Some(old)) = (
@@ -434,6 +443,7 @@ impl Store {
         }
         for (ext, point) in [
             ("pack", "maintenance-pack-published"),
+            ("rev", "maintenance-reverse-index-published"),
             ("idx", "maintenance-index-published"),
         ] {
             let staged = pack_path(stage, id, ext);

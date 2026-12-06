@@ -522,6 +522,102 @@ fn fetch_brit(bin: &Path, repo: &Path, args: &[&str]) -> TestResult<Capture> {
     Ok(out)
 }
 
+#[cfg(unix)]
+#[test]
+fn fetched_pack_files_match_git_permissions_and_reverse_index() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = TestRepo::new("fetch-permissions-source")?;
+    let head = source.commit_file(
+        "payload",
+        "a blob whose index position differs from its pack position\n",
+    )?;
+    let brit = brit_bin().context("brit binary")?;
+    for (mask, sharing, reverse, expected_mode) in [
+        ("022", "umask", true, 0o444),
+        ("077", "umask", false, 0o400),
+        ("077", "group", true, 0o440),
+        ("022", "0640", true, 0o440),
+    ] {
+        let root = tempfile::tempdir()?;
+        let mut packs = Vec::new();
+        for (name, program) in [("git", Path::new("git")), ("brit", brit.as_path())] {
+            let checkout = root.path().join(name);
+            fs::create_dir(&checkout)?;
+            fetch_git(&checkout, &["init", "-q", "-b", "main"])?;
+            fetch_git(&checkout, &["config", "core.sharedRepository", sharing])?;
+            fetch_git(
+                &checkout,
+                &[
+                    "config",
+                    "pack.writeReverseIndex",
+                    if reverse { "true" } else { "false" },
+                ],
+            )?;
+            fetch_git(&checkout, &["config", "fetch.unpackLimit", "1"])?;
+            fetch_git(
+                &checkout,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    source.path().to_str().context("remote path")?,
+                ],
+            )?;
+            let mut cmd = std::process::Command::new("sh");
+            gix_testtools::configure_git_environment(&mut cmd, &checkout);
+            let out = cmd
+                .current_dir(&checkout)
+                .args(["-c", r#"umask "$1"; shift; exec "$@""#, "fetch-under-umask", mask])
+                .arg(program)
+                .args(["fetch", "origin", "main"])
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{name}, {mask}, {sharing}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(fetch_git(&checkout, &["rev-parse", "origin/main"])?, head);
+            let pack = fs::read_dir(checkout.join(".git/objects/pack"))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|entry| entry.path())
+                .find(|file| file.extension().is_some_and(|ext| ext == "pack"))
+                .context("fetch produced a pack")?;
+            let rev = pack.with_extension("rev");
+            assert_eq!(rev.exists(), reverse, "{name}, {mask}, {sharing}");
+            for file in [pack.clone(), pack.with_extension("idx")]
+                .into_iter()
+                .chain(reverse.then_some(rev))
+            {
+                assert_eq!(
+                    file.metadata()?.permissions().mode() & 0o777,
+                    expected_mode,
+                    "{}",
+                    file.display()
+                );
+            }
+            assert_eq!(
+                fetch_git(&checkout, &["cat-file", "-p", "origin/main:payload"])?,
+                "a blob whose index position differs from its pack position"
+            );
+            packs.push(pack);
+        }
+        assert_eq!(
+            packs[0].file_name(),
+            packs[1].file_name(),
+            "identical pack from both fetches"
+        );
+        if reverse {
+            assert_eq!(
+                fs::read(packs[0].with_extension("rev"))?,
+                fs::read(packs[1].with_extension("rev"))?
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn named_fetch_immediately_after_push() -> TestResult {
     let rounds = std::env::var("BRIT_FETCH_REPEAT").map_or(Ok(2), |value| value.parse::<usize>())?;

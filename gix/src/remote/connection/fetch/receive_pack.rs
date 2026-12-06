@@ -12,7 +12,7 @@ use crate::{
     Result,
     config::{
         cache::util::ApplyLeniency,
-        tree::{Clone, Fetch},
+        tree::{Clone, Fetch, Pack},
     },
     remote::{
         connection::fetch::{PrepareDetached, config},
@@ -176,6 +176,9 @@ where
             open_options: repo.options.clone_with_trust(),
         };
 
+        let write_reverse_index = Pack::WRITE_REVERSE_INDEX
+            .enrich_error(repo.config.resolved.boolean("pack.writeReverseIndex"))?
+            .unwrap_or(true);
         let write_pack_options = gix_pack::bundle::write::Options {
             thread_limit: config::index_threads(repo)?,
             index_version: config::pack_index_version(repo)?,
@@ -190,9 +193,30 @@ where
             |reader, progress, should_interrupt| -> Result<bool> {
                 let mut may_read_to_end = false;
                 write_pack_bundle = if matches!(self.dry_run, fetch::DryRun::No) {
-                    let res = gix_pack::Bundle::write_to_directory(
+                    let directory = repo.objects.store_ref().path().join("pack");
+                    #[cfg(unix)]
+                    let permissions = {
+                        use std::os::unix::fs::PermissionsExt;
+                        // Let the filesystem apply both the process umask and the directory's default ACL.
+                        // Keep the incoming bytes private until the verified artifacts are ready to publish.
+                        let probe = tempfile::Builder::new()
+                            .permissions(std::fs::Permissions::from_mode(0o444))
+                            .tempfile_in(&directory)
+                            .or_error()?;
+                        let shared = crate::config::file_mut::shared_repository_permissions(
+                            &repo.config.resolved,
+                            repo.filter_config_section(),
+                        )?;
+                        Some(gix_fs::adjust_shared_repository_permissions(
+                            probe.as_file().metadata().or_error()?.permissions(),
+                            shared,
+                        ))
+                    };
+                    #[cfg(not(unix))]
+                    let permissions = None;
+                    let res = gix_pack::Bundle::write_to_directory_with_file_options(
                         reader,
-                        Some(&repo.objects.store_ref().path().join("pack")),
+                        Some(&directory),
                         progress,
                         should_interrupt,
                         Some(Box::new({
@@ -201,6 +225,10 @@ where
                         })),
                         repo.object_hash(),
                         write_pack_options,
+                        gix_pack::bundle::write::FileOptions {
+                            permissions,
+                            write_reverse_index,
+                        },
                     )
                     .or_raise(|| message("Failed to write the received pack"))?;
                     may_read_to_end = true;

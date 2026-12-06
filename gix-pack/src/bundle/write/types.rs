@@ -3,6 +3,16 @@ use std::{hash::Hash, io, io::SeekFrom, path::PathBuf, sync::Arc};
 
 use gix_tempfile::handle::Writable;
 
+/// Publication settings for the files making up an installed pack.
+#[derive(Debug, Clone, Default)]
+pub struct FileOptions {
+    /// Permissions for newly published pack components, resolved by the repository after umask and sharing policy.
+    /// Temporary and existing files retain their own permissions.
+    pub permissions: Option<std::fs::Permissions>,
+    /// Publish Git's reverse index alongside a non-empty pack before its index becomes discoverable.
+    pub write_reverse_index: bool,
+}
+
 /// Configuration for [`write_to_directory`][crate::Bundle::write_to_directory()] or
 /// [`write_to_directory_eagerly`][crate::Bundle::write_to_directory_eagerly()]
 #[derive(Debug, Clone)]

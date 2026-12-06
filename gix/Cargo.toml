@@ -251,6 +251,7 @@ worktree-archive = ["gix-archive", "worktree-stream", "attributes"]
 async-network-client = [
     "gix-protocol/async-client",
     "gix-pack/streaming-input",
+    "dep:tempfile",
     "dep:gix-transport",
     "attributes",
     "credentials",
@@ -265,6 +266,7 @@ async-network-client-async-std = [
 blocking-network-client = [
     "gix-protocol/blocking-client",
     "gix-pack/streaming-input",
+    "dep:tempfile",
     "dep:gix-transport",
     "attributes",
     "credentials",
@@ -394,6 +396,7 @@ progress-tree = ["prodash/progress-tree"]
 cache-efficiency-debug = ["gix-utils/cache-efficiency-debug"]
 
 [dependencies]
+tempfile = { version = "3.26.0", optional = true }
 thiserror = "2.0.18"
 gix-parallel = { version = "^0.50.2", path = "../gix-parallel", registry = "elohim", features = [
     "once_cell",

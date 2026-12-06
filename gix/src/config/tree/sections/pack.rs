@@ -4,6 +4,9 @@ use crate::{
 };
 
 impl Pack {
+    /// The `pack.writeReverseIndex` key.
+    pub const WRITE_REVERSE_INDEX: keys::Boolean = keys::Boolean::new_boolean("writeReverseIndex", &config::Tree::PACK);
+
     /// The `pack.threads` key.
     pub const THREADS: keys::UnsignedInteger =
         keys::UnsignedInteger::new_unsigned_integer("threads", &config::Tree::PACK)
@@ -51,7 +54,12 @@ impl Section for Pack {
     }
 
     fn keys(&self) -> &[&dyn Key] {
-        &[&Self::THREADS, &Self::INDEX_VERSION, &Self::COMPRESSION]
+        &[
+            &Self::THREADS,
+            &Self::INDEX_VERSION,
+            &Self::COMPRESSION,
+            &Self::WRITE_REVERSE_INDEX,
+        ]
     }
 }
 

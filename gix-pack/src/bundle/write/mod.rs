@@ -18,8 +18,8 @@ use crate::data;
 use gix_utils::progress::prodash::DynNestedProgress;
 
 mod types;
+pub use types::{FileOptions, Options, Outcome};
 use types::{LockWriter, PassThrough};
-pub use types::{Options, Outcome};
 
 use crate::bundle::write::types::SharedTempFile;
 
@@ -71,6 +71,31 @@ impl crate::Bundle {
         thin_pack_base_object_lookup: Option<impl gix_object::Find>,
         object_hash: gix_hash::Kind,
         options: Options,
+    ) -> Result<Outcome> {
+        Self::write_to_directory_with_file_options(
+            pack,
+            directory,
+            progress,
+            should_interrupt,
+            thin_pack_base_object_lookup,
+            object_hash,
+            options,
+            FileOptions::default(),
+        )
+    }
+
+    /// Like [`write_to_directory()`](Self::write_to_directory()), with explicit permissions and sidecars
+    /// for newly published pack files. An absent directory discards the output.
+    #[expect(clippy::too_many_arguments)]
+    pub fn write_to_directory_with_file_options(
+        pack: &mut dyn io::BufRead,
+        directory: Option<&Path>,
+        progress: &mut dyn DynNestedProgress,
+        should_interrupt: &AtomicBool,
+        thin_pack_base_object_lookup: Option<impl gix_object::Find>,
+        object_hash: gix_hash::Kind,
+        options: Options,
+        file_options: FileOptions,
     ) -> Result<Outcome> {
         let _span = gix_trace::coarse!("gix_pack::Bundle::write_to_directory()");
         let mut read_progress = progress.add_child_with_id("read pack".into(), ProgressId::ReadPackBytes.into());
@@ -152,6 +177,7 @@ impl crate::Bundle {
             progress,
             object_hash,
             options,
+            file_options,
             data_file,
             pack_entries_iter,
             should_interrupt,
@@ -259,6 +285,7 @@ impl crate::Bundle {
             progress,
             object_hash,
             options,
+            FileOptions::default(),
             data_file,
             Box::new(pack_entries_iter),
             should_interrupt,
@@ -288,6 +315,10 @@ impl crate::Bundle {
             alloc_limit_bytes,
             compression: _,
         }: Options,
+        FileOptions {
+            permissions,
+            write_reverse_index,
+        }: FileOptions,
         data_file: SharedTempFile,
         mut pack_entries_iter: Box<dyn Iterator<Item = Result<data::input::Entry>> + 'a>,
         should_interrupt: &AtomicBool,
@@ -331,6 +362,20 @@ impl crate::Bundle {
                 } else {
                     let data_path = directory.join(format!("pack-{}.pack", outcome.data_hash.to_hex()));
                     let index_path = data_path.with_extension("idx");
+                    let reverse_path = data_path.with_extension("rev");
+                    let reverse = if write_reverse_index && !reverse_path.is_file() {
+                        let index = index_file
+                            .with_mut(|file| crate::index::File::at(file.path(), object_hash))
+                            .or_error()??;
+                        let mut reverse =
+                            gix_tempfile::new(directory, ContainingDirectory::Exists, AutoRemove::Tempfile)
+                                .or_error()?;
+                        write_reverse_index_file(&index, object_hash, &mut reverse)?;
+                        set_permissions(&mut reverse, permissions.as_ref())?;
+                        Some(reverse)
+                    } else {
+                        None
+                    };
                     #[cfg(unix)]
                     let mut keep_identity = None;
                     #[cfg(not(unix))]
@@ -370,16 +415,24 @@ impl crate::Bundle {
                             }
                         }
                         let owned = keep.is_some();
-                        Arc::try_unwrap(data_file)
+                        let mut data_file = Arc::try_unwrap(data_file)
                             .expect("only one handle left after pack was consumed")
                             .into_inner()
                             .into_inner()
-                            .or_error()?
+                            .or_error()?;
+                        set_permissions(&mut data_file, permissions.as_ref())?;
+                        data_file
                             .persist(&data_path)
                             .or_raise(|| message("Could not persist pack file"))?;
                         owned.then_some(keep_path)
                     };
+                    if let Some(reverse) = reverse {
+                        reverse
+                            .persist(&reverse_path)
+                            .or_raise(|| message("Could not persist pack reverse index"))?;
+                    }
                     if !index_path.is_file() {
+                        set_permissions(&mut index_file, permissions.as_ref())?;
                         index_file
                             .persist(&index_path)
                             .inspect_err(|_err| {
@@ -416,6 +469,39 @@ impl crate::Bundle {
             },
         })
     }
+}
+
+fn set_permissions(
+    file: &mut gix_tempfile::Handle<gix_tempfile::handle::Writable>,
+    permissions: Option<&std::fs::Permissions>,
+) -> Result<()> {
+    if let Some(permissions) = permissions {
+        file.with_mut(|temp| temp.as_file().set_permissions(permissions.clone()))
+            .or_error()?
+            .or_error()?;
+    }
+    Ok(())
+}
+
+/// RIDX v1 stores index positions in pack-offset order, followed by the pack and file checksums.
+fn write_reverse_index_file(
+    index: &crate::index::File,
+    object_hash: gix_hash::Kind,
+    output: impl io::Write,
+) -> Result<()> {
+    let mut out = gix_hash::io::Write::new(io::BufWriter::new(output), object_hash);
+    out.write_all(b"RIDX").or_error()?;
+    out.write_all(&1u32.to_be_bytes()).or_error()?;
+    out.write_all(&(object_hash as u32).to_be_bytes()).or_error()?;
+    let mut positions: Vec<_> = (0..index.num_objects()).collect();
+    positions.sort_unstable_by_key(|&position| index.pack_offset_at_index(position));
+    for position in positions {
+        out.write_all(&position.to_be_bytes()).or_error()?;
+    }
+    out.write_all(index.pack_checksum().as_slice()).or_error()?;
+    let checksum = out.hash.try_finalize()?;
+    out.inner.write_all(checksum.as_slice()).or_error()?;
+    out.inner.flush().or_error()
 }
 
 fn resolve_entry(range: data::EntryRange, mapped_file: &memmap2::Mmap) -> Option<&[u8]> {
