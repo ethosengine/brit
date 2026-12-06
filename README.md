@@ -275,8 +275,7 @@ flags. Scripts that depend on Git's precise diagnostics, template upgrades,
 or alternative repository layouts can use stock Git.
 
 The global selector precedes the command and applies to a single invocation.
-`brit --cli-surface-json` lists the default route and explicit Git contract for
-every compiled top-level command, plus named external Git bridges.
+`brit --cli-surface-json` lists each compiled top-level command’s purpose, default route and explicit Git contract, alongside named external Git bridges. Each supported Git contract links its executable evidence.
 `existing-brit-command` identifies a command whose current behavior continues
 through the existing dispatcher. `elohim` identifies an authored native
 operation. For example, `brit snapshot seal` records a selected Git tree as an

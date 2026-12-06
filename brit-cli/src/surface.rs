@@ -20,7 +20,9 @@ pub(crate) struct Surface {
 struct CommandContract {
     command: String,
     native: &'static str,
+    purpose: String,
     git_compat: &'static str,
+    git_compat_evidence: Option<&'static str>,
 }
 
 pub(crate) fn has_git_contract(command: &str) -> bool {
@@ -40,6 +42,11 @@ fn contracts(command: &Command) -> Vec<CommandContract> {
             CommandContract {
                 command: name.to_owned(),
                 native,
+                purpose: sub
+                    .get_about()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("Inspect {name} help for its supported operations")),
+                git_compat_evidence: has_git_contract(name).then_some("brit-cli/tests/init.rs"),
                 git_compat: if has_git_contract(name) {
                     "supported-forms"
                 } else {
@@ -51,6 +58,8 @@ fn contracts(command: &Command) -> Vec<CommandContract> {
     rows.extend(crate::bridge::BRIDGED.iter().map(|name| CommandContract {
         command: (*name).to_owned(),
         native: "external-git-guidance",
+        purpose: format!("Direct the caller to stock Git for {name}"),
+        git_compat_evidence: None,
         git_compat: "undeclared",
     }));
     rows.sort_by(|a, b| a.command.cmp(&b.command));
@@ -153,6 +162,20 @@ fn argument_surface(arg: &Arg) -> ArgumentSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn declared_contracts_identify_their_operation_and_compatibility_evidence() {
+        let rows = contracts(&crate::public_command());
+        assert!(rows.iter().all(|row| !row.purpose.is_empty()));
+        for row in rows {
+            assert_eq!(row.git_compat_evidence.is_some(), has_git_contract(&row.command));
+            if let Some(path) = row.git_compat_evidence {
+                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+                let path = path.strip_prefix("brit-cli/").expect("CLI-owned evidence");
+                assert!(root.join(path).is_file(), "missing {} evidence at {path}", row.command);
+            }
+        }
+    }
+
     #[test]
     fn parser_aliases_values_positionals_and_inherited_options_are_exposed() {
         let command = Command::new("fixture")
