@@ -5,7 +5,7 @@ name = "gix"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 description = "Interact with git repositories just like git would"
 license = "MIT OR Apache-2.0"
-version = "0.90.4"
+version = "0.90.5"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 edition = "2024"
 include = ["/src/**/*", "/LICENSE-*"]
@@ -402,7 +402,7 @@ gix-parallel = { version = "^0.50.2", path = "../gix-parallel", registry = "eloh
     "once_cell",
 ] }
 gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim", features = ["bstr"] }
-gix-utils = { version = "^0.5.5", path = "../gix-utils", registry = "elohim", features = [
+gix-utils = { version = "^0.5.6", path = "../gix-utils", registry = "elohim", features = [
     "bstr",
     "interrupt",
     "progress",
@@ -432,9 +432,9 @@ gix-odb = { version = "^0.87.2", path = "../gix-odb", registry = "elohim" }
 gix-zlib = { version = "^0.4.0", path = "../gix-zlib", registry = "elohim" }
 gix-hash = { version = "^0.28.4", path = "../gix-hash", registry = "elohim" }
 gix-shallow = { version = "^0.15.4", path = "../gix-shallow", registry = "elohim" }
-gix-object = { version = "^0.66.4", path = "../gix-object", registry = "elohim" }
+gix-object = { version = "^0.66.5", path = "../gix-object", registry = "elohim" }
 gix-actor = { version = "^0.45.0", path = "../gix-actor", registry = "elohim" }
-gix-pack = { version = "^0.77.2", path = "../gix-pack", registry = "elohim", default-features = false, features = [
+gix-pack = { version = "^0.77.3", path = "../gix-pack", registry = "elohim", default-features = false, features = [
     "object-cache-dynamic",
 ] }
 gix-revision = { version = "^0.52.1", path = "../gix-revision", registry = "elohim", default-features = false }
@@ -463,7 +463,7 @@ gix-hashtable = { version = "^0.18.4", path = "../gix-hashtable", registry = "el
 gix-commitgraph = { version = "^0.42.1", path = "../gix-commitgraph", registry = "elohim" }
 gix-pathspec = { version = "^0.22.6", path = "../gix-pathspec", registry = "elohim", optional = true }
 gix-submodule = { version = "^0.36.6", path = "../gix-submodule", registry = "elohim", optional = true }
-gix-status = { version = "^0.37.2", path = "../gix-status", registry = "elohim", optional = true, features = [
+gix-status = { version = "^0.37.3", path = "../gix-status", registry = "elohim", optional = true, features = [
     "worktree-rewrites",
 ] }
 gix-command = { version = "^0.12.4", path = "../gix-command", registry = "elohim", optional = true }
@@ -510,7 +510,7 @@ gix = { path = ".", default-features = false, features = [
     "tree-error",
 ] }
 gix-hash = { version = "^0.28.4", path = "../gix-hash", registry = "elohim" }
-gix-pack = { version = "^0.77.2", path = "../gix-pack", registry = "elohim", default-features = false, features = [
+gix-pack = { version = "^0.77.3", path = "../gix-pack", registry = "elohim", default-features = false, features = [
     "generate",
     "streaming-input",
 ] }

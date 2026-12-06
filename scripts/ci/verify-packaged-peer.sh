@@ -25,6 +25,16 @@ case "$platform" in
 esac
 
 cd -- "$fixture"
+"$binary" peer identity key --create --key founding.key
+"$binary" init native --key founding.key --store founding-objects > founded.json
+"$binary" init native --key founding.key --store founding-objects > retried.json
+cmp founded.json retried.json
+test -s native/.git/brit/founding
+test "$(git -C native rev-list --count HEAD)" = 1
+"$binary" --compat=git init -b review compat
+test "$(git -C compat symbolic-ref HEAD)" = refs/heads/review
+test ! -e compat/.git/brit/founding
+
 for repo in consumer library; do
   git init --quiet "$repo"
   git -C "$repo" commit --quiet --allow-empty -m "$repo"

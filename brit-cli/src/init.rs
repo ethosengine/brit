@@ -304,11 +304,9 @@ fn git_init(directory: &Path, bare: bool, branch: Option<&str>) -> Result<()> {
     } else {
         "Initialized empty"
     };
-    writeln!(
-        std::io::stdout().lock(),
-        "{action} Git repository in {}/",
-        git_dir.canonicalize()?.display()
-    )?;
+    let path = gix::path::into_bstr(gix::path::realpath(&git_dir)?)?;
+    let path = gix::path::to_unix_separators_on_windows(path);
+    writeln!(std::io::stdout().lock(), "{action} Git repository in {path}/")?;
     Ok(())
 }
 

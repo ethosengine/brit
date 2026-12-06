@@ -444,14 +444,14 @@ dependencies = [
 
 [[package]]
 name = "brit-bridge"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
  "eprfs-core",
  "futures-lite",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-testtools",
  "hex",
  "tempfile",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "brit-build-ref"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "brit-epr",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "brit-cli"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "anstream",
  "anyhow",
@@ -489,7 +489,7 @@ dependencies = [
  "eprfs-local",
  "eprfs-storage",
  "gitoxide",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-testtools",
  "petgraph",
  "rakia-brit",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "brit-epr"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "blake3",
  "cid",
@@ -517,7 +517,7 @@ dependencies = [
  "elohim-address",
  "elohim-epr",
  "gix-error 0.5.3",
- "gix-object 0.66.4",
+ "gix-object 0.66.5",
  "gix-testtools",
  "hex",
  "multihash-codetable",
@@ -533,10 +533,10 @@ dependencies = [
 
 [[package]]
 name = "brit-graph"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "brit-epr",
- "gix 0.90.4",
+ "gix 0.90.5",
  "globset",
  "petgraph",
  "regex-automata",
@@ -552,7 +552,7 @@ name = "brit-verify"
 version = "0.0.0"
 dependencies = [
  "brit-epr",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-testtools",
  "tempfile",
 ]
@@ -836,7 +836,7 @@ name = "cli-journey"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-testtools",
  "libc",
  "regex",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide"
-version = "0.61.13"
+version = "0.61.14"
 dependencies = [
  "anstream",
  "anyhow",
@@ -2085,7 +2085,7 @@ dependencies = [
  "env_logger",
  "futures-lite",
  "gitoxide-core",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-tix",
  "libc",
  "prodash",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide-core"
-version = "0.64.12"
+version = "0.64.13"
 dependencies = [
  "anyhow",
  "async-io",
@@ -2111,17 +2111,17 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "gitoxide-core",
- "gix 0.90.4",
- "gix-archive 0.39.2",
- "gix-config-value 0.21.4",
+ "gix 0.90.5",
+ "gix-archive 0.39.3",
+ "gix-config-value 0.21.5",
  "gix-fsck",
- "gix-pack 0.77.2",
+ "gix-pack 0.77.3",
  "gix-sequencer",
- "gix-status 0.37.2",
+ "gix-status 0.37.3",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-transport 0.62.2",
- "gix-url 0.40.4",
+ "gix-transport 0.62.3",
+ "gix-url 0.40.5",
  "insta",
  "layout-rs",
  "nix 0.31.4",
@@ -2198,66 +2198,66 @@ dependencies = [
 
 [[package]]
 name = "gix"
-version = "0.90.4"
+version = "0.90.5"
 dependencies = [
  "async-std",
  "document-features",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-actor 0.45.0",
- "gix-archive 0.39.2",
- "gix-attributes 0.37.5",
- "gix-blame 0.20.2",
- "gix-command 0.12.4",
- "gix-commitgraph 0.42.1",
- "gix-config 0.62.4",
+ "gix-archive 0.39.3",
+ "gix-attributes 0.37.6",
+ "gix-blame 0.20.3",
+ "gix-command 0.12.5",
+ "gix-commitgraph 0.42.2",
+ "gix-config 0.62.5",
  "gix-credentials",
  "gix-date 0.19.0",
- "gix-diff 0.70.2",
- "gix-dir 0.32.1",
- "gix-discover 0.57.4",
+ "gix-diff 0.70.3",
+ "gix-dir 0.32.2",
+ "gix-discover 0.57.5",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
  "gix-fsmonitor",
- "gix-glob 0.29.4",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-ignore 0.24.4",
- "gix-index 0.58.1",
- "gix-lock 27.0.1",
+ "gix-glob 0.29.5",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-ignore 0.24.5",
+ "gix-index 0.58.2",
+ "gix-lock 27.0.2",
  "gix-mailmap",
- "gix-merge 0.23.2",
- "gix-negotiate 0.38.1",
+ "gix-merge 0.23.3",
+ "gix-negotiate 0.38.2",
  "gix-note",
  "gix-notify",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
- "gix-pack 0.77.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
+ "gix-pack 0.77.3",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-pathspec 0.22.6",
+ "gix-pathspec 0.22.7",
  "gix-prompt",
- "gix-protocol 0.68.3",
- "gix-quote 0.10.4",
- "gix-ref 0.69.4",
- "gix-refspec 0.47.5",
- "gix-revision 0.52.1",
- "gix-revwalk 0.38.1",
+ "gix-protocol 0.68.4",
+ "gix-quote 0.10.5",
+ "gix-ref 0.69.5",
+ "gix-refspec 0.47.6",
+ "gix-revision 0.52.2",
+ "gix-revwalk 0.38.2",
  "gix-sec 0.16.2",
- "gix-shallow 0.15.4",
- "gix-status 0.37.2",
- "gix-submodule 0.36.7",
- "gix-tempfile 27.0.1",
+ "gix-shallow 0.15.5",
+ "gix-status 0.37.3",
+ "gix-submodule 0.36.8",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-transport 0.62.2",
- "gix-traverse 0.64.1",
- "gix-url 0.40.4",
- "gix-utils 0.5.5",
+ "gix-transport 0.62.3",
+ "gix-traverse 0.64.2",
+ "gix-url 0.40.5",
+ "gix-utils 0.5.6",
  "gix-validate 0.13.2",
- "gix-worktree 0.59.1",
- "gix-worktree-state 0.37.2",
- "gix-worktree-stream 0.39.2",
+ "gix-worktree 0.59.2",
+ "gix-worktree-state 0.37.3",
+ "gix-worktree-stream 0.39.3",
  "gix-zlib",
  "insta",
  "is_ci",
@@ -2297,7 +2297,7 @@ dependencies = [
  "gix-actor 0.45.0",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-macros",
  "gix-testtools",
  "insta",
@@ -2320,22 +2320,22 @@ dependencies = [
 
 [[package]]
 name = "gix-archive"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
  "bstr",
  "document-features",
  "flate2",
- "gix-attributes 0.37.5",
+ "gix-attributes 0.37.6",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-hash 0.28.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-filter 0.36.7",
+ "gix-hash 0.28.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-path 0.14.2",
  "gix-testtools",
- "gix-worktree 0.59.1",
- "gix-worktree-stream 0.39.2",
+ "gix-worktree 0.59.2",
+ "gix-worktree-stream 0.39.3",
  "rawzip",
  "tar",
 ]
@@ -2359,17 +2359,17 @@ dependencies = [
 
 [[package]]
 name = "gix-attributes"
-version = "0.37.5"
+version = "0.37.6"
 dependencies = [
  "bstr",
  "criterion",
  "document-features",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-glob 0.29.4",
+ "gix-fs 1.0.2",
+ "gix-glob 0.29.5",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-quote 0.10.4",
+ "gix-quote 0.10.5",
  "gix-testtools",
  "gix-trace 0.3.2",
  "insta",
@@ -2417,27 +2417,27 @@ dependencies = [
 
 [[package]]
 name = "gix-blame"
-version = "0.20.2"
+version = "0.20.3"
 dependencies = [
  "criterion",
- "gix-commitgraph 0.42.1",
+ "gix-commitgraph 0.42.2",
  "gix-date 0.19.0",
- "gix-diff 0.70.2",
- "gix-discover 0.57.4",
+ "gix-diff 0.70.3",
+ "gix-discover 0.57.5",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-index 0.58.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
- "gix-ref 0.69.4",
- "gix-revwalk 0.38.1",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-index 0.58.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
+ "gix-ref 0.69.5",
+ "gix-revwalk 0.38.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-traverse 0.64.1",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
+ "gix-traverse 0.64.2",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
  "insta",
  "pretty_assertions",
  "smallvec",
@@ -2474,12 +2474,12 @@ dependencies = [
 
 [[package]]
 name = "gix-command"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "bstr",
  "gix-error 0.5.3",
  "gix-path 0.14.2",
- "gix-quote 0.10.4",
+ "gix-quote 0.10.5",
  "gix-testtools",
  "gix-trace 0.3.2",
  "insta",
@@ -2501,14 +2501,14 @@ dependencies = [
 
 [[package]]
 name = "gix-commitgraph"
-version = "0.42.1"
+version = "0.42.2"
 dependencies = [
  "bstr",
  "document-features",
  "gix-chunk 0.10.2",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-testtools",
  "insta",
  "memmap2",
@@ -2538,24 +2538,24 @@ dependencies = [
 
 [[package]]
 name = "gix-config"
-version = "0.62.4"
+version = "0.62.5"
 dependencies = [
  "bstr",
  "bytesize",
  "cap",
  "criterion",
  "document-features",
- "gix-config 0.62.4",
- "gix-config-value 0.21.4",
+ "gix-config 0.62.5",
+ "gix-config-value 0.21.5",
  "gix-error 0.5.3",
- "gix-glob 0.29.4",
+ "gix-glob 0.29.5",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-ref 0.69.4",
+ "gix-ref 0.69.5",
  "gix-sec 0.16.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "serde",
  "serial_test",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "gix-config-value"
-version = "0.21.4"
+version = "0.21.5"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -2586,7 +2586,7 @@ dependencies = [
  "gix-error 0.5.3",
  "gix-path 0.14.2",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "libc",
  "serde",
@@ -2594,21 +2594,21 @@ dependencies = [
 
 [[package]]
 name = "gix-credentials"
-version = "0.42.4"
+version = "0.42.5"
 dependencies = [
  "bstr",
  "document-features",
- "gix-command 0.12.4",
- "gix-config-value 0.21.4",
+ "gix-command 0.12.5",
+ "gix-config-value 0.21.5",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
  "gix-path 0.14.2",
  "gix-prompt",
- "gix-quote 0.10.4",
+ "gix-quote 0.10.5",
  "gix-sec 0.16.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-url 0.40.4",
+ "gix-url 0.40.5",
  "insta",
  "percent-encoding",
  "serde",
@@ -2634,7 +2634,7 @@ dependencies = [
  "document-features",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-macros",
  "gix-testtools",
  "insta",
@@ -2668,30 +2668,30 @@ dependencies = [
 
 [[package]]
 name = "gix-diff"
-version = "0.70.2"
+version = "0.70.3"
 dependencies = [
  "bstr",
  "criterion",
  "document-features",
  "getrandom 0.4.3",
- "gix-attributes 0.37.5",
- "gix-command 0.12.4",
+ "gix-attributes 0.37.6",
+ "gix-command 0.12.5",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
  "gix-imara-diff",
- "gix-index 0.58.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-index 0.58.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-path 0.14.2",
- "gix-pathspec 0.22.6",
- "gix-tempfile 27.0.1",
+ "gix-pathspec 0.22.7",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-traverse 0.64.1",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
+ "gix-traverse 0.64.2",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
  "insta",
  "pretty_assertions",
  "serde",
@@ -2719,22 +2719,22 @@ dependencies = [
 
 [[package]]
 name = "gix-dir"
-version = "0.32.1"
+version = "0.32.2"
 dependencies = [
  "bstr",
- "gix-dir 0.32.1",
- "gix-discover 0.57.4",
+ "gix-dir 0.32.2",
+ "gix-discover 0.57.5",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-ignore 0.24.4",
- "gix-index 0.58.1",
- "gix-object 0.66.4",
+ "gix-fs 1.0.2",
+ "gix-ignore 0.24.5",
+ "gix-index 0.58.2",
+ "gix-object 0.66.5",
  "gix-path 0.14.2",
- "gix-pathspec 0.22.6",
+ "gix-pathspec 0.22.7",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
  "insta",
  "pretty_assertions",
 ]
@@ -2756,15 +2756,15 @@ dependencies = [
 
 [[package]]
 name = "gix-discover"
-version = "0.57.4"
+version = "0.57.5"
 dependencies = [
  "bstr",
  "defer",
  "dunce",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
+ "gix-fs 1.0.2",
  "gix-path 0.14.2",
- "gix-ref 0.69.4",
+ "gix-ref 0.69.5",
  "gix-sec 0.16.2",
  "gix-testtools",
  "insta",
@@ -2850,24 +2850,24 @@ dependencies = [
 
 [[package]]
 name = "gix-filter"
-version = "0.36.6"
+version = "0.36.7"
 dependencies = [
  "bstr",
- "gix-attributes 0.37.5",
- "gix-command 0.12.4",
+ "gix-attributes 0.37.6",
+ "gix-command 0.12.5",
  "gix-encoding",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-hash 0.28.4",
- "gix-object 0.66.4",
+ "gix-filter 0.36.7",
+ "gix-hash 0.28.5",
+ "gix-object 0.66.5",
  "gix-packetline 0.24.3",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-quote 0.10.4",
+ "gix-quote 0.10.5",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
  "insta",
  "smallvec",
 ]
@@ -2888,18 +2888,18 @@ dependencies = [
 
 [[package]]
 name = "gix-fs"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bstr",
  "crossbeam-channel",
  "document-features",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
+ "gix-fs 1.0.2",
  "gix-macros",
  "gix-parallel",
  "gix-path 0.14.2",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "is_ci",
  "libc",
@@ -2910,25 +2910,25 @@ dependencies = [
 
 [[package]]
 name = "gix-fsck"
-version = "0.27.4"
+version = "0.27.5"
 dependencies = [
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-testtools",
 ]
 
 [[package]]
 name = "gix-fsmonitor"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bstr",
  "getrandom 0.4.3",
- "gix-command 0.12.4",
+ "gix-command 0.12.5",
  "gix-error 0.5.3",
- "gix-lock 27.0.1",
+ "gix-lock 27.0.2",
  "gix-macros",
  "gix-notify",
  "gix-packetline 0.24.3",
@@ -2936,7 +2936,7 @@ dependencies = [
  "gix-path 0.14.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "libc",
  "rustix",
  "sha1dc",
@@ -2950,7 +2950,7 @@ name = "gix-fsmonitor-daemon"
 version = "0.1.1"
 dependencies = [
  "anyhow",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-fsmonitor-daemon",
  "gix-testtools",
 ]
@@ -2969,17 +2969,17 @@ dependencies = [
 
 [[package]]
 name = "gix-glob"
-version = "0.29.4"
+version = "0.29.5"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
  "criterion",
  "document-features",
- "gix-fs 1.0.1",
+ "gix-fs 1.0.2",
  "gix-path 0.14.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "serde",
 ]
 
@@ -2997,16 +2997,16 @@ dependencies = [
 
 [[package]]
 name = "gix-hash"
-version = "0.28.4"
+version = "0.28.5"
 dependencies = [
  "bstr",
  "document-features",
  "faster-hex 1.0.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-macros",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "serde",
  "sha1dc",
@@ -3026,9 +3026,9 @@ dependencies = [
 
 [[package]]
 name = "gix-hashtable"
-version = "0.18.4"
+version = "0.18.5"
 dependencies = [
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "hashbrown 0.17.1",
  "parking_lot 0.13.0",
 ]
@@ -3048,12 +3048,12 @@ dependencies = [
 
 [[package]]
 name = "gix-ignore"
-version = "0.24.4"
+version = "0.24.5"
 dependencies = [
  "bstr",
  "document-features",
- "gix-fs 1.0.1",
- "gix-glob 0.29.4",
+ "gix-fs 1.0.2",
+ "gix-glob 0.29.5",
  "gix-path 0.14.2",
  "gix-testtools",
  "gix-trace 0.3.2",
@@ -3063,15 +3063,15 @@ dependencies = [
 
 [[package]]
 name = "gix-imara-diff"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "arbitrary",
  "bstr",
  "cov-mark",
  "expect-test",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-imara-diff",
- "gix-object 0.66.4",
+ "gix-object 0.66.5",
  "gix-testtools",
  "hashbrown 0.15.5",
 ]
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "gix-index"
-version = "0.58.1"
+version = "0.58.2"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -3116,17 +3116,17 @@ dependencies = [
  "fnv",
  "gix-bitmap 0.6.2",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-lock 27.0.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-lock 27.0.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-parallel",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-traverse 0.64.1",
- "gix-utils 0.5.5",
+ "gix-traverse 0.64.2",
+ "gix-utils 0.5.6",
  "gix-validate 0.13.2",
  "hashbrown 0.17.1",
  "insta",
@@ -3155,15 +3155,15 @@ dependencies = [
 
 [[package]]
 name = "gix-lock"
-version = "27.0.1"
+version = "27.0.2"
 dependencies = [
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-lock 27.0.1",
+ "gix-fs 1.0.2",
+ "gix-lock 27.0.2",
  "gix-macros",
- "gix-tempfile 27.0.1",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "tempfile",
 ]
@@ -3220,34 +3220,34 @@ dependencies = [
 
 [[package]]
 name = "gix-merge"
-version = "0.23.2"
+version = "0.23.3"
 dependencies = [
  "arbitrary",
  "bstr",
  "criterion",
  "document-features",
- "gix-command 0.12.4",
- "gix-commitgraph 0.42.1",
- "gix-diff 0.70.2",
+ "gix-command 0.12.5",
+ "gix-commitgraph 0.42.2",
+ "gix-diff 0.70.3",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
  "gix-imara-diff",
- "gix-index 0.58.1",
- "gix-merge 0.23.2",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-index 0.58.2",
+ "gix-merge 0.23.3",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-path 0.14.2",
- "gix-quote 0.10.4",
- "gix-revision 0.52.1",
- "gix-revwalk 0.38.1",
- "gix-tempfile 27.0.1",
+ "gix-quote 0.10.5",
+ "gix-revision 0.52.2",
+ "gix-revwalk 0.38.2",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "gix-validate 0.13.2",
- "gix-worktree 0.59.1",
+ "gix-worktree 0.59.2",
  "insta",
  "nonempty",
  "pretty_assertions",
@@ -3271,30 +3271,30 @@ dependencies = [
 
 [[package]]
 name = "gix-negotiate"
-version = "0.38.1"
+version = "0.38.2"
 dependencies = [
  "bitflags 2.13.2",
- "gix-commitgraph 0.42.1",
+ "gix-commitgraph 0.42.2",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
- "gix-ref 0.69.4",
- "gix-revwalk 0.38.1",
+ "gix-hash 0.28.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
+ "gix-ref 0.69.5",
+ "gix-revwalk 0.38.2",
  "gix-testtools",
 ]
 
 [[package]]
 name = "gix-note"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "criterion",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-note",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-testtools",
  "insta",
 ]
@@ -3341,23 +3341,23 @@ dependencies = [
 
 [[package]]
 name = "gix-object"
-version = "0.66.4"
+version = "0.66.5"
 dependencies = [
  "bstr",
  "criterion",
  "document-features",
  "gix-actor 0.45.0",
- "gix-command 0.12.4",
+ "gix-command 0.12.5",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-path 0.14.2",
- "gix-tempfile 27.0.1",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "gix-validate 0.13.2",
  "insta",
  "itoa",
@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "gix-odb"
-version = "0.87.2"
+version = "0.87.3"
 dependencies = [
  "arc-swap",
  "crc32fast",
@@ -3399,18 +3399,18 @@ dependencies = [
  "gix-actor 0.45.0",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
- "gix-pack 0.77.2",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
+ "gix-pack 0.77.3",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-quote 0.10.4",
+ "gix-quote 0.10.5",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "gix-zlib",
  "insta",
  "maplit",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "gix-pack"
-version = "0.77.2"
+version = "0.77.3"
 dependencies = [
  "bstr",
  "clru",
@@ -3451,20 +3451,20 @@ dependencies = [
  "crossbeam-deque",
  "document-features",
  "gix-chunk 0.10.2",
- "gix-diff 0.70.2",
+ "gix-diff 0.70.3",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
- "gix-pack 0.77.2",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
+ "gix-pack 0.77.3",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-tempfile 27.0.1",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-traverse 0.64.1",
- "gix-utils 0.5.5",
+ "gix-traverse 0.64.2",
+ "gix-utils 0.5.6",
  "gix-zlib",
  "insta",
  "maplit",
@@ -3499,10 +3499,10 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-macros",
- "gix-odb 0.87.2",
- "gix-pack 0.77.2",
+ "gix-odb 0.87.3",
+ "gix-pack 0.77.3",
  "gix-testtools",
  "gix-trace 0.3.2",
  "insta",
@@ -3569,14 +3569,14 @@ dependencies = [
 
 [[package]]
 name = "gix-pathspec"
-version = "0.22.6"
+version = "0.22.7"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
- "gix-attributes 0.37.5",
- "gix-config-value 0.21.4",
+ "gix-attributes 0.37.6",
+ "gix-config-value 0.21.5",
  "gix-error 0.5.3",
- "gix-glob 0.29.4",
+ "gix-glob 0.29.5",
  "gix-parallel",
  "gix-path 0.14.2",
  "gix-testtools",
@@ -3586,11 +3586,11 @@ dependencies = [
 
 [[package]]
 name = "gix-prompt"
-version = "0.19.4"
+version = "0.19.5"
 dependencies = [
  "expectrl",
- "gix-command 0.12.4",
- "gix-config-value 0.21.4",
+ "gix-command 0.12.5",
+ "gix-config-value 0.21.5",
  "gix-error 0.5.3",
  "gix-testtools",
  "insta",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "gix-protocol"
-version = "0.68.3"
+version = "0.68.4"
 dependencies = [
  "async-std",
  "async-trait",
@@ -3632,22 +3632,22 @@ dependencies = [
  "gix-credentials",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-lock 27.0.1",
+ "gix-hash 0.28.5",
+ "gix-lock 27.0.2",
  "gix-macros",
- "gix-negotiate 0.38.1",
- "gix-object 0.66.4",
- "gix-pack 0.77.2",
+ "gix-negotiate 0.38.2",
+ "gix-object 0.66.5",
+ "gix-pack 0.77.3",
  "gix-packetline 0.24.3",
- "gix-protocol 0.68.3",
- "gix-ref 0.69.4",
- "gix-refspec 0.47.5",
- "gix-revwalk 0.38.1",
- "gix-shallow 0.15.4",
+ "gix-protocol 0.68.4",
+ "gix-ref 0.69.5",
+ "gix-refspec 0.47.6",
+ "gix-revwalk 0.38.2",
+ "gix-shallow 0.15.5",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-transport 0.62.2",
- "gix-utils 0.5.5",
+ "gix-transport 0.62.3",
+ "gix-utils 0.5.6",
  "insta",
  "nonempty",
  "serde",
@@ -3667,11 +3667,11 @@ dependencies = [
 
 [[package]]
 name = "gix-quote"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "bstr",
  "gix-error 0.5.3",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
 ]
 
 [[package]]
@@ -3701,22 +3701,22 @@ dependencies = [
 
 [[package]]
 name = "gix-ref"
-version = "0.69.4"
+version = "0.69.5"
 dependencies = [
  "document-features",
  "gix-actor 0.45.0",
  "gix-date 0.19.0",
- "gix-discover 0.57.4",
+ "gix-discover 0.57.5",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-lock 27.0.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-lock 27.0.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-parallel",
  "gix-path 0.14.2",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "gix-validate 0.13.2",
  "insta",
  "libc",
@@ -3742,11 +3742,11 @@ dependencies = [
 
 [[package]]
 name = "gix-refspec"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "bstr",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-testtools",
  "gix-validate 0.13.2",
  "insta",
@@ -3774,19 +3774,19 @@ dependencies = [
 
 [[package]]
 name = "gix-revision"
-version = "0.52.1"
+version = "0.52.2"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
  "document-features",
- "gix-commitgraph 0.42.1",
+ "gix-commitgraph 0.42.2",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
- "gix-revwalk 0.38.1",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
+ "gix-revwalk 0.38.2",
  "gix-testtools",
  "gix-trace 0.3.2",
  "insta",
@@ -3813,14 +3813,14 @@ dependencies = [
 
 [[package]]
 name = "gix-revwalk"
-version = "0.38.1"
+version = "0.38.2"
 dependencies = [
- "gix-commitgraph 0.42.1",
+ "gix-commitgraph 0.42.2",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
  "gix-testtools",
  "smallvec",
 ]
@@ -3873,12 +3873,12 @@ dependencies = [
 
 [[package]]
 name = "gix-shallow"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "bstr",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-lock 27.0.1",
+ "gix-hash 0.28.5",
+ "gix-lock 27.0.2",
  "nonempty",
  "serde",
  "tempfile",
@@ -3909,28 +3909,28 @@ dependencies = [
 
 [[package]]
 name = "gix-status"
-version = "0.37.2"
+version = "0.37.3"
 dependencies = [
  "bstr",
  "document-features",
  "filetime",
- "gix-diff 0.70.2",
- "gix-dir 0.32.1",
+ "gix-diff 0.70.3",
+ "gix-dir 0.32.2",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-index 0.58.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-index 0.58.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-pathspec 0.22.6",
- "gix-status 0.37.2",
+ "gix-pathspec 0.22.7",
+ "gix-status 0.37.3",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
  "hashbrown 0.17.1",
  "insta",
  "portable-atomic",
@@ -3954,17 +3954,17 @@ dependencies = [
 
 [[package]]
 name = "gix-submodule"
-version = "0.36.7"
+version = "0.36.8"
 dependencies = [
  "bstr",
- "gix-config 0.62.4",
+ "gix-config 0.62.5",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
+ "gix-fs 1.0.2",
  "gix-path 0.14.2",
- "gix-pathspec 0.22.6",
- "gix-refspec 0.47.5",
+ "gix-pathspec 0.22.7",
+ "gix-refspec 0.47.6",
  "gix-testtools",
- "gix-url 0.40.4",
+ "gix-url 0.40.5",
  "insta",
 ]
 
@@ -3983,12 +3983,12 @@ dependencies = [
 
 [[package]]
 name = "gix-tempfile"
-version = "27.0.1"
+version = "27.0.2"
 dependencies = [
  "dashmap",
  "document-features",
- "gix-fs 1.0.1",
- "gix-tempfile 27.0.1",
+ "gix-fs 1.0.2",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
  "insta",
  "libc",
@@ -4008,21 +4008,21 @@ dependencies = [
  "document-features",
  "fastrand",
  "fs_extra",
- "gix-config 0.62.4",
- "gix-discover 0.57.4",
+ "gix-config 0.62.5",
+ "gix-discover 0.57.5",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-index 0.58.1",
- "gix-lock 27.0.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-hash 0.28.5",
+ "gix-index 0.58.2",
+ "gix-lock 27.0.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-parallel",
  "gix-path 0.14.2",
- "gix-ref 0.69.4",
- "gix-shallow 0.15.4",
- "gix-tempfile 27.0.1",
+ "gix-ref 0.69.5",
+ "gix-shallow 0.15.5",
+ "gix-tempfile 27.0.2",
  "gix-testtools",
- "gix-worktree 0.59.1",
+ "gix-worktree 0.59.2",
  "insta",
  "io-close",
  "is_ci",
@@ -4036,16 +4036,16 @@ dependencies = [
 
 [[package]]
 name = "gix-tix"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "clap",
  "crossterm",
  "directories",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-error 0.5.3",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-worktree 0.59.1",
+ "gix-worktree 0.59.2",
  "insta",
  "ratatui",
  "terminal-colorsaurus",
@@ -4092,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "gix-transport"
-version = "0.62.2"
+version = "0.62.3"
 dependencies = [
  "async-std",
  "async-trait",
@@ -4103,21 +4103,21 @@ dependencies = [
  "document-features",
  "futures-io",
  "futures-lite",
- "gix-command 0.12.4",
+ "gix-command 0.12.5",
  "gix-credentials",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
+ "gix-hash 0.28.5",
  "gix-macros",
- "gix-pack 0.77.2",
+ "gix-pack 0.77.3",
  "gix-packetline 0.24.3",
  "gix-path 0.14.2",
- "gix-quote 0.10.4",
+ "gix-quote 0.10.5",
  "gix-sec 0.16.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-transport 0.62.2",
- "gix-url 0.40.4",
- "gix-utils 0.5.5",
+ "gix-transport 0.62.3",
+ "gix-url 0.40.5",
+ "gix-utils 0.5.6",
  "insta",
  "parking_lot 0.13.0",
  "pin-project-lite",
@@ -4145,21 +4145,21 @@ dependencies = [
 
 [[package]]
 name = "gix-traverse"
-version = "0.64.1"
+version = "0.64.2"
 dependencies = [
  "bitflags 2.13.2",
- "gix-commitgraph 0.42.1",
+ "gix-commitgraph 0.42.2",
  "gix-date 0.19.0",
  "gix-error 0.5.3",
- "gix-hash 0.28.4",
- "gix-hashtable 0.18.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-hash 0.28.5",
+ "gix-hashtable 0.18.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-path 0.14.2",
- "gix-revwalk 0.38.1",
+ "gix-revwalk 0.38.2",
  "gix-testtools",
- "gix-traverse 0.64.1",
- "gix-utils 0.5.5",
+ "gix-traverse 0.64.2",
+ "gix-utils 0.5.6",
  "insta",
  "smallvec",
 ]
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "gix-url"
-version = "0.40.4"
+version = "0.40.5"
 dependencies = [
  "assert_matches",
  "bstr",
@@ -4190,7 +4190,7 @@ dependencies = [
  "gix-error 0.5.3",
  "gix-path 0.14.2",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "percent-encoding",
  "serde",
@@ -4211,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "gix-utils"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bstr",
  "bytes",
@@ -4222,7 +4222,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gix-error 0.5.3",
  "gix-testtools",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "insta",
  "memmap2",
  "prodash",
@@ -4270,28 +4270,28 @@ dependencies = [
 
 [[package]]
 name = "gix-worktree"
-version = "0.59.1"
+version = "0.59.2"
 dependencies = [
  "bstr",
  "criterion",
  "document-features",
  "dua-core",
- "gix-attributes 0.37.5",
- "gix-discover 0.57.4",
+ "gix-attributes 0.37.6",
+ "gix-discover 0.57.5",
  "gix-error 0.5.3",
- "gix-fs 1.0.1",
- "gix-glob 0.29.4",
- "gix-hash 0.28.4",
- "gix-ignore 0.24.4",
- "gix-index 0.58.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-fs 1.0.2",
+ "gix-glob 0.29.5",
+ "gix-hash 0.28.5",
+ "gix-ignore 0.24.5",
+ "gix-index 0.58.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-path 0.14.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
+ "gix-utils 0.5.6",
  "gix-validate 0.13.2",
- "gix-worktree 0.59.1",
+ "gix-worktree 0.59.2",
  "insta",
  "serde",
 ]
@@ -4316,23 +4316,23 @@ dependencies = [
 
 [[package]]
 name = "gix-worktree-state"
-version = "0.37.2"
+version = "0.37.3"
 dependencies = [
  "bstr",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-index 0.58.1",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-index 0.58.2",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-parallel",
  "gix-path 0.14.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
- "gix-worktree-state 0.37.2",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
+ "gix-worktree-state 0.37.3",
  "insta",
  "io-close",
  "walkdir",
@@ -4358,23 +4358,23 @@ dependencies = [
 
 [[package]]
 name = "gix-worktree-stream"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
- "gix-attributes 0.37.5",
+ "gix-attributes 0.37.6",
  "gix-error 0.5.3",
- "gix-filter 0.36.6",
- "gix-fs 1.0.1",
- "gix-hash 0.28.4",
- "gix-object 0.66.4",
- "gix-odb 0.87.2",
+ "gix-filter 0.36.7",
+ "gix-fs 1.0.2",
+ "gix-hash 0.28.5",
+ "gix-object 0.66.5",
+ "gix-odb 0.87.3",
  "gix-parallel",
  "gix-path 0.14.2",
  "gix-testtools",
  "gix-trace 0.3.2",
- "gix-traverse 0.64.1",
- "gix-utils 0.5.5",
- "gix-worktree 0.59.1",
- "gix-worktree-stream 0.39.2",
+ "gix-traverse 0.64.2",
+ "gix-utils 0.5.6",
+ "gix-worktree 0.59.2",
+ "gix-worktree-stream 0.39.3",
  "insta",
  "parking_lot 0.13.0",
 ]
@@ -4960,7 +4960,7 @@ version = "0.0.0"
 dependencies = [
  "cargo-smart-release-core",
  "clap",
- "gix 0.90.4",
+ "gix 0.90.5",
  "gix-error 0.5.3",
  "gix-testtools",
  "regex",

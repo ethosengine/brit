@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-archive"
-version = "0.39.2"
+version = "0.39.3"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "archive generation from of a worktree stream"

@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-odb"
-version = "0.87.2"
+version = "0.87.3"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 license = "MIT OR Apache-2.0"
