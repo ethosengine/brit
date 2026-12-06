@@ -39,7 +39,7 @@ serde_ipld_dagcbor = "0.6"
 # The one Rust addressing kernel: record, byte (BLAKE3) and citation CIDs. Wasm-safe, no runtime.
 elohim-address = { version = "0.1", registry = "elohim" }
 # The signature envelope (scheme + multikey + transcript v1) the `@2` note formats carry.
-elohim-epr = { version = "0.2", optional = true, registry = "elohim" }
+elohim-epr = { version = "0.2.1", optional = true, registry = "elohim" }
 serde_bytes = { version = "0.11", optional = true }
 ed25519-dalek = "3"
 # Version floor only, to rule out releases affected by RUSTSEC-2026-0620 on the 5.x path.

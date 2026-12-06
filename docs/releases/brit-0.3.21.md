@@ -11,6 +11,8 @@ Use `brit --compat=git init` to create an unborn Git branch. It supports `-b`, `
 - Buffered `log` and `status --no-write` can inspect a checkout with no writable temporary directory. EPR installations also need a launcher that can resolve an existing release from a read-only store.
 - Redirecting push output preserves success or refusal diagnostics and omits terminal erase sequences.
 
+The EPR adapter requires `elohim-epr` 0.2.1. Both signature implementations now use the patched `curve25519-dalek` 5.1.0 for RUSTSEC-2026-0620.
+
 ## Registry packages
 
 The following crates contain the implementation changes. The other patch allocations below update the dependency locks embedded in their immutable Nexus archives.
@@ -18,6 +20,7 @@ The following crates contain the implementation changes. The other patch allocat
 | Crate | Previous | New |
 | --- | --- | --- |
 | `brit-cli` | 0.3.20 | 0.3.21 |
+| `brit-epr` | 0.2.9 | 0.2.10 |
 | `gitoxide` | 0.61.13 | 0.61.14 |
 | `gitoxide-core` | 0.64.12 | 0.64.13 |
 | `gix` | 0.90.4 | 0.90.5 |
@@ -32,7 +35,6 @@ The following crates contain the implementation changes. The other patch allocat
 | --- | --- | --- |
 | `brit-bridge` | 0.1.10 | 0.1.11 |
 | `brit-build-ref` | 0.1.17 | 0.1.18 |
-| `brit-epr` | 0.2.9 | 0.2.10 |
 | `brit-graph` | 0.2.12 | 0.2.13 |
 | `gix-archive` | 0.39.2 | 0.39.3 |
 | `gix-attributes` | 0.37.5 | 0.37.6 |
