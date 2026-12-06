@@ -233,7 +233,7 @@ fn git_init(directory: &Path, bare: bool, branch: Option<&str>) -> Result<()> {
     if let Some(branch) = branch {
         validate_branch(branch)?;
     }
-    let git_dir = if bare {
+    let mut git_dir = if bare {
         directory.to_path_buf()
     } else {
         directory.join(".git")
@@ -243,9 +243,24 @@ fn git_init(directory: &Path, bare: bool, branch: Option<&str>) -> Result<()> {
     } else {
         git_dir.try_exists()?
     };
-    if existing {
-        let repo = gix::open(&git_dir)?;
+    // Git accepts a pre-created, empty .git directory. Preserve that physical
+    // directory and its access policy. A partially populated one needs inspection.
+    let empty_git_dir = existing
+        && !bare
+        && fs::symlink_metadata(&git_dir)?.is_dir()
+        && fs::read_dir(&git_dir)?.next().transpose()?.is_none();
+    let reinit = existing && !empty_git_dir;
+    if reinit {
+        let repo =
+            gix::open(&git_dir).context("incomplete Git repository; inspect its metadata before reinitialization")?;
+        ensure!(
+            repo.common_dir().join("config").is_file()
+                && repo.common_dir().join("objects").is_dir()
+                && repo.common_dir().join("refs").is_dir(),
+            "incomplete Git repository; inspect its metadata before reinitialization"
+        );
         ensure!(repo.is_bare() == bare, "existing repository has a different layout");
+        git_dir = repo.git_dir().to_owned();
         if let Some(branch) = branch {
             writeln!(
                 std::io::stderr().lock(),
@@ -278,9 +293,13 @@ fn git_init(directory: &Path, bare: bool, branch: Option<&str>) -> Result<()> {
         if bare {
             fs::create_dir_all(directory)?;
         }
-        gix::ThreadSafeRepository::init_opts(directory, kind, Default::default(), options)?;
+        if empty_git_dir {
+            init_empty_git_dir(&git_dir, options)?;
+        } else {
+            gix::ThreadSafeRepository::init_opts(directory, kind, Default::default(), options)?;
+        }
     }
-    let action = if existing {
+    let action = if reinit {
         "Reinitialized existing"
     } else {
         "Initialized empty"
@@ -290,6 +309,42 @@ fn git_init(directory: &Path, bare: bool, branch: Option<&str>) -> Result<()> {
         "{action} Git repository in {}/",
         git_dir.canonicalize()?.display()
     )?;
+    Ok(())
+}
+
+/// Populate a pre-existing empty .git in place. Hold HEAD.lock across the transfer
+/// and publish HEAD last, so a partial write never advertises a finished checkout.
+fn init_empty_git_dir(git_dir: &Path, options: gix::open::Options) -> Result<()> {
+    let mut head = gix::lock::File::acquire_to_update_resource(
+        git_dir.join("HEAD"),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        0,
+    )?;
+    for entry in fs::read_dir(git_dir)? {
+        ensure!(
+            entry?.file_name() == "HEAD.lock",
+            "Git metadata changed during initialization"
+        );
+    }
+    let scratch = tempfile::Builder::new().prefix(".brit-init-").tempdir_in(git_dir)?;
+    gix::ThreadSafeRepository::init_opts(
+        scratch.path(),
+        gix::create::Kind::WithWorktree,
+        Default::default(),
+        options,
+    )?;
+    let staged = scratch.path().join(".git");
+    for entry in fs::read_dir(&staged)? {
+        let entry = entry?;
+        if entry.file_name() != "HEAD" {
+            publish(&entry.path(), &git_dir.join(entry.file_name()))?;
+        }
+    }
+    let staged_head = staged.join("HEAD");
+    head.write_all(&fs::read(&staged_head)?)?;
+    head.with_mut(|file| file.set_permissions(fs::metadata(&staged_head)?.permissions()))?;
+    head.commit()?;
     Ok(())
 }
 

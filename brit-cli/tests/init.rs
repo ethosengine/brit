@@ -191,3 +191,57 @@ fn concurrent_founders_with_one_key_observe_one_root_and_preserve_untracked_file
     );
     Ok(())
 }
+
+#[test]
+fn git_compat_populates_an_empty_metadata_directory_in_place() -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let dir = scratch.path();
+    for name in ["brit-work", "git-work"] {
+        fs::create_dir_all(dir.join(name).join(".git"))?;
+        fs::write(dir.join(name).join("untracked"), "keep")?;
+    }
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&dir.join("brit-work/.git").metadata()?);
+    let oracle = gix_testtools::git_command(dir)
+        .args(["init", "-b", "demo", "git-work"])
+        .output()?;
+    assert!(oracle.status.success(), "{oracle:?}");
+    ok(dir, &["--compat=git", "init", "-b", "demo", "brit-work"]);
+    let meta = dir.join("brit-work/.git");
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&meta.metadata()?), inode);
+    assert_eq!(fs::read(meta.join("HEAD"))?, fs::read(dir.join("git-work/.git/HEAD"))?);
+    assert_eq!(fs::read(dir.join("brit-work/untracked"))?, b"keep");
+    assert!(gix::open(&meta)?.head()?.is_unborn());
+    assert!(!meta.join("HEAD.lock").exists());
+    Ok(())
+}
+
+#[test]
+fn git_compat_refuses_partial_metadata_without_overwriting_it() -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let meta = scratch.path().join("work/.git");
+    fs::create_dir_all(&meta)?;
+    fs::write(meta.join("config"), b"# preserve operator work\n")?;
+    let out = brit(scratch.path(), &["--compat=git", "init", "work"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read(meta.join("config"))?, b"# preserve operator work\n");
+    assert_eq!(fs::read_dir(&meta)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn git_compat_reinit_reports_the_linked_worktree_metadata_and_keeps_head() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let dir = fixture.path();
+    let git = |args: &[&str]| gix_testtools::git_command(dir).args(args).output();
+    assert!(git(&["init", "-b", "main"])?.status.success());
+    assert!(git(&["commit", "--allow-empty", "-m", "first"])?.status.success());
+    assert!(git(&["worktree", "add", "-b", "second", "linked"])?.status.success());
+    let head = gix::open(dir.join("linked"))?.head_id()?.detach();
+    let oracle = git(&["init", "linked"])?;
+    assert!(oracle.status.success(), "{oracle:?}");
+    assert_eq!(ok(dir, &["--compat=git", "init", "linked"]), oracle.stdout);
+    assert_eq!(gix::open(dir.join("linked"))?.head_id()?.detach(), head);
+    Ok(())
+}
