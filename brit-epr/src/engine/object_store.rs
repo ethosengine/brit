@@ -30,11 +30,22 @@ impl LocalObjectStore {
         fs::create_dir_all(&self.base_dir).map_err(ObjectStoreError::Io)?;
         let name = cid.to_string();
         let path = self.base_dir.join(&name);
-        // Concurrent holders may publish the same immutable object. Each writes
-        // a private temporary file before atomically replacing the addressed path.
-        let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir).map_err(ObjectStoreError::Io)?;
-        temp.write_all(&bytes).map_err(ObjectStoreError::Io)?;
-        temp.persist(&path).map_err(|e| ObjectStoreError::Io(e.error))?;
+        // Close the temporary file before publishing. On Windows, an open handle can
+        // prevent another founder from renaming or reading the same destination.
+        let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir)?;
+        temp.write_all(&bytes)?;
+        if let Err(err) = temp.into_temp_path().persist_noclobber(&path) {
+            let existing = fs::symlink_metadata(&path).map_err(|_| ObjectStoreError::Io(err.error))?;
+            if existing.is_file()
+                && existing.len() == bytes.len() as u64
+                && fs::read(&path).is_ok_and(|old| old == bytes)
+            {
+                return Ok(cid);
+            }
+            // Preserve put's repair of an incorrect object or symlink. An occupied directory
+            // still fails the atomic replacement.
+            err.path.persist(&path).map_err(|e| ObjectStoreError::Io(e.error))?;
+        }
         Ok(cid)
     }
 

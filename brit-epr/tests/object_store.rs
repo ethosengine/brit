@@ -36,7 +36,19 @@ fn same_content_same_cid() {
         value: 7,
     };
     let cid1 = store.put(&node).unwrap();
+    let path = tmp.path().join("objects").join(cid1.to_string());
+    // An immutable object may have an active reader that denies rename on Windows.
+    let mut reader = std::fs::OpenOptions::new();
+    reader.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut reader, 1); // FILE_SHARE_READ
+    let held = reader.open(&path).unwrap();
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&held.metadata().unwrap());
     let cid2 = store.put(&node).unwrap();
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap()), inode);
+    drop(held);
     assert_eq!(cid1, cid2);
 }
 
@@ -79,12 +91,11 @@ fn get_refuses_an_object_stored_under_another_cid() {
     let tmp = TempDir::new().unwrap();
     let base = tmp.path().join("objects");
     let store = LocalObjectStore::new(base.clone());
-    let asked = store
-        .put(&TestNode {
-            name: "asked".into(),
-            value: 1,
-        })
-        .unwrap();
+    let original = TestNode {
+        name: "asked".into(),
+        value: 1,
+    };
+    let asked = store.put(&original).unwrap();
     let other = TestNode {
         name: "other".into(),
         value: 2,
@@ -99,4 +110,6 @@ fn get_refuses_an_object_stored_under_another_cid() {
             && err.to_string().contains(&other.compute_cid().unwrap().to_string()),
         "the refusal names the requested and the actual CID: {err}"
     );
+    assert_eq!(store.put(&original).unwrap(), asked);
+    assert_eq!(store.get::<TestNode>(&asked).unwrap(), original);
 }

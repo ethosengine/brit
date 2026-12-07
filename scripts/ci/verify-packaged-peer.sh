@@ -26,9 +26,16 @@ esac
 
 cd -- "$fixture"
 "$binary" peer identity key --create --key founding.key
-"$binary" init native --key founding.key --store founding-objects > founded.json
+# Separate processes found one checkout and publish one immutable object into the shared store.
+founders=()
+for i in 1 2 3 4; do
+  "$binary" init native --key founding.key --store founding-objects > "found-$i.json" &
+  founders+=("$!")
+done
+for founder in "${founders[@]}"; do wait "$founder"; done
+for i in 2 3 4; do cmp found-1.json "found-$i.json"; done
 "$binary" init native --key founding.key --store founding-objects > retried.json
-cmp founded.json retried.json
+cmp found-1.json retried.json
 test -s native/.git/brit/founding
 test "$(git -C native rev-list --count HEAD)" = 1
 "$binary" --compat=git init -b review compat
