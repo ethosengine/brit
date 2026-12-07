@@ -157,7 +157,7 @@ fn link_identical(candidate: Option<&Path>, path: &Path, source: &impl Content, 
         .open(candidate)?;
     let metadata = candidate.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.uid() == owner && metadata.mode() & 0o077 == 0,
+        metadata.is_file() && metadata.uid() == owner && metadata.mode().trailing_zeros() >= 6,
         "unsafe retained-copy link candidate"
     );
     if !gix::utils::stream::equal(&candidate, source.reader()?, &gix::interrupt::IS_INTERRUPTED)? {
