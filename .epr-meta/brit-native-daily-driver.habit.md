@@ -16,6 +16,7 @@ checks:
   - "cargo test -p brit-cli --no-default-features --features max-pure --test branch_create --test remote_tracking --test feedback --test unified"
   - "bash scripts/ci/test-cpu-baseline.sh"
   - "bash scripts/ci/verify-cpu-matrix.sh <absolute-delivery-brit> <absolute-delivery-helpers...>"
+  - "python3 scripts/ci/qualify-large-replay.py <installed-brit> <aggregate|loose|packed> (Linux 1 GiB, no swap)"
   - "bash scripts/ci/test-install-brit-release.sh"
   - scripts/daily-driver-probe.sh --json
   - "cargo test -p cli-journey --test native_authoring --test broader_staging --test diff_stat (rebuilt Brit selected through BRIT_BIN)"
@@ -344,3 +345,5 @@ DELTA 2026-11-22 (RED preserved): `brit diff` against the working files renders 
 DELTA 2026-11-22 (RED preserved): sprint 4 item 5: resuming a rebase under another `GIT_COMMITTER_NAME` or `GIT_AUTHOR_EMAIL` continues; the replay policy digest now leaves out the identity name and email keys (tagged `replay-policy-v2`) while the `GIT_*_DATE` overrides, an added config key and a new `post-rewrite` hook still refuse, and a journal pinned by 0.3.2 in the untagged form still matches (`public_resume_under_another_identity_continues_but_changed_policy_refuses` red then green; `policy_ignores_identity_pins_other_configuration_and_accepts_the_untagged_form`). A first cut also dropped the date keys and broke `interrupted_step_reuses_exact_proposed_commit_bytes_and_committer_time`, which passes on the item 4 base; the dates are pinned again. The whole gitoxide-core crate, the rebase journey target, strict Clippy and stable fmt all pass (the two cleanup checkpoint timeouts seen in earlier runs did not recur: load-sensitive).
 
 DELTA 2026-12-06 (local Linux max-pure candidate, RED preserved): native founding and explicit Git init passed 5 CLI journeys, mutation guards passed 24/24 including sibling progress during replay, and buffered log/status passed 18/18 with unavailable temp storage. The redirected push suite passed 24 with 2 ignored. Shared fetch was readable as UID 65534 under umask 022 and owner-only under 077. The companion Elohim launcher passed 12/12 including a read-only mount. Release publication is a separate reach boundary.
+
+DELTA 2026-12-07: the three-commit, seven-path replay journey preserved staged and unstaged changes across a 2,000-entry index. The Linux upgrade journey opened 0.3.21 journals, resumed a resolved conflict, and restored the original checkout after freeing an exhausted 96 MiB filesystem.

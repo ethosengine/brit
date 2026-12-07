@@ -288,13 +288,18 @@ fn directory(path: &Path, owner: u32) -> Result<()> {
     switch::sync_dir(path.parent().context("retained directory parent")?)
 }
 
-fn read_member(path: &Path, owner: u32) -> Result<Vec<u8>> {
+fn check_member(path: &Path, owner: u32) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_file() && metadata.uid() == owner && metadata.permissions().mode().trailing_zeros() >= 6,
         "unsafe retained-copy member {}",
         path.display()
     );
+    Ok(())
+}
+
+fn read_member(path: &Path, owner: u32) -> Result<Vec<u8>> {
+    check_member(path, owner)?;
     Ok(fs::read(path)?)
 }
 
@@ -567,7 +572,7 @@ pub(crate) fn capture_copy<D: Content>(
                             .to_str()
                             .is_some_and(|name| name.len() == 8 && name.bytes().all(|byte| byte.is_ascii_digit()))
                     {
-                        read_member(&entry.path(), owner)?;
+                        check_member(&entry.path(), owner)?;
                         fs::remove_file(entry.path())?;
                     }
                 }

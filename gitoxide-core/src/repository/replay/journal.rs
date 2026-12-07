@@ -411,7 +411,7 @@ impl Session {
     }
 
     fn prepare_mode(repo: &gix::Repository, argument: &BStr, interactive: bool) -> Result<Option<Self>> {
-        let selection = Selection::prepare_for_session(repo, argument, interactive, switch::payload::scratch_limit())?;
+        let selection = Selection::prepare_for_session(repo, argument, interactive, super::disk::limit(repo, 0)?)?;
         if selection.kind == SelectionKind::Noop && (!interactive || selection.candidates.is_empty()) {
             return Ok(None);
         }
@@ -2720,20 +2720,20 @@ impl Session {
     /// never metered, so it never refuses a step. Recovery (an abort, a cleanup, a
     /// decision nothing can undo) is never refused here.
     fn reserve(&self, repo: &gix::Repository, requested: u64) -> Result<()> {
-        let _ = repo;
         if !switch::payload::metered() {
             return Ok(());
         }
-        let limit = switch::payload::scratch_limit();
         let journal = self.quota_usage()?;
+        let limit = super::disk::limit(repo, journal)?;
         let need = super::copy_bound::with_safety(journal.saturating_add(requested));
         ensure!(
             need <= limit,
             "rebase refused this step before writing anything of it: its journal ({journal} bytes), with {requested} \
              bytes for the step and the {}/{} safety factor, could exceed the {limit}-byte scratch limit the journal \
-             lives under; brit rebase --abort restores the original state",
+             lives under by {} bytes; brit rebase --abort restores the original state",
             super::copy_bound::SAFETY.0,
-            super::copy_bound::SAFETY.1
+            super::copy_bound::SAFETY.1,
+            need - limit
         );
         Ok(())
     }
@@ -2748,8 +2748,8 @@ impl Session {
     /// they happen.
     fn admit(&self, repo: &gix::Repository) -> Result<()> {
         use super::copy_bound::{DECISION_IMAGES, STATE_BYTES_PER_OBJECT, with_safety};
-        let limit = switch::payload::scratch_limit();
         let journal = self.quota_usage()?;
+        let limit = super::disk::limit(repo, journal)?;
         let replayed = self
             .state
             .candidates
@@ -2781,13 +2781,19 @@ impl Session {
                 .saturating_add(plan.payloads())
                 .saturating_add(plan.largest_version),
         );
+        let need = with_safety(journal_peak);
         ensure!(
-            with_safety(journal_peak) <= limit,
+            need <= limit,
             "rebase refused before it changed anything: with its exact records known, its journal can reach \
              {journal_peak} bytes, and with the {}/{} safety factor that exceeds the {limit}-byte scratch limit the \
-             journal lives under; the preparation was cancelled and nothing was changed; git rebase is the fallback",
+             journal lives under by {} bytes ({journal} bytes live, {decisions} decisions at {per_decision} bytes \
+             each, {} payload bytes and {} publication staging bytes); the preparation was cancelled and nothing \
+             was changed; git rebase is the fallback",
             super::copy_bound::SAFETY.0,
-            super::copy_bound::SAFETY.1
+            super::copy_bound::SAFETY.1,
+            need - limit,
+            plan.payloads(),
+            plan.largest_version
         );
         Ok(())
     }
@@ -3537,6 +3543,7 @@ impl Session {
             writer.flush()?;
         }
         drop(envelope);
+        check_record_size(source.len())?;
         source.rewind()?;
         let temporary = self.directory.join("state.pending");
         match fs::symlink_metadata(&temporary) {
@@ -3554,7 +3561,10 @@ impl Session {
                 );
                 switch::sync_path(&temporary)?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => switch::private_publish(&temporary, source)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                switch::payload::check_growth(&self.directory, source.len())?;
+                switch::private_publish(&temporary, source)?;
+            }
             Err(error) => return Err(error.into()),
         }
         self.publish_state()
@@ -3700,7 +3710,6 @@ impl Session {
         tip: gix::ObjectId,
         kind: super::transition::Kind,
     ) -> Result<(ParentState, super::transition::Transition)> {
-        use std::io::Read;
         let observed = repo.open_index()?;
         self.state.preservation.validate_observed(repo, &observed)?;
         ensure!(
@@ -3736,7 +3745,7 @@ impl Session {
                 None => switch::State::Absent,
                 Some(entry) => {
                     let _charge = switch::payload::charge(&budget, &self.directory)?;
-                    let (kind, mut source) =
+                    let (kind, source) =
                         repo.objects
                             .find_stream(&entry.id, &budget, &gix::interrupt::IS_INTERRUPTED)?;
                     ensure!(
@@ -3750,10 +3759,7 @@ impl Session {
                                 repo.config_snapshot().try_boolean("core.symlinks")? != Some(false),
                                 "emulated replay symlinks are unsupported"
                             );
-                            let mut bytes = Vec::new();
-                            source.read_to_end(&mut bytes)?;
-                            ensure!(!bytes.is_empty() && !bytes.contains(&0), "invalid replay symlink");
-                            switch::State::Symlink(bytes)
+                            switch::State::Symlink(switch::payload::symlink_target(source)?)
                         }
                         gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE => {
                             let entry_attributes = attributes.at_entry(tracked.path.as_bstr(), None, &repo.objects)?;
@@ -4135,7 +4141,9 @@ impl Session {
                 .workdir()
                 .context("worktree required")?
                 .join(gix::path::from_bstr(change.path.as_bstr())?.as_ref());
-            if switch::snapshot(&live)? == change.after {
+            if switch::path_metadata(&live)?.is_some_and(|m| m.is_dir())
+                && switch::payload::fingerprint(&live)? == change.after
+            {
                 continue;
             }
             let digest = switch::digest(&change.path)?;
@@ -4411,6 +4419,7 @@ fn record_bytes(state: &ParentState) -> Result<Vec<u8>> {
         checksum: switch::digest(&payload)?,
         payload,
     })?;
+    check_record_size(bytes.len() as u64)?;
     Ok(bytes)
 }
 
@@ -4440,15 +4449,19 @@ const RECORD_SLACK: u64 = 16 * 1024;
 /// for one staged path and a continue.
 const CHILD_IMAGES: u64 = 10;
 
-/// Read one journal record, refusing before allocation a file larger than any
-/// record the journal quota lets brit write.
-fn read_record(path: &Path) -> Result<Vec<u8>> {
-    let size = fs::symlink_metadata(path)?.len();
+/// State envelopes are decoded into memory. Their individual allocation bound
+/// stays independent of the total journal size, which may span many payloads.
+fn check_record_size(size: u64) -> Result<()> {
+    const MAX_STATE_RECORD: u64 = 1024 * 1024 * 1024;
     ensure!(
-        size <= gix::utils::stream::SCRATCH_LIMIT,
-        "replay journal record {} is {size} bytes, larger than brit ever writes; inspect it",
-        path.display()
+        size <= MAX_STATE_RECORD,
+        "replay state record is {size} bytes, over its {MAX_STATE_RECORD}-byte bound"
     );
+    Ok(())
+}
+
+fn read_record(path: &Path) -> Result<Vec<u8>> {
+    check_record_size(fs::symlink_metadata(path)?.len()).with_context(|| format!("reading {}", path.display()))?;
     Ok(fs::read(path)?)
 }
 
@@ -4656,10 +4669,9 @@ fn validate_scope_ancestors(root: &Path, path: &[u8], source: &gix::index::State
         ensure!(matches!(part, std::path::Component::Normal(_)), "invalid replay path");
         ancestor.push(part.as_os_str());
         let bytes = gix::path::into_bstr(ancestor.clone())?;
-        let state = switch::snapshot(&root.join(&ancestor))?;
+        let metadata = switch::path_metadata(&root.join(&ancestor))?;
         ensure!(
-            matches!(state, switch::State::Absent | switch::State::Directory { .. })
-                || (matches!(state, switch::State::File { .. }) && source.entry_by_path(bytes.as_bstr()).is_some()),
+            metadata.is_none_or(|m| m.is_dir() || (m.is_file() && source.entry_by_path(bytes.as_bstr()).is_some())),
             "unsafe or untracked replay ancestor"
         );
         ensure!(

@@ -160,9 +160,9 @@ pub(crate) use linux::guard::describe_object_pin_holders;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     Change, Lock, State, acquire_recorded_locks, checkpoint, complete_directory_ledger, creation_mode, digest,
-    merge_ff_only, payload, prepare_directories, private_copy, private_publish, private_write, publish_file_from,
-    publish_metadata_at, shared_guard, snapshot, sync_dir, sync_file, sync_path, validate_local_history,
-    validate_object_boundaries, validate_path, verify_files, verify_locks,
+    merge_ff_only, path_metadata, payload, prepare_directories, private_copy, private_publish, private_write,
+    publish_file_from, publish_metadata_at, shared_guard, snapshot, sync_dir, sync_file, sync_path,
+    validate_local_history, validate_object_boundaries, validate_path, verify_files, verify_locks,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{

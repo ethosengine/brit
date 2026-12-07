@@ -241,7 +241,7 @@ gitoxide-core-async-client = ["gitoxide-core/async-client", "futures-lite"]
 [dependencies]
 anyhow = "1.0.98"
 gitoxide-core = { version = "^0.64.14", path = "gitoxide-core", registry = "elohim" }
-gix = { version = "^0.90.5", path = "gix", registry = "elohim", default-features = false, features = [
+gix = { version = "^0.90.6", path = "gix", registry = "elohim", default-features = false, features = [
     "error-print-location",
     # brit's commit-encoding range (`show`, `log`); gitoxide-core's own manifest stays upstream's.
     "encoding-legacy",

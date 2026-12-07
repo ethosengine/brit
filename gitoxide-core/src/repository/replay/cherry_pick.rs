@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Seek},
+    io::Seek,
     path::Path,
     sync::Arc,
 };
@@ -381,7 +381,7 @@ fn prepare_checkout(
             );
         }
         let after = if let Some((mode, blob_id)) = new {
-            let (kind, mut source) = repo
+            let (kind, source) = repo
                 .objects
                 .find_stream(&blob_id, budget, &gix::interrupt::IS_INTERRUPTED)?;
             ensure!(kind == Kind::Blob, "expected a blob for {name}");
@@ -390,13 +390,7 @@ fn prepare_checkout(
                     repo.config_snapshot().try_boolean("core.symlinks")? != Some(false),
                     "emulated symlinks are unsupported"
                 );
-                let mut bytes = Vec::new();
-                source.read_to_end(&mut bytes)?;
-                ensure!(
-                    !bytes.is_empty() && !bytes.contains(&0),
-                    "invalid symlink target: {name}"
-                );
-                State::Symlink(bytes)
+                State::Symlink(payload::symlink_target(source).with_context(|| format!("symlink target for {name}"))?)
             } else {
                 ensure!(
                     matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE),

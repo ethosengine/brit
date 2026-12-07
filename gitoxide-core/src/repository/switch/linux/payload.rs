@@ -164,18 +164,18 @@ fn usage(root: &Path) -> Result<u64> {
     Ok(size)
 }
 
-/// The quota every journal and retained copy lives under: [`SCRATCH_LIMIT`].
-/// Fault-injection builds alone read `BRIT_TEST_SCRATCH_LIMIT` (bytes), so a test
-/// can reach the quota with a small repository; delivery builds never read it.
-pub(crate) fn scratch_limit() -> u64 {
+/// Other checkout operations retain their fixed scratch quota.
+fn scratch_limit() -> u64 {
     #[cfg(feature = "switch-test-faults")]
-    if let Some(limit) = std::env::var("BRIT_TEST_SCRATCH_LIMIT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-    {
+    if let Some(limit) = test_scratch_limit() {
         return limit;
     }
     SCRATCH_LIMIT
+}
+
+#[cfg(feature = "switch-test-faults")]
+pub(crate) fn test_scratch_limit() -> Option<u64> {
+    std::env::var("BRIT_TEST_SCRATCH_LIMIT").ok()?.parse().ok()
 }
 
 thread_local! {
@@ -217,6 +217,18 @@ pub(crate) fn check_growth(root: &Path, requested: u64) -> Result<()> {
         return Ok(());
     }
     let live = usage(root)?;
+    if let Some(limit) = crate::repository::replay::disk::growth_limit(root, live) {
+        let limit = limit?;
+        let total = live.saturating_add(requested);
+        ensure!(
+            total <= limit,
+            "replay journal at {} holds {live} bytes and needs {requested} more bytes, exceeding the {limit}-byte \
+             journal limit by {} bytes; check available disk space and brit.rebase.maxJournalBytes",
+            root.display(),
+            total - limit
+        );
+        return Ok(());
+    }
     let limit = scratch_limit();
     if live.checked_add(requested).is_none_or(|size| size > limit) {
         let error = anyhow::Error::from(ScratchLimit {
@@ -234,11 +246,11 @@ pub(crate) fn check_growth(root: &Path, requested: u64) -> Result<()> {
     Ok(())
 }
 
-/// Charge `root`'s bytes against `budget`, so the spool beside it and the
-/// journal together stay under the quota. Inside a [`Recovery`] scope nothing
-/// is charged for the journal; each spool still counts its own bytes.
+/// Ordinary switch operations share a fixed limit for journal and spool bytes.
+/// Replay meters durable journal growth separately. Recovery always admits the
+/// existing journal so it can finish even when a forward step would refuse.
 pub(crate) fn charge(budget: &Arc<Budget>, root: &Path) -> Result<Charge> {
-    if !metered() {
+    if !metered() || crate::repository::replay::disk::active() {
         return Ok(budget.charge(0)?);
     }
     Ok(budget.charge(usage(root)?)?)
@@ -352,6 +364,15 @@ pub(crate) fn persist(root: &Path, mut source: Spool, size: u64, hash: &str) -> 
     Ok(())
 }
 
+/// A Linux symlink target, including its terminating NUL, must fit in PATH_MAX.
+pub(crate) fn symlink_target(mut source: Spool) -> Result<Vec<u8>> {
+    ensure!((1..4096).contains(&source.len()), "invalid symlink target length");
+    let mut bytes = vec![0; source.len() as usize];
+    source.read_exact(&mut bytes)?;
+    ensure!(!bytes.contains(&0), "invalid symlink target");
+    Ok(bytes)
+}
+
 /// Observe regular files without retaining their contents. This is also comparable
 /// with the legacy inline image, so old recovery journals keep their semantics.
 pub(crate) fn fingerprint(path: &Path) -> Result<State> {
@@ -419,6 +440,23 @@ pub(super) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlink_targets_fit_the_linux_path_buffer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let budget = Budget::new(temp.path())?;
+        let read = |bytes: &[u8]| {
+            let mut spool = budget.spool()?;
+            spool.write_all(bytes)?;
+            spool.rewind()?;
+            symlink_target(spool)
+        };
+        assert_eq!(read(&[b'x'; 4095])?.len(), 4095);
+        assert!(read(&[b'x'; 4096]).is_err());
+        assert!(read(b"").is_err());
+        assert!(read(b"x\0y").is_err());
+        Ok(())
+    }
 
     #[test]
     fn stored_metadata_publication_preserves_guards_and_rejects_corruption() -> Result<()> {

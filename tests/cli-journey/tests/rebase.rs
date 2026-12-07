@@ -62,6 +62,47 @@ fn refused(root: &Path, args: &[&str]) -> Result<Capture> {
     Ok(result)
 }
 
+#[test]
+fn replay_journal_honors_protected_config_and_ignores_repository_caps() -> Result<()> {
+    let repo = fixture(false)?;
+    let root = repo.path();
+    let config = tempfile::tempdir()?;
+    let global = config.path().join("config");
+    let run = |args: &[&str]| {
+        BritInvocation::new(brit_bin().expect("required public artifact"))
+            .current_dir(root)
+            .args(args.iter().copied())
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .run()
+    };
+    git(root, &["config", "brit.rebase.maxJournalBytes", "2G"])?;
+    fs::write(&global, "[brit \"rebase\"]\nmaxJournalBytes = 1000\n")?;
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let refused = run(&["rebase", "upstream"])?;
+    ensure!(
+        !refused.status.success() && refused.stderr.contains("1000-byte"),
+        "{}",
+        refused.stderr
+    );
+    ensure!(refused.stderr.contains("before-images") && !root.join(".git/brit-rebase").exists());
+    ensure!(git(root, &["rev-parse", "HEAD"])? == head);
+    fs::write(&global, "[brit \"rebase\"]\nmaxJournalBytes = invalid\n")?;
+    let invalid = run(&["rebase", "upstream"])?;
+    ensure!(!invalid.status.success() && invalid.stderr.contains("invalid brit.rebase.maxJournalBytes"));
+    fs::write(&global, "")?;
+    let explicit = run(&["-c", "brit.rebase.maxJournalBytes=1000", "rebase", "upstream"])?;
+    ensure!(
+        !explicit.status.success() && explicit.stderr.contains("1000-byte"),
+        "{}",
+        explicit.stderr
+    );
+    // No trusted cap: a repository cannot self-impose a low limit on an ordinary replay.
+    git(root, &["config", "brit.rebase.maxJournalBytes", "1"])?;
+    let completed = run(&["rebase", "upstream"])?;
+    ensure!(completed.status.success(), "{}", completed.stderr);
+    Ok(())
+}
+
 fn fixture(conflict: bool) -> Result<TestRepo> {
     let repo = TestRepo::new("public-rebase")?;
     // Both raw SHA-1 collision fixtures are legitimate, distinct Git blobs.
@@ -100,6 +141,42 @@ fn preserved(root: &Path) -> Result<()> {
     assert_eq!(git(root, &["show", ":neighbor"])?, b"staged neighbor\n");
     assert_eq!(fs::read(root.join("neighbor"))?, b"unstaged neighbor\n");
     assert_eq!(git(root, &["show", "HEAD:neighbor"])?, b"base neighbor\n");
+    Ok(())
+}
+
+/// Representative daily-driver case: seven small tracked paths in a much larger index.
+#[test]
+fn public_three_small_commits_preserve_an_unrelated_staged_and_unstaged_edit() -> Result<()> {
+    let repo = TestRepo::new("rebase-large-index")?;
+    let root = repo.path();
+    git(root, &["config", "user.name", "Replay test"])?;
+    git(root, &["config", "user.email", "test@example.invalid"])?;
+    fs::create_dir(root.join("tracked"))?;
+    for ordinal in 0..2000 {
+        fs::write(root.join(format!("tracked/{ordinal}")), b"shared content\n")?;
+    }
+    git(root, &["add", "tracked"])?;
+    git(root, &["commit", "-m", "base"])?;
+    git(root, &["switch", "-c", "upstream"])?;
+    repo.commit_file("upstream-file", "upstream edit\n")?;
+    git(root, &["switch", "main"])?;
+    for (step, paths) in [["0", "1", "2"].as_slice(), &["3", "4"], &["5", "6"]]
+        .iter()
+        .enumerate()
+    {
+        for path in *paths {
+            fs::write(root.join("tracked").join(path), format!("step {step}\n"))?;
+        }
+        git(root, &["add", "tracked"])?;
+        git(root, &["commit", "-m", &format!("step {step}")])?;
+    }
+    fs::write(root.join("tracked/7"), "staged\n")?;
+    git(root, &["add", "tracked/7"])?;
+    fs::write(root.join("tracked/7"), "unstaged\n")?;
+    success(root, &["rebase", "upstream"])?;
+    assert_eq!(git(root, &["rev-list", "--count", "upstream..HEAD"])?, b"3\n");
+    assert_eq!(git(root, &["show", ":tracked/7"])?, b"staged\n");
+    assert_eq!(fs::read(root.join("tracked/7"))?, b"unstaged\n");
     Ok(())
 }
 

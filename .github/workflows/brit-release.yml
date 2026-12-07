@@ -211,6 +211,28 @@ jobs:
           isolated="$RUNNER_TEMP/brit-installed-qualification"
           BRIT_BIN="$isolated/install/bin/brit" BRIT_REBASE_RETAINED_BIN="$isolated/bin/brit-rebase-retained" \
             cargo test --locked -p cli-journey --test rebase
+      - name: Qualify installed large offline rebase under 1 GiB RAM
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for shape in loose packed aggregate; do
+            sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
+              --working-directory="$PWD" -p MemoryMax=1G -p MemorySwapMax=0 -p PrivateNetwork=yes \
+              python3 scripts/ci/qualify-large-replay.py "$RUNNER_TEMP/brit-installed-qualification/install/bin/brit" "$shape"
+          done
+      - name: Recover previous-release journals through a real disk-full refusal
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          archive=brit-max-pure-v0.3.21-x86_64-unknown-linux-gnu.tar.gz
+          previous="$RUNNER_TEMP/brit-upgrade"
+          mkdir "$previous" "$previous/fs"
+          curl -fsSL --retry 3 "https://github.com/ethosengine/brit/releases/download/brit-v0.3.21/$archive" -o "$previous/$archive"
+          (cd "$previous" && echo "23ec39a11a16b11b1f7e04e7cd90b930d5f68aaa849a11edfcfc83cfd89bf355  $archive" | sha256sum -c - && tar xzf "$archive")
+          sudo mount -t tmpfs -o "size=128m,uid=$(id -u),gid=$(id -g),mode=700" tmpfs "$previous/fs"
+          trap 'sudo umount "$previous/fs"' EXIT
+          TMPDIR="$previous" bash scripts/ci/qualify-replay-upgrade.sh "$previous/${archive%.tar.gz}/brit" \
+            "$RUNNER_TEMP/brit-installed-qualification/install/bin/brit" "$previous/fs"
       - name: Prove Unix installer interruption and rollback mechanics
         if: runner.os != 'Windows'
         run: |

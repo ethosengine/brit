@@ -9,19 +9,23 @@ use std::{
     },
 };
 
-/// The maximum live temporary content, shared by every stage of one operation.
+/// Default maximum live temporary content, shared by every stage of an operation.
 pub const SCRATCH_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Transfer size, independent of object sizes.
 pub const CHUNK: usize = 64 * 1024;
 
 mod command;
+mod replay_quota;
 pub use command::{CommandOutput, command_output};
+pub use replay_quota::available_bytes;
+use replay_quota::{ReplayQuota, Volume};
 
 /// Scratch accounting for a single operation. Completed destination files are no longer scratch.
 #[derive(Debug)]
 pub struct Budget {
     directory: tempfile::TempDir,
     account: Arc<Account>,
+    replay: Option<Arc<ReplayQuota>>,
 }
 
 #[derive(Debug, Default)]
@@ -74,8 +78,20 @@ impl Budget {
         PROCESS_ACCOUNT.get().map(|account| account.usage())
     }
 
+    /// Run replay with a capacity-based scratch quota on each filesystem it writes.
+    /// Temporary-directory budgets use the repository volume. Explicit destination spools
+    /// stay beside their destination. Pass the created budget to streaming workers.
+    pub fn with_replay_quota<T>(repository: &Path, operation: impl FnOnce() -> T) -> T {
+        ReplayQuota::scope(repository, operation)
+    }
+
     /// Create private scratch on the destination filesystem.
     pub fn new(parent: &Path) -> io::Result<Arc<Self>> {
+        let replay = ReplayQuota::current();
+        let parent = match &replay {
+            Some(replay) if parent == std::env::temp_dir() => replay.repository.as_path(),
+            _ => parent,
+        };
         let mut builder = tempfile::Builder::new();
         builder.prefix(".brit-checkout-");
         #[cfg(unix)]
@@ -85,7 +101,12 @@ impl Budget {
         }
         Ok(Arc::new(Self {
             directory: builder.tempdir_in(parent)?,
-            account: PROCESS_ACCOUNT.get().cloned().unwrap_or_default(),
+            account: replay
+                .as_ref()
+                .map(|r| r.account.clone())
+                .or_else(|| PROCESS_ACCOUNT.get().cloned())
+                .unwrap_or_default(),
+            replay,
         }))
     }
     /// Open an empty, automatically removed spool.
@@ -110,8 +131,12 @@ impl Budget {
         if let Some(permissions) = permissions {
             builder.permissions(permissions);
         }
+        let file = builder.tempfile_in(parent)?;
+        let volume = self.volume(file.path())?;
         Ok(Spool {
-            file: Some(builder.tempfile_in(parent)?),
+            file: Some(file),
+            volume,
+            checked_growth: 0,
             budget: self.clone(),
             len: 0,
             position: 0,
@@ -128,20 +153,41 @@ impl Budget {
     /// Charge already-persisted recovery content while it participates in an operation.
     /// The caller must keep this reservation alive until its next inventory or reclamation.
     pub fn charge(self: &Arc<Self>, bytes: u64) -> io::Result<Charge> {
-        self.reserve(bytes)?;
+        let path = self.directory.path();
+        let volume = self.volume(path)?;
+        self.reserve(bytes, volume.as_deref(), path)?;
         Ok(Charge {
             budget: self.clone(),
             bytes,
+            volume,
         })
     }
-    fn reserve(&self, bytes: u64) -> io::Result<()> {
+    fn volume(&self, path: &Path) -> io::Result<Option<Arc<Volume>>> {
+        self.replay.as_ref().map(|replay| replay.volume(path)).transpose()
+    }
+    fn release(&self, bytes: u64, volume: Option<&Volume>) {
+        self.account.live.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(volume) = volume {
+            volume.release(bytes);
+        }
+    }
+    fn reserve(&self, bytes: u64, volume: Option<&Volume>, path: &Path) -> io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(volume) = volume {
+            volume.reserve(bytes, path)?;
+            let live = self.account.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            self.account.peak.fetch_max(live, Ordering::Relaxed);
+            return Ok(());
+        }
         let mut live = self.account.live.load(Ordering::Relaxed);
         loop {
             let next = live.checked_add(bytes).filter(|n| *n <= SCRATCH_LIMIT).ok_or_else(|| {
                 io::Error::other(ScratchLimit {
                     requested: bytes,
                     live,
-                    path: self.directory.path().to_owned(),
+                    path: path.to_owned(),
                 })
             })?;
             match self
@@ -168,10 +214,11 @@ impl Account {
 pub struct Charge {
     budget: Arc<Budget>,
     bytes: u64,
+    volume: Option<Arc<Volume>>,
 }
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.budget.account.live.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.release(self.bytes, self.volume.as_deref());
     }
 }
 /// A scratch quota refusal, distinct from allocator failure and filesystem errors.
@@ -222,6 +269,8 @@ impl AsRef<[u8]> for Mapped {
 pub struct Spool {
     file: Option<tempfile::NamedTempFile>,
     budget: Arc<Budget>,
+    volume: Option<Arc<Volume>>,
+    checked_growth: u64,
     len: u64,
     position: u64,
 }
@@ -274,7 +323,7 @@ impl Spool {
             .expect("spool owns its file")
             .as_file()
             .set_len(len)?;
-        self.budget.account.live.fetch_sub(self.len - len, Ordering::Relaxed);
+        self.budget.release(self.len - len, self.volume.as_deref());
         self.len = len;
         Ok(())
     }
@@ -315,7 +364,7 @@ impl Drop for Spool {
         if self.file.take().is_some_and(|file| file.close().is_err()) {
             return;
         }
-        self.budget.account.live.fetch_sub(self.len, Ordering::Relaxed);
+        self.budget.release(self.len, self.volume.as_deref());
     }
 }
 impl Read for Spool {
@@ -341,8 +390,14 @@ impl Write for Spool {
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| io::Error::other("scratch size overflow"))?;
         let growth = end.saturating_sub(self.len);
-        self.budget.reserve(growth)?;
-        let result = self.file.as_mut().expect("spool owns its file").write(bytes);
+        let file = self.file.as_mut().expect("spool owns its file");
+        if let Some(volume) = &self.volume
+            && growth > self.checked_growth
+        {
+            self.checked_growth = volume.check_space(file.path(), growth)?;
+        }
+        self.budget.reserve(growth, self.volume.as_deref(), file.path())?;
+        let result = file.write(bytes);
         let written = result.as_ref().copied().unwrap_or(0) as u64;
         self.position += written;
         let actual = if written == 0 {
@@ -351,7 +406,8 @@ impl Write for Spool {
             self.position.saturating_sub(self.len)
         };
         self.len += actual;
-        self.budget.account.live.fetch_sub(growth - actual, Ordering::Relaxed);
+        self.checked_growth = self.checked_growth.saturating_sub(actual);
+        self.budget.release(growth - actual, self.volume.as_deref());
         result
     }
     fn flush(&mut self) -> io::Result<()> {
