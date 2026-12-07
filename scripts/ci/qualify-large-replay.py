@@ -87,8 +87,19 @@ def qualify(binary, case, work, group):
         raise RuntimeError("replay tree or live checkout differs from Git")
     if case == "aggregate" and peak <= GIB:
         raise RuntimeError(f"aggregate fixture did not exercise a >1 GiB live journal: {peak}")
+    retained = root / ".git/brit-rebase-retained"
+    # Count unique file identities because multiple v2 entries can designate
+    # identical bytes. st_blocks also reflects the allocated space on Linux.
+    payloads = [p.stat() for p in retained.glob("*/*/[0-9]*")]
+    physical = {(f.st_dev, f.st_ino): f for f in payloads}
+    unique = sum(f.st_size for f in physical.values())
+    logical = sum(f.st_size for f in payloads)
+    if not payloads or unique < parts * length or unique > parts * length + 16 * MIB:
+        raise RuntimeError(f"retained archive has {unique} unique bytes for {parts * length} bytes of content")
     print(json.dumps(dict(case=case, fixtureBytes=parts*length, tree=expected,
-                          sampledJournalPeak=peak, atJournalPeak=breakdown, sampledGitDirSpoolPeak=scratch_peak,
+                          sampledJournalPeak=peak, atJournalPeak=breakdown,
+                          retainedLogicalBytes=logical, retainedUniqueBytes=unique,
+                          retainedAllocatedBytes=sum(f.st_blocks * 512 for f in physical.values()), sampledGitDirSpoolPeak=scratch_peak,
                           cgroupMemoryPeak=int((group / "memory.peak").read_text()))), flush=True)
 
 
