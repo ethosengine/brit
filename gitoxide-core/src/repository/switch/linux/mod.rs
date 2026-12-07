@@ -577,19 +577,26 @@ pub fn status(repo: &gix::Repository, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn snapshot(path: &Path) -> Result<State> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+/// Observe a path's own type without reading its payload or following a symlink.
+pub(crate) fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
         Err(err)
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(State::Absent);
+            Ok(None)
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn snapshot(path: &Path) -> Result<State> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(metadata) = path_metadata(path)? else {
+        return Ok(State::Absent);
     };
     if metadata.file_type().is_symlink() {
         return Ok(State::Symlink(raw(&fs::read_link(path)?)?));
@@ -1592,7 +1599,7 @@ pub(crate) fn complete_directory_ledger(
             let needs_directory = destination_paths
                 .iter()
                 .any(|other| other.starts_with(&relative) && other.get(relative.len()) == Some(&b'/'));
-            let before = snapshot(&root.join(&ancestor))?;
+            let before = payload::fingerprint(&root.join(&ancestor))?;
             let replaced_ancestor = destination_paths
                 .iter()
                 .any(|other| relative.starts_with(other) && relative.get(other.len()) == Some(&b'/'));
@@ -1646,7 +1653,7 @@ pub(crate) fn complete_directory_ledger(
             if ancestor.join(".git").exists() {
                 bail!("affected nested repository {}", ancestor.display());
             }
-            if matches!(snapshot(&ancestor)?, State::Symlink(_)) && ancestor != root.join(&relative) {
+            if ancestor != root.join(&relative) && path_metadata(&ancestor)?.is_some_and(|m| m.is_symlink()) {
                 bail!("symlink ancestor {}", ancestor.display());
             }
         }

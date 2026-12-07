@@ -60,14 +60,6 @@ pub fn run(repo: gix::Repository, action: Action, out: &mut dyn Write, err: &mut
 /// Run a cherry-pick, using the one-shot path for the original single-commit form.
 #[cfg(target_os = "linux")]
 pub fn run_cherry_pick(repo: gix::Repository, action: Action, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    use gix::bstr::ByteSlice;
-    if let Action::StartPick(revisions) = &action
-        && let [revision] = revisions.as_slice()
-        && !revision.contains_str("..")
-    {
-        let _guard = crate::repository::switch::worktree_writer_guard(&repo)?;
-        return super::cherry_pick(&repo, revision.as_bstr());
-    }
     run_action(repo, action, out, err, "cherry-pick")
 }
 
@@ -125,10 +117,28 @@ fn run_action(
     err: &mut dyn Write,
     command: &str,
 ) -> Result<()> {
+    repo.make_paths_absolute()?;
+    super::disk::with_policy(repo, |repo| run_with_policy(repo, action, out, err, command))
+}
+
+#[cfg(target_os = "linux")]
+fn run_with_policy(
+    repo: gix::Repository,
+    action: Action,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    command: &str,
+) -> Result<()> {
     use super::Session;
     use anyhow::{Context, ensure};
     use gix::bstr::ByteSlice;
-    repo.make_paths_absolute()?;
+    if let Action::StartPick(revisions) = &action
+        && let [revision] = revisions.as_slice()
+        && !revision.contains_str("..")
+    {
+        let _guard = crate::repository::switch::worktree_writer_guard(&repo)?;
+        return super::cherry_pick(&repo, revision.as_bstr());
+    }
     let active = repo.git_dir().join("brit-rebase").try_exists()?;
     if let Action::StartPick(revisions) = action {
         let mut session = Session::prepare_pick(&repo, &revisions)?;

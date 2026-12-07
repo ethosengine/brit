@@ -311,6 +311,8 @@ fn head_commit_id(repo: &gix::Repository) -> Result<gix::ObjectId> {
 }
 
 mod copy_bound;
+#[cfg(target_os = "linux")]
+pub(crate) mod disk;
 
 #[cfg(all(target_os = "linux", feature = "switch-test-faults"))]
 mod cancellation;

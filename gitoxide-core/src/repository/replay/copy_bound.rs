@@ -24,9 +24,8 @@
 //!    or spooled: the journal's estimated peak, scaled by [`SAFETY`], must fit. It
 //!    measures only the range: the custody of the replayed chain above the floor
 //!    (object headers, never blob contents) and the trees of the commits it
-//!    replays. A repository that cannot fit is refused in about a second, saying
-//!    plainly that Brit's rebase is not yet available at that size and that `git
-//!    rebase` is the fallback.
+//!    replays. A refusal names the estimated records and payloads, the effective
+//!    journal capacity, and the extra space required.
 //! 2. Admission, once preparation knows its exact records (`Session::admit`),
 //!    projects the journal's peak from the real journal, refuses unless it fits
 //!    with the safety factor to spare, and cancels the preparation, so nothing is
@@ -90,7 +89,7 @@ pub(super) const SAFETY: (u64, u64) = (5, 4);
 
 /// `bytes` scaled by [`SAFETY`].
 pub(super) fn with_safety(bytes: u64) -> u64 {
-    bytes.saturating_mul(SAFETY.0) / SAFETY.1
+    u64::try_from(u128::from(bytes) * u128::from(SAFETY.0) / u128::from(SAFETY.1)).unwrap_or(u64::MAX)
 }
 
 /// The journal a rebase would need, as far as the preflight measured it.
@@ -121,21 +120,14 @@ impl Bound {
         1 + DECISION_IMAGES * self.decisions()
     }
 
-    /// The journal's peak, scaled by [`SAFETY`].
-    fn journal(&self) -> u64 {
+    /// The retained decision records, index snapshots and HEAD log images.
+    fn record_bytes(&self) -> u64 {
         let objects = self.objects.saturating_add(self.plan.new_objects);
-        with_safety(
-            objects
-                .saturating_mul(STATE_BYTES_PER_OBJECT.saturating_mul(self.images()))
-                .saturating_add(STATE_FIXED_BYTES.saturating_mul(self.images()))
-                .saturating_add(self.index_bytes.saturating_mul(self.decisions() + 2))
-                .saturating_add(self.log_bytes.saturating_mul(self.decisions()))
-                .saturating_add(self.plan.kept)
-                .saturating_add(self.staged_bytes)
-                .saturating_add(self.dirty_bytes)
-                .saturating_add(self.plan.payloads())
-                .saturating_add(self.plan.largest_version),
-        )
+        objects
+            .saturating_mul(STATE_BYTES_PER_OBJECT.saturating_mul(self.images()))
+            .saturating_add(STATE_FIXED_BYTES.saturating_mul(self.images()))
+            .saturating_add(self.index_bytes.saturating_mul(self.decisions() + 2))
+            .saturating_add(self.log_bytes.saturating_mul(self.decisions()))
     }
 }
 
@@ -190,21 +182,36 @@ pub(super) fn preflight(
             )
         }
     })?;
-    let cause = if limit == gix::utils::stream::SCRATCH_LIMIT {
-        "brit rebase is not available on repositories of this size yet"
-    } else {
-        "the scratch limit configured for testing is too small for this rebase"
-    };
-    let journal = bound.journal();
+    let records = bound.record_bytes();
+    let before = bound
+        .plan
+        .kept
+        .saturating_add(bound.staged_bytes)
+        .saturating_add(bound.dirty_bytes);
+    let payloads = bound.plan.payloads();
+    let staging = bound.plan.largest_version;
+    let journal = with_safety(
+        records
+            .saturating_add(before)
+            .saturating_add(payloads)
+            .saturating_add(staging),
+    );
     if journal > limit {
+        #[cfg(target_os = "linux")]
+        let cause = super::disk::refusal_cause(limit);
+        #[cfg(not(target_os = "linux"))]
+        let cause = "the selected journal limit is too small for this rebase";
         anyhow::bail!(
             "rebase refused before it started: {cause}; its journal can need up to {journal} bytes with the {}/{} \
-             safety factor ({} objects above the merge base, replaying {} commits), over the {limit}-byte scratch \
-             limit the journal lives under; nothing was changed; git rebase is the fallback",
+             safety factor ({} objects above the merge base, replaying {} commits; {records} bytes of records, \
+             {before} of before-images, {payloads} of replay payloads, {staging} of publication staging), \
+             over the {limit}-byte scratch limit for the durable journal by {} bytes; nothing was changed; \
+             git rebase is the fallback",
             SAFETY.0,
             SAFETY.1,
             bound.objects,
             bound.replayed,
+            journal - limit
         );
     }
     Ok(())

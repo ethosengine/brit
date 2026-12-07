@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-utils"
-version = "0.5.6"
+version = "0.5.7"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "Utilities shared by the gitoxide crates"
@@ -75,7 +75,7 @@ gix-utils = { path = ".", features = ["bstr" ]}
 criterion = "0.8.2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", optional = true, features = ["process"] }
+rustix = { version = "1", optional = true, features = ["fs", "process"] }
 
 [[test]]
 name = "pipe"

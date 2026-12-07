@@ -135,11 +135,21 @@ already published commit: explicit continuation acknowledges that uncertainty
 without rerunning the hook. Known-not-started post-authoring notifications remain
 queued durably and run once. Status distinguishes these cases from a clean stop.
 
-The rebase journal lives under a 1 GiB scratch limit, and the limit decides only
-whether work starts or continues. A rebase is admitted only when its journal fits
-with a 5/4 safety factor: a cheap estimate refuses far-too-large repositories
-before any object is read, and the exact records are checked once preparation
-finishes (a refusal there cancels the preparation, so nothing is left behind).
+Brit sizes the durable journal against space available to the current user on
+the journal's filesystem. To set a smaller ceiling, put the following in your
+user Git configuration (the example allows 8 GiB):
+
+```ini
+[brit "rebase"]
+    maxJournalBytes = 8589934592
+```
+
+A repository-local setting cannot raise or lower this ceiling. Brit estimates the
+journal before preparation, recalculates it from the prepared records, and checks
+space before forward writes. The 5/4 safety margin applies to the estimated
+peak. The estimate includes provision for a conflict resolution and temporary
+publication, so the reported reservation can exceed the journal actually on disk.
+Replay spools are charged separately on their destination filesystem.
 Admission allows for one stop and a resolution as large as the largest replayed
 step. Every later forward step (`--continue`, `--stage`, `--skip`, an edit) is
 reserved for before it writes anything; a refused step names `--abort`. The limit
@@ -155,9 +165,7 @@ strands. Three cases are known, each measured at a lowered limit:
   stop. Accepting an amend archives into the journal a receipt for every object of
   the stop's whole tree, so one edit-and-amend costs about the size of the tree's
   files, not of the edited file, and `--continue` after an amend of unchanged size
-  can be refused. Scaled to the real limit that is an edited file of roughly 138
-  to 166 MB in a tree holding little else; a repository whose tree approaches the
-  limit cannot edit-and-amend under Brit at all.
+  can be refused if the filesystem or configured ceiling cannot hold it.
 - A conflict under `merge.conflictStyle` `diff3` or `zdiff3`. The conflicted file
   also holds the base version, which the estimate does not count. Where the base
   is much larger than both sides, the rebase is refused when the conflict is found
@@ -255,10 +263,12 @@ retained-copy manifest cut short) is discarded or written again by the next
 command; `--status` says so. A preparation killed before it recorded anything has
 nothing to continue: `--abort` removes it.
 
-A rebase is refused in about a second, before anything is written, only when its
-journal could not fit the limit: when the files it changes, kept several times in
-the journal, or a very long replay approach 1 GiB. The size of the history no
-longer matters. Use `git rebase` there.
+If a forward step runs short of space, check the filesystem named by the
+diagnostic and any user-configured journal ceiling. Free sufficient space
+before retrying. Once the journal exists, inspect it with `brit rebase --status`.
+A clean replay of a large regular file and a three-way textual merge with
+overlapping edits exercise different memory paths. The Linux large-file release
+probe covers a clean replay against unrelated upstream edits.
 
 Gitlinks (submodules) the rebase leaves unchanged are index-only: their ids are
 never looked up as local objects and their directories, absent, empty or checked
