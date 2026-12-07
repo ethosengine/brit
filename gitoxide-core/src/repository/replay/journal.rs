@@ -4455,7 +4455,7 @@ fn check_record_size(size: u64) -> Result<()> {
     const MAX_STATE_RECORD: u64 = 1024 * 1024 * 1024;
     ensure!(
         size <= MAX_STATE_RECORD,
-        "replay state record is {size} bytes, over its {MAX_STATE_RECORD}-byte bound"
+        "replay state record of {size} bytes is larger than brit ever writes ({MAX_STATE_RECORD}-byte bound)"
     );
     Ok(())
 }
