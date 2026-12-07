@@ -217,7 +217,7 @@ jobs:
           set -euo pipefail
           for shape in loose packed aggregate; do
             sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
-              --working-directory="$PWD" -p MemoryMax=1G -p MemorySwapMax=0 -p PrivateNetwork=yes \
+              --working-directory="$PWD" --setenv=TMPDIR="$RUNNER_TEMP" -p MemoryMax=1G -p MemorySwapMax=0 -p PrivateNetwork=yes \
               python3 scripts/ci/qualify-large-replay.py "$RUNNER_TEMP/brit-installed-qualification/install/bin/brit" "$shape"
           done
       - name: Recover previous-release journals through a real disk-full refusal

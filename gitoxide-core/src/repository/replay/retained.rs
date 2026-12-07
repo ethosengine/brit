@@ -144,7 +144,50 @@ fn validate_content(kind: &Kind, source: &impl Content, hash: gix::hash::Kind) -
     Ok(())
 }
 
-fn persist_content(path: &Path, owner: u32, source: &impl Content, entry: &Entry, complete: bool) -> Result<()> {
+/// Share an inode only inside this copy, after an exact comparison. Link the
+/// opened file descriptor so a replacement of its name cannot redirect the link.
+fn link_identical(candidate: Option<&Path>, path: &Path, source: &impl Content, owner: u32) -> Result<bool> {
+    use rustix::fs::{AtFlags, CWD, linkat};
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+    let Some(candidate) = candidate else { return Ok(false) };
+    let candidate = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(candidate)?;
+    let metadata = candidate.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.uid() == owner && metadata.mode() & 0o077 == 0,
+        "unsafe retained-copy link candidate"
+    );
+    if !gix::utils::stream::equal(&candidate, source.reader()?, &gix::interrupt::IS_INTERRUPTED)? {
+        return Ok(false);
+    }
+    let descriptor = format!("/proc/self/fd/{}", candidate.as_raw_fd());
+    match linkat(CWD, descriptor.as_str(), CWD, path, AtFlags::SYMLINK_FOLLOW) {
+        Ok(()) => Ok(true),
+        // The caller can still create a private copy if procfs is unavailable,
+        // the filesystem lacks hard links or the inode has too many links.
+        Err(
+            rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::PERM
+            | rustix::io::Errno::MLINK
+            | rustix::io::Errno::NOENT
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::NOTDIR,
+        ) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn persist_content(
+    path: &Path,
+    owner: u32,
+    source: &impl Content,
+    entry: &Entry,
+    complete: bool,
+    candidate: Option<&Path>,
+) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let present = match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -166,7 +209,7 @@ fn persist_content(path: &Path, owner: u32, source: &impl Content, entry: &Entry
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
-    if !present {
+    if !present && !link_identical(candidate, path, source, owner)? {
         let mut reader = source.reader()?;
         switch::private_copy(path, &mut reader.by_ref().take(entry.size))?;
         let mut extra = [0];
@@ -588,14 +631,20 @@ pub(crate) fn capture_copy<D: Content>(
     let scratch = fs::canonicalize(repo.git_dir())?;
     persist_exact(&leaf.join("manifest.json"), owner, &bytes, &scratch)?;
     switch::checkpoint("replay-retained-manifest")?;
+    let mut candidates = std::collections::BTreeMap::new();
     for (ordinal, member) in members.iter().enumerate() {
+        let entry = &manifest.entries[ordinal];
+        let key = (entry.size, entry.checksum.as_str());
+        let path = leaf.join(payload_name(ordinal));
         persist_content(
-            &leaf.join(payload_name(ordinal)),
+            &path,
             owner,
             &member.data,
-            &manifest.entries[ordinal],
+            entry,
             complete,
+            candidates.get(&key).map(PathBuf::as_path),
         )?;
+        candidates.entry(key).or_insert(path);
         switch::checkpoint("replay-retained-member")?;
     }
     persist_exact(&leaf.join("COPY_COMPLETE"), owner, marker.as_bytes(), &scratch)?;
@@ -870,6 +919,61 @@ mod tests {
         assert_eq!(fs::read(leaf.join(payload_name(0)))?, b"old");
         assert!(!leaf.join("COPY_COMPLETE").exists());
         assert!(inspect(&leaf).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_payloads_use_one_allocation_per_copy_and_recover_missing_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = gix::init(temp.path())?;
+        let original = temp.path().join("original");
+        let bytes = vec![0x35; 1 << 20];
+        fs::write(&original, &bytes)?;
+        let members = (0..5)
+            .map(|ordinal| Member {
+                area: Area::Worktree,
+                path: format!("file-{ordinal}").into_bytes(),
+                stage: None,
+                kind: Kind::File,
+                mode: 0o600,
+                data: Source::File(original.clone()),
+            })
+            .collect::<Vec<_>>();
+        let id = gix::hash::Kind::Sha1.null();
+        let nonce = "b".repeat(40);
+        let keep = |seq| capture(&repo, &nonce, seq, id, id, id, &members);
+        let first = keep(1)?;
+        let first_member = first.path.join(payload_name(0));
+        let first_meta = fs::metadata(&first_member)?;
+        assert_ne!(first_meta.ino(), fs::metadata(&original)?.ino());
+        assert!(first_meta.blocks() > 0);
+        let allocated = (0..members.len())
+            .map(|i| {
+                let m = fs::metadata(first.path.join(payload_name(i)))?;
+                Ok(((m.dev(), m.ino()), m.blocks() * 512))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        assert_eq!(allocated.len(), 1);
+        assert_eq!(allocated.values().sum::<u64>(), first_meta.blocks() * 512);
+        assert!(allocated.values().sum::<u64>() < bytes.len() as u64 * members.len() as u64);
+        assert_ne!(
+            first_meta.ino(),
+            fs::metadata(keep(2)?.path.join(payload_name(0)))?.ino()
+        );
+
+        // A kill after one member and before completion resumes the same copy.
+        fs::remove_file(first.path.join("COPY_COMPLETE"))?;
+        fs::remove_file(first.path.join(payload_name(1)))?;
+        assert_eq!(keep(1)?.digest, first.digest);
+        assert_eq!(fs::metadata(first.path.join(payload_name(1)))?.ino(), first_meta.ino());
+        assert!(!link_identical(
+            Some(&first_member),
+            &first.path.join("unpublished"),
+            &vec![0x36; bytes.len()],
+            first_meta.uid()
+        )?);
+        fs::write(&original, b"changed after capture")?;
+        assert_eq!(inspect(&first.path)?.payload(1)?, bytes);
         Ok(())
     }
 

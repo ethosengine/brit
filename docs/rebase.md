@@ -218,7 +218,11 @@ or copied.
   manifest is version 2, which records the floor. The release proof that lets
   cleanup drop the `refs/brit-rebase-retain/` refs reads only the copy: it stops at
   floor commits, and takes a tree entry equal to its parent's same-path entry as
-  inherited. The copy, and the proof's cost, scale with what the rebase introduced.
+  inherited. The copy, and the proof's cost, scale with what the rebase introduced. Within each new retained
+  copy, entries with identical verified bytes can share one inode. The manifest
+  still describes each role separately. If the filesystem cannot create hard
+  links, Brit writes separate files. Retained data stays independent of the live
+  checkout, the journal and other retained copies.
 - **The worktree witness** that guards a rebase against foreign changes covers the
   touched paths' surroundings only: the files and links on their ancestors and
   beneath any touched directory. A conflict or edit stop watches every tracked path
