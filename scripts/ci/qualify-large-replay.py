@@ -104,5 +104,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="brit-large-replay-") as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
-        os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        # Exercise the packaged binary without discovering developer launchers or
+        # bootstrapping auxiliary tools through the host user's PATH.
+        os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home), PATH=os.defpath,
+                          GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         qualify(args.binary.resolve(), args.case, Path(tmp), group)
