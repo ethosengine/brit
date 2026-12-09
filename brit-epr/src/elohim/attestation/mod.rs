@@ -6,6 +6,8 @@ pub mod build;
 pub mod covenant;
 /// Deploy attestation — records an agent confirming an artifact is live.
 pub mod deploy;
+/// Derivation notes — a signed carrier for one `DerivationRecord` body, verified over its exact bytes.
+pub mod derivation;
 /// Versioned notes: the frozen legacy format (epoch 1) and the envelope format (epoch 2).
 pub mod note;
 /// Validation attestation — records a named check applied to an artifact.
