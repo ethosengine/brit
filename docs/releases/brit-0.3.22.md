@@ -11,5 +11,7 @@ Draft notes for the next release; the release commit settles the wording and the
   `--mirror` or a `+refspec`, each of which forces. A bare lease is unchanged and, as in Git,
   still replaces a non-fast-forward.
 - **Derivation notes (`brit-build-ref derivation put|show`).** brit signs a `DerivationRecord`
-  body over its exact bytes and carries it unchanged; it never decodes the body. The reader
+  body over its exact bytes and carries it unchanged; it never decodes the body. Notes append
+  to one fast-forward-only ref per device, `refs/notes/brit/devices/<did>/derivation`, under
+  `<derivation key CID>/<note CID>`, so records never overwrite one another. The reader
   that admits a record checks its signer against `computedBy`.

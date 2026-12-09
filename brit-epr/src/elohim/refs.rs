@@ -43,8 +43,9 @@ const BUILD_PREFIX: &str = "refs/notes/brit/build/";
 const DEPLOY_PREFIX: &str = "refs/notes/brit/deploy/";
 const VALIDATE_PREFIX: &str = "refs/notes/brit/validate/";
 const COVENANT_PREFIX: &str = "refs/notes/brit/covenant/";
-/// One blob ref per derivation note, named by the note's CID: append-only, never replaced.
-const DERIVATION_PREFIX: &str = "refs/notes/brit/derivation/";
+/// One derivation ref per device: `refs/notes/brit/devices/<encoded did>/derivation`, a commit
+/// chain whose tree holds `<derivation key CID>/<note CID>`. Appends are fast-forward only.
+const DEVICES_PREFIX: &str = "refs/notes/brit/devices/";
 
 /// Where a notes write builds its new notes commit before publishing it. git builds notes commits
 /// only on refs under `refs/notes/`, so the private ref lives here — outside `refs/notes/brit/`,
@@ -438,6 +439,17 @@ fn read_deploy(bytes: &[u8], step_name: &str, env: &str) -> Admission<DeployNote
 fn read_validation(bytes: &[u8], check_name: &str) -> Admission<ValidationNote> {
     read_verified(bytes, |n: &ValidationBody| {
         bound("checkName", &n.check_name, check_name)
+    })
+}
+
+/// A tree path segment for the derivation ref: a CID's base32 or base58 text, nothing else.
+fn derivation_segment(ref_name: &str, what: &str, segment: &str) -> Result<(), RefError> {
+    if !segment.is_empty() && segment.len() <= 128 && segment.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Ok(());
+    }
+    Err(RefError::WouldNotVerify {
+        ref_name: ref_name.to_string(),
+        reason: format!("not a {what}: {segment:?}"),
     })
 }
 
@@ -1018,34 +1030,224 @@ impl BritRefManager {
         Ok(scan)
     }
 
-    /// Store a signed derivation note at `refs/notes/brit/derivation/<cid>` and return the CID.
-    /// The note is written once: the same note again is a no-op, and nothing ever replaces a
-    /// stored one. The body is carried as given and never decoded here (D7).
-    pub fn put_derivation_note(&self, note: &DerivationNote) -> Result<String, RefError> {
+    /// The device's derivation ref. The DID is a locator only: a reader trusts the note's signing
+    /// key checked against `computedBy`, never the name of the ref it was found under.
+    pub fn derivation_ref(device: &str) -> Result<String, RefError> {
+        let well_formed = device
+            .strip_prefix("did:")
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(method, id)| {
+                !method.is_empty()
+                    && method.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b".:%-_".contains(&b))
+            });
+        if !well_formed {
+            return Err(RefError::WouldNotVerify {
+                ref_name: DEVICES_PREFIX.to_string(),
+                reason: format!("not a device DID: {device:?}"),
+            });
+        }
+        Ok(format!("{DEVICES_PREFIX}{}/derivation", Self::encode_segment(device)))
+    }
+
+    /// Append a signed derivation note under `key` (the derivation key's CID, which the caller
+    /// computes: brit never decodes the body) in `device`'s derivation ref, and return the note's
+    /// CID. Entries are named by their own CID, so records side by side never overwrite one another
+    /// and appending the same note again changes nothing. The ref only moves forward.
+    pub fn put_derivation_note(&self, device: &str, key: &str, note: &DerivationNote) -> Result<String, RefError> {
+        let ref_name = Self::derivation_ref(device)?;
+        derivation_segment(&ref_name, "derivation key", key)?;
         let cid = note
             .compute_cid()
             .map_err(|e| RefError::WouldNotVerify {
-                ref_name: DERIVATION_PREFIX.to_string(),
+                ref_name: ref_name.clone(),
                 reason: format!("derivation note does not encode: {e}"),
             })?
             .to_string();
-        let ref_name = format!("{DERIVATION_PREFIX}{}", Self::encode_segment(&cid));
         let bytes = serde_ipld_dagcbor::to_vec(note).map_err(|e| RefError::WouldNotVerify {
             ref_name: ref_name.clone(),
             reason: format!("derivation note does not encode: {e}"),
         })?;
-        let read = |b: &[u8]| read_derivation(b, &cid).verified_or_reason();
-        admissible(&ref_name, note, read(&bytes))?;
-        let observed = self.ref_oid(&ref_name)?;
-        self.write_ref_blob(&ref_name, &bytes, observed, Prior::Absent, read, note)?;
-        Ok(cid)
+        admissible(&ref_name, note, read_derivation(&bytes, &cid).verified_or_reason())?;
+        let blob = self.hash_object(&bytes)?;
+        let path = format!("{key}/{cid}");
+        let zero = self.zero_oid()?;
+        let mut attempts = 0;
+        loop {
+            let tip = self.ref_oid(&ref_name)?;
+            if let Some(tip) = &tip {
+                match self.tree_entry(tip, &path)? {
+                    Some(existing) if existing == blob => return Ok(cid),
+                    Some(_) => return Err(RefError::Exists(format!("{ref_name}:{path}"))),
+                    None => {}
+                }
+            }
+            if attempts == MAX_ATTEMPTS {
+                return Err(RefError::Concurrent {
+                    ref_name,
+                    expected: tip.clone().unwrap_or_else(|| zero.clone()),
+                    observed: tip.unwrap_or(zero),
+                    attempts,
+                });
+            }
+            attempts += 1;
+            let commit = self.derivation_commit(tip.as_deref(), key, &cid, &blob)?;
+            self.publishing(&ref_name, attempts);
+            if self
+                .update_ref(&ref_name, &commit, tip.as_deref().unwrap_or(&zero))?
+                .is_ok()
+            {
+                return match self.get_derivation_note(device, key, &cid)? {
+                    Lookup::Verified(back) if back == *note => Ok(cid),
+                    _ => Err(RefError::WouldNotVerify {
+                        ref_name,
+                        reason: format!("{path} does not read back as the note written"),
+                    }),
+                };
+            }
+        }
     }
 
-    /// The derivation note stored under `cid`, verified: its stored bytes are canonical, they
-    /// hash to the CID the ref names, and its signature holds over the body as stored.
-    pub fn get_derivation_note(&self, cid: &str) -> Result<Lookup<DerivationNote>, RefError> {
-        let ref_name = format!("{DERIVATION_PREFIX}{}", Self::encode_segment(cid));
-        self.read_blob_ref(&ref_name, |b| read_derivation(b, cid))
+    /// The note `cid` under derivation key `key` in `device`'s ref, verified: its stored bytes are
+    /// canonical, they hash to the CID the entry names, and its signature holds over the body as
+    /// stored.
+    pub fn get_derivation_note(&self, device: &str, key: &str, cid: &str) -> Result<Lookup<DerivationNote>, RefError> {
+        let ref_name = Self::derivation_ref(device)?;
+        derivation_segment(&ref_name, "derivation key", key)?;
+        derivation_segment(&ref_name, "note CID", cid)?;
+        let Some(tip) = self.ref_oid(&ref_name)? else {
+            return Ok(Lookup::Absent);
+        };
+        let at = format!("{ref_name}:{key}/{cid}");
+        let Some(oid) = self.tree_entry(&tip, &format!("{key}/{cid}"))? else {
+            return Ok(Lookup::Absent);
+        };
+        Ok(match self.cat_blobs(vec![oid])?.remove(0) {
+            Ok(bytes) => read_derivation(&bytes, cid).into_lookup(at),
+            Err(reason) => Lookup::Unverifiable { at, reason },
+        })
+    }
+
+    /// Every note under derivation key `key` in `device`'s ref, each verified as
+    /// [`Self::get_derivation_note`] verifies it.
+    pub fn list_derivation_notes(&self, device: &str, key: &str) -> Result<Scan<DerivationNote>, RefError> {
+        let ref_name = Self::derivation_ref(device)?;
+        derivation_segment(&ref_name, "derivation key", key)?;
+        let mut scan = Scan::default();
+        let Some(tip) = self.ref_oid(&ref_name)? else {
+            return Ok(scan);
+        };
+        let listing = self
+            .git_text(&["ls-tree", "-z", &format!("{tip}:{key}")])
+            .unwrap_or_default();
+        for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+            let Some((meta, cid)) = entry.split_once('\t') else {
+                continue;
+            };
+            let Some(oid) = meta.split(' ').nth(2) else { continue };
+            let at = format!("{ref_name}:{key}/{cid}");
+            match self.cat_blobs(vec![oid.to_string()])?.remove(0) {
+                Ok(bytes) => match read_derivation(&bytes, cid) {
+                    Admission::Verified(note) => scan.verified.push((at, note)),
+                    Admission::Held { reason } => scan.held.push((at, reason)),
+                    Admission::Invalid { reason } => scan.unverifiable.push((at, reason)),
+                    Admission::MisplacedAttestation { reason } => scan.misplaced.push((at, reason)),
+                },
+                Err(reason) => scan.unverifiable.push((at, reason)),
+            }
+        }
+        Ok(scan)
+    }
+
+    /// The blob at `path` in commit `tip`'s tree, or `None` when the tree has no such entry.
+    fn tree_entry(&self, tip: &str, path: &str) -> Result<Option<String>, RefError> {
+        let listing = self.git_text(&["ls-tree", "-z", tip, "--", path])?;
+        Ok(listing
+            .split('\0')
+            .filter_map(|e| e.split_once('\t'))
+            .find(|(_, name)| *name == path)
+            .and_then(|(meta, _)| meta.split(' ').nth(2))
+            .map(str::to_string))
+    }
+
+    /// A commit on top of `tip` (or a root commit) whose tree adds `<key>/<cid>` as `blob`.
+    fn derivation_commit(&self, tip: Option<&str>, key: &str, cid: &str, blob: &str) -> Result<String, RefError> {
+        let entries = |tree: Option<String>| -> Result<Vec<String>, RefError> {
+            Ok(match tree {
+                Some(spec) => self
+                    .git_text(&["ls-tree", "-z", &spec])
+                    .unwrap_or_default()
+                    .split('\0')
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                None => Vec::new(),
+            })
+        };
+        let mut inner = entries(tip.map(|t| format!("{t}:{key}")))?;
+        inner.push(format!("100644 blob {blob}\t{cid}"));
+        let inner_tree = self.mktree(&inner)?;
+        let mut outer: Vec<String> = entries(tip.map(|t| format!("{t}^{{tree}}")))?
+            .into_iter()
+            .filter(|e| e.split_once('\t').map(|(_, name)| name) != Some(key))
+            .collect();
+        outer.push(format!("040000 tree {inner_tree}\t{key}"));
+        let tree = self.mktree(&outer)?;
+        let message = format!("derivation {key}/{cid}");
+        let mut args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
+        if let Some(tip) = tip {
+            args.extend(["-p", tip]);
+        }
+        let env = [
+            ("GIT_AUTHOR_NAME", NOTES_IDENT.0),
+            ("GIT_AUTHOR_EMAIL", NOTES_IDENT.1),
+            ("GIT_COMMITTER_NAME", NOTES_IDENT.0),
+            ("GIT_COMMITTER_EMAIL", NOTES_IDENT.1),
+        ];
+        Ok(self.git_stdin(&args, &env, &[])?.trim().to_string())
+    }
+
+    /// `git mktree -z` over `entries` (each `<mode> <type> <oid>\t<name>`).
+    fn mktree(&self, entries: &[String]) -> Result<String, RefError> {
+        let mut input = Vec::new();
+        for entry in entries {
+            input.extend_from_slice(entry.as_bytes());
+            input.push(0);
+        }
+        Ok(self.git_stdin(&["mktree", "-z"], &[], &input)?.trim().to_string())
+    }
+
+    /// Run git with `input` on stdin and `env` set; its stdout.
+    fn git_stdin(&self, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Result<String, RefError> {
+        use std::{io::Write, process::Stdio};
+
+        let mut child = Command::new("git")
+            .args(args)
+            .envs(env.iter().copied())
+            .current_dir(&self.repo_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(RefError::GitCommand)?;
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| RefError::GitFailed("stdin pipe unavailable".into()))?;
+            stdin.write_all(input).map_err(RefError::GitCommand)?;
+        }
+        let output = child.wait_with_output().map_err(RefError::GitCommand)?;
+        if !output.status.success() {
+            return Err(RefError::GitFailed(format!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|_| RefError::GitFailed(format!("git {}: output is not UTF-8", args.join(" "))))
     }
 
     // --- Internal helpers ---

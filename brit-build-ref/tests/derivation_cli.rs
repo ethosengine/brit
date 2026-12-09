@@ -36,7 +36,15 @@ fn put_then_show_returns_the_exact_body() {
     let put = Command::new(bin())
         .args(["--repo"])
         .arg(repo)
-        .args(["derivation", "put", "--body-file"])
+        .args([
+            "derivation",
+            "put",
+            "--device",
+            "did:key:z6MkT",
+            "--key",
+            "bafyreikey",
+            "--body-file",
+        ])
         .arg(&body_in)
         .output()
         .unwrap();
@@ -48,7 +56,16 @@ fn put_then_show_returns_the_exact_body() {
     let show = Command::new(bin())
         .args(["--repo"])
         .arg(repo)
-        .args(["derivation", "show", &cid, "--body-out"])
+        .args([
+            "derivation",
+            "show",
+            "--device",
+            "did:key:z6MkT",
+            "--key",
+            "bafyreikey",
+            &cid,
+            "--body-out",
+        ])
         .arg(&body_out)
         .output()
         .unwrap();
@@ -66,7 +83,15 @@ fn show_of_an_unknown_cid_fails() {
     let show = Command::new(bin())
         .args(["--repo"])
         .arg(tmp.path())
-        .args(["derivation", "show", "bafyreimissing"])
+        .args([
+            "derivation",
+            "show",
+            "--device",
+            "did:key:z6MkT",
+            "--key",
+            "bafyreikey",
+            "bafyreimissing",
+        ])
         .output()
         .unwrap();
     assert!(!show.status.success());

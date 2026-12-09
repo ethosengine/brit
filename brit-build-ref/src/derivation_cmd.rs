@@ -33,14 +33,15 @@ fn read_body(body_file: &Path) -> anyhow::Result<Vec<u8>> {
     std::fs::read(body_file).map_err(|e| anyhow::anyhow!("cannot read --body-file {}: {e}", body_file.display()))
 }
 
-/// Sign the body read from `body_file` (`-` for stdin) and store the note; print its CID.
-pub fn put(repo: &Path, body_file: &Path, output_json: bool) -> anyhow::Result<()> {
+/// Sign the body read from `body_file` (`-` for stdin) and append the note under derivation key
+/// `key` in `device`'s derivation ref; print the note's CID.
+pub fn put(repo: &Path, device: &str, key: &str, body_file: &Path, output_json: bool) -> anyhow::Result<()> {
     let body = read_body(body_file)?;
     anyhow::ensure!(!body.is_empty(), "the derivation body is empty");
     let refs = BritRefManager::new(repo)?;
     let agent_key = AgentKey::load_or_generate(&agent_key_path(repo)?)?;
     let note = DerivationNote::sign(body, &agent_key);
-    let cid = refs.put_derivation_note(&note)?;
+    let cid = refs.put_derivation_note(device, key, &note)?;
     if output_json {
         brit_epr::outln!(
             "{}",
@@ -53,9 +54,9 @@ pub fn put(repo: &Path, body_file: &Path, output_json: bool) -> anyhow::Result<(
 }
 
 /// Show the verified note stored under `cid`; with `body_out`, write its exact body bytes there.
-pub fn show(repo: &Path, cid: &str, body_out: Option<&Path>) -> anyhow::Result<()> {
+pub fn show(repo: &Path, device: &str, key: &str, cid: &str, body_out: Option<&Path>) -> anyhow::Result<()> {
     let refs = BritRefManager::new(repo)?;
-    let note = match refs.get_derivation_note(cid)? {
+    let note = match refs.get_derivation_note(device, key, cid)? {
         Lookup::Verified(note) => note,
         Lookup::Absent => anyhow::bail!("no derivation note with cid {cid}"),
         Lookup::Unverifiable { at, reason } => {

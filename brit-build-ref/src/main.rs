@@ -48,7 +48,8 @@ enum TopCommand {
         #[command(subcommand)]
         cmd: CovenantCmd,
     },
-    /// Signed derivation records (`refs/notes/brit/derivation/<cid>`, append-only). brit signs and
+    /// Signed derivation records, one fast-forward-only ref per device
+    /// (`refs/notes/brit/devices/<did>/derivation`, tree `<key CID>/<note CID>`). brit signs and
     /// carries the body bytes; it never decodes them.
     Derivation {
         #[command(subcommand)]
@@ -73,6 +74,12 @@ enum TopCommand {
 enum DerivationCmd {
     /// Sign a `DerivationRecord` body and store the note; prints its CID.
     Put {
+        /// The device DID whose derivation ref this appends to.
+        #[arg(long, env = "BRIT_DEVICE_DID")]
+        device: String,
+        /// The derivation key's CID, computed by the caller (brit never decodes the body).
+        #[arg(long)]
+        key: String,
         /// The exact body bytes to sign (`-` reads stdin). They are stored unchanged.
         #[arg(long)]
         body_file: PathBuf,
@@ -82,6 +89,13 @@ enum DerivationCmd {
     },
     /// Verify and show the note stored under a CID.
     Show {
+        /// The device DID whose derivation ref to read.
+        #[arg(long, env = "BRIT_DEVICE_DID")]
+        device: String,
+        /// The derivation key's CID.
+        #[arg(long)]
+        key: String,
+        /// The note's CID.
         cid: String,
         /// Write the note's exact body bytes to this file.
         #[arg(long)]
@@ -473,8 +487,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
 
         TopCommand::Derivation { cmd } => match cmd {
-            DerivationCmd::Put { body_file, output_json } => derivation_cmd::put(&repo, &body_file, output_json),
-            DerivationCmd::Show { cid, body_out } => derivation_cmd::show(&repo, &cid, body_out.as_deref()),
+            DerivationCmd::Put {
+                device,
+                key,
+                body_file,
+                output_json,
+            } => derivation_cmd::put(&repo, &device, &key, &body_file, output_json),
+            DerivationCmd::Show {
+                device,
+                key,
+                cid,
+                body_out,
+            } => derivation_cmd::show(&repo, &device, &key, &cid, body_out.as_deref()),
         },
         TopCommand::Covenant { cmd } => match cmd {
             CovenantCmd::Put {
