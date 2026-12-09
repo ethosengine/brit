@@ -72,6 +72,12 @@ pub struct Platform {
     #[clap(long)]
     pub force_if_includes: bool,
 
+    /// Refuse a non-fast-forward update even when an explicit lease matches. The lease checks
+    /// that the remote is where this push expects it; this checks that the pushed commit
+    /// contains it. Cannot be combined with `--force`.
+    #[clap(long = "ff-only")]
+    pub ff_only: bool,
+
     /// Request an atomic transaction on the remote side (all-or-nothing updates).
     #[clap(long)]
     pub atomic: bool,

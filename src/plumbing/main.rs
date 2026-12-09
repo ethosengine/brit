@@ -1223,6 +1223,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                 force: p.force,
                 force_with_lease: p.force_with_lease,
                 force_if_includes: p.force_if_includes,
+                ff_only: p.ff_only,
                 atomic: p.atomic,
                 prune: p.prune,
                 set_upstream: p.set_upstream,

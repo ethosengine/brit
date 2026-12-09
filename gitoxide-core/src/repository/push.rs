@@ -24,6 +24,9 @@ pub struct Options {
     pub force: bool,
     pub force_with_lease: Option<String>,
     pub force_if_includes: bool,
+    /// Keep the fast-forward check under an explicit lease: the lease asks whether the remote is
+    /// where this push expects it, and this asks whether the pushed commit contains it.
+    pub ff_only: bool,
     pub atomic: bool,
     pub prune: bool,
     pub set_upstream: bool,
@@ -446,6 +449,10 @@ pub(crate) mod function {
             FeedbackCode::PushForceIfIncludes
                 .because("Brit cannot yet enforce --force-if-includes; use git push for this protection")
         );
+        anyhow::ensure!(
+            !(opts.ff_only && opts.force),
+            "--ff-only refuses every non-fast-forward update and cannot be combined with --force"
+        );
         let lease = opts
             .force_with_lease
             .as_deref()
@@ -794,7 +801,8 @@ pub(crate) mod function {
                             lease.validate_updates(updates)?;
                         }
                         // Hook bypass and global force never bypass a lease refusal.
-                        if notes.is_none() && !opts.force && lease.is_none() {
+                        // With --ff-only a matching lease still needs a fast-forward.
+                        if notes.is_none() && !opts.force && (lease.is_none() || opts.ff_only) {
                             for update in updates.iter().filter(|update| update.old_oid != update.new_oid) {
                                 if update.old_oid.is_null() || update.new_oid.is_null() {
                                     continue;

@@ -90,6 +90,50 @@ fn matching_lease_replaces_non_fast_forward_like_git() -> Result<()> {
 }
 
 #[test]
+fn ff_only_lease_refuses_non_fast_forward_and_keeps_remote() -> Result<()> {
+    let (repo, remote, old, _) = fixture()?;
+    let before = refs(remote.path())?;
+    let stderr = push(
+        repo.path(),
+        false,
+        &[&lease(&old), "--ff-only", "origin", "main:refs/heads/main"],
+        false,
+    )?;
+    ensure!(stderr.contains("fast-forward"), "unexpected refusal: {stderr}");
+    assert_eq!(refs(remote.path())?, before);
+    Ok(())
+}
+
+#[test]
+fn ff_only_lease_admits_a_fast_forward() -> Result<()> {
+    let (repo, remote, old, _) = fixture()?;
+    git(repo.path(), &["reset", "--hard", &old])?;
+    repo.commit_file("next", "on top of the remote")?;
+    push(
+        repo.path(),
+        false,
+        &[&lease(&old), "--ff-only", "origin", "main:refs/heads/main"],
+        true,
+    )?;
+    assert_eq!(git(remote.path(), &["rev-parse", "main"])?, repo.head_id()?);
+    Ok(())
+}
+
+#[test]
+fn ff_only_refuses_force() -> Result<()> {
+    let (repo, remote, old, _) = fixture()?;
+    let before = refs(remote.path())?;
+    push(
+        repo.path(),
+        false,
+        &[&lease(&old), "--ff-only", "--force", "origin", "main:refs/heads/main"],
+        false,
+    )?;
+    assert_eq!(refs(remote.path())?, before);
+    Ok(())
+}
+
+#[test]
 fn stale_lease_refuses_before_hook_even_with_force_or_no_verify() -> Result<()> {
     for stock in [true, false] {
         for option in ["--force", "--no-verify", "--dry-run"] {
