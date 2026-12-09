@@ -1,6 +1,5 @@
-# Brit 0.3.22 (draft)
+# Brit 0.3.22
 
-Draft notes for the next release; the release commit settles the wording and the version.
 
 ## What 0.3.22 contains
 
