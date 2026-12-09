@@ -134,6 +134,31 @@ fn ff_only_refuses_force() -> Result<()> {
 }
 
 #[test]
+fn ff_only_refuses_a_forcing_refspec() -> Result<()> {
+    let (repo, remote, _, _) = fixture()?;
+    let before = refs(remote.path())?;
+    let stderr = push(
+        repo.path(),
+        false,
+        &["--ff-only", "origin", "+main:refs/heads/main"],
+        false,
+    )?;
+    ensure!(stderr.contains("+refspec"), "unexpected refusal: {stderr}");
+    assert_eq!(refs(remote.path())?, before);
+    Ok(())
+}
+
+#[test]
+fn ff_only_refuses_mirror() -> Result<()> {
+    let (repo, remote, _, _) = fixture()?;
+    let before = refs(remote.path())?;
+    let stderr = push(repo.path(), false, &["--ff-only", "--mirror", "origin"], false)?;
+    ensure!(stderr.contains("--mirror"), "unexpected refusal: {stderr}");
+    assert_eq!(refs(remote.path())?, before);
+    Ok(())
+}
+
+#[test]
 fn stale_lease_refuses_before_hook_even_with_force_or_no_verify() -> Result<()> {
     for stock in [true, false] {
         for option in ["--force", "--no-verify", "--dry-run"] {

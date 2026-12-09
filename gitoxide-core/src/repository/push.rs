@@ -453,6 +453,14 @@ pub(crate) mod function {
             !(opts.ff_only && opts.force),
             "--ff-only refuses every non-fast-forward update and cannot be combined with --force"
         );
+        anyhow::ensure!(
+            !(opts.ff_only && opts.mirror),
+            "--ff-only refuses every non-fast-forward update and cannot be combined with --mirror, which forces"
+        );
+        anyhow::ensure!(
+            !(opts.ff_only && opts.ref_specs.iter().any(|spec| spec.first() == Some(&b'+'))),
+            "--ff-only refuses every non-fast-forward update and cannot be combined with a +refspec, which forces"
+        );
         let lease = opts
             .force_with_lease
             .as_deref()
