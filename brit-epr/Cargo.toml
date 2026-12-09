@@ -53,6 +53,11 @@ tempfile = "3"
 gix-testtools = { path = "../tests/tools", default-features = false, features = ["sha1", "sha256"] }
 
 [[test]]
+name = "derivation_refs"
+path = "tests/derivation_refs.rs"
+required-features = ["elohim-protocol"]
+
+[[test]]
 name = "attestation_roundtrip"
 path = "tests/attestation_roundtrip.rs"
 required-features = ["elohim-protocol"]

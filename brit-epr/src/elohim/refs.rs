@@ -32,6 +32,7 @@ use crate::{
         build::{BuildBody, BuildNote},
         covenant::{decode_covenant_record, CovenantClause, CovenantClauseKind, CovenantRecord},
         deploy::{DeployBody, DeployNote},
+        derivation::{DerivationCheck, DerivationNote},
         note::{decode_note, peek_epoch, Decoded, NoteBody, VersionedNote},
         validation::{ValidationBody, ValidationNote},
     },
@@ -42,6 +43,8 @@ const BUILD_PREFIX: &str = "refs/notes/brit/build/";
 const DEPLOY_PREFIX: &str = "refs/notes/brit/deploy/";
 const VALIDATE_PREFIX: &str = "refs/notes/brit/validate/";
 const COVENANT_PREFIX: &str = "refs/notes/brit/covenant/";
+/// One blob ref per derivation note, named by the note's CID: append-only, never replaced.
+const DERIVATION_PREFIX: &str = "refs/notes/brit/derivation/";
 
 /// Where a notes write builds its new notes commit before publishing it. git builds notes commits
 /// only on refs under `refs/notes/`, so the private ref lives here — outside `refs/notes/brit/`,
@@ -436,6 +439,46 @@ fn read_validation(bytes: &[u8], check_name: &str) -> Admission<ValidationNote> 
     read_verified(bytes, |n: &ValidationBody| {
         bound("checkName", &n.check_name, check_name)
     })
+}
+
+/// A derivation note: strict dag-cbor decode, stored bytes equal to their canonical encoding,
+/// the CID recomputed over them, and the signature over the body as stored. An epoch or scheme
+/// this reader does not implement is held.
+fn read_derivation(bytes: &[u8], cid: &str) -> Admission<DerivationNote> {
+    let note: DerivationNote = match serde_ipld_dagcbor::from_slice(bytes) {
+        Ok(note) => note,
+        Err(e) => {
+            return Admission::Invalid {
+                reason: format!("derivation note does not decode: {e}"),
+            }
+        }
+    };
+    match serde_ipld_dagcbor::to_vec(&note) {
+        Ok(canonical) if canonical == bytes => {}
+        _ => {
+            return Admission::Invalid {
+                reason: "derivation note is not stored in its canonical encoding".into(),
+            }
+        }
+    }
+    let computed = match note.compute_cid() {
+        Ok(computed) => computed.to_string(),
+        Err(e) => {
+            return Admission::Invalid {
+                reason: format!("derivation note does not encode: {e}"),
+            }
+        }
+    };
+    if let Err(reason) = bound("cid", &computed, cid) {
+        return Admission::Invalid { reason };
+    }
+    match note.check() {
+        DerivationCheck::Verified { .. } => Admission::Verified(note),
+        DerivationCheck::Held(reason) => Admission::Held { reason },
+        DerivationCheck::Invalid => Admission::Invalid {
+            reason: "derivation note signature does not verify over its body".into(),
+        },
+    }
 }
 
 /// A covenant record: strict decode, the clause's signature, the stored CID recomputed from the
@@ -973,6 +1016,36 @@ impl BritRefManager {
             }
         }
         Ok(scan)
+    }
+
+    /// Store a signed derivation note at `refs/notes/brit/derivation/<cid>` and return the CID.
+    /// The note is written once: the same note again is a no-op, and nothing ever replaces a
+    /// stored one. The body is carried as given and never decoded here (D7).
+    pub fn put_derivation_note(&self, note: &DerivationNote) -> Result<String, RefError> {
+        let cid = note
+            .compute_cid()
+            .map_err(|e| RefError::WouldNotVerify {
+                ref_name: DERIVATION_PREFIX.to_string(),
+                reason: format!("derivation note does not encode: {e}"),
+            })?
+            .to_string();
+        let ref_name = format!("{DERIVATION_PREFIX}{}", Self::encode_segment(&cid));
+        let bytes = serde_ipld_dagcbor::to_vec(note).map_err(|e| RefError::WouldNotVerify {
+            ref_name: ref_name.clone(),
+            reason: format!("derivation note does not encode: {e}"),
+        })?;
+        let read = |b: &[u8]| read_derivation(b, &cid).verified_or_reason();
+        admissible(&ref_name, note, read(&bytes))?;
+        let observed = self.ref_oid(&ref_name)?;
+        self.write_ref_blob(&ref_name, &bytes, observed, Prior::Absent, read, note)?;
+        Ok(cid)
+    }
+
+    /// The derivation note stored under `cid`, verified: its stored bytes are canonical, they
+    /// hash to the CID the ref names, and its signature holds over the body as stored.
+    pub fn get_derivation_note(&self, cid: &str) -> Result<Lookup<DerivationNote>, RefError> {
+        let ref_name = format!("{DERIVATION_PREFIX}{}", Self::encode_segment(cid));
+        self.read_blob_ref(&ref_name, |b| read_derivation(b, cid))
     }
 
     // --- Internal helpers ---

@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 mod build_cmd;
 mod covenant_cmd;
 mod deploy_cmd;
+mod derivation_cmd;
 mod git_dir;
 mod lookup_out;
 mod meta_cmd;
@@ -47,6 +48,12 @@ enum TopCommand {
         #[command(subcommand)]
         cmd: CovenantCmd,
     },
+    /// Signed derivation records (`refs/notes/brit/derivation/<cid>`, append-only). brit signs and
+    /// carries the body bytes; it never decodes them.
+    Derivation {
+        #[command(subcommand)]
+        cmd: DerivationCmd,
+    },
     /// Canonical epr-meta artifacts.
     Meta {
         #[command(subcommand)]
@@ -57,6 +64,28 @@ enum TopCommand {
         /// Print `{\"agentId\": ...}` JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+// ─── Derivation subcommands ───────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+enum DerivationCmd {
+    /// Sign a `DerivationRecord` body and store the note; prints its CID.
+    Put {
+        /// The exact body bytes to sign (`-` reads stdin). They are stored unchanged.
+        #[arg(long)]
+        body_file: PathBuf,
+        /// Print `{cid, signerKey, bodyLen}` JSON.
+        #[arg(long = "json")]
+        output_json: bool,
+    },
+    /// Verify and show the note stored under a CID.
+    Show {
+        cid: String,
+        /// Write the note's exact body bytes to this file.
+        #[arg(long)]
+        body_out: Option<PathBuf>,
     },
 }
 
@@ -312,6 +341,7 @@ fn is_read_only(command: &TopCommand) -> bool {
         TopCommand::Deploy { cmd } => !matches!(cmd, DeployCmd::Put { .. }),
         TopCommand::Validate { cmd } => !matches!(cmd, ValidateCmd::Put { .. }),
         TopCommand::Covenant { cmd } => !matches!(cmd, CovenantCmd::Put { .. }),
+        TopCommand::Derivation { cmd } => !matches!(cmd, DerivationCmd::Put { .. }),
         TopCommand::Meta { cmd } => !matches!(cmd, MetaCmd::Seal { .. }),
         TopCommand::Signer { .. } => true,
     }
@@ -442,6 +472,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             ValidateCmd::List => validate_cmd::list(&repo),
         },
 
+        TopCommand::Derivation { cmd } => match cmd {
+            DerivationCmd::Put { body_file, output_json } => derivation_cmd::put(&repo, &body_file, output_json),
+            DerivationCmd::Show { cid, body_out } => derivation_cmd::show(&repo, &cid, body_out.as_deref()),
+        },
         TopCommand::Covenant { cmd } => match cmd {
             CovenantCmd::Put {
                 session,
