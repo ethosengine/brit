@@ -1040,7 +1040,7 @@ impl BritRefManager {
                 !method.is_empty()
                     && method.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                     && !id.is_empty()
-                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b".:%-_".contains(&b))
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-_".contains(&b))
             });
         if !well_formed {
             return Err(RefError::WouldNotVerify {
@@ -1138,9 +1138,7 @@ impl BritRefManager {
         let Some(tip) = self.ref_oid(&ref_name)? else {
             return Ok(scan);
         };
-        let listing = self
-            .git_text(&["ls-tree", "-z", &format!("{tip}:{key}")])
-            .unwrap_or_default();
+        let listing = self.subtree_listing(&tip, key)?;
         for entry in listing.split('\0').filter(|e| !e.is_empty()) {
             let Some((meta, cid)) = entry.split_once('\t') else {
                 continue;
@@ -1173,27 +1171,43 @@ impl BritRefManager {
 
     /// A commit on top of `tip` (or a root commit) whose tree adds `<key>/<cid>` as `blob`.
     fn derivation_commit(&self, tip: Option<&str>, key: &str, cid: &str, blob: &str) -> Result<String, RefError> {
-        let entries = |tree: Option<String>| -> Result<Vec<String>, RefError> {
-            Ok(match tree {
-                Some(spec) => self
-                    .git_text(&["ls-tree", "-z", &spec])
-                    .unwrap_or_default()
+        let mut inner = match tip {
+            Some(tip) => self.subtree_listing(tip, key)?,
+            None => String::new(),
+        }
+        .split('\0')
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        inner.push(format!("100644 blob {blob}\t{cid}"));
+        let inner_tree = self.mktree(&inner)?;
+        let mut outer: Vec<String> = match tip {
+            Some(tip) => self.git_text(&["ls-tree", "-z", &format!("{tip}^{{tree}}")])?,
+            None => String::new(),
+        }
+        .split('\0')
+        .filter(|e| !e.is_empty() && e.split_once('\t').map(|(_, name)| name) != Some(key))
+        .map(str::to_string)
+        .collect();
+        outer.push(format!("040000 tree {inner_tree}\t{key}"));
+        let tree = self.mktree(&outer)?;
+        // Append only: every entry the tip holds stays, byte for byte, in the new tree.
+        if let Some(tip) = tip {
+            let held = |spec: &str| -> Result<std::collections::BTreeSet<String>, RefError> {
+                Ok(self
+                    .git_text(&["ls-tree", "-r", "-z", spec])?
                     .split('\0')
                     .filter(|e| !e.is_empty())
                     .map(str::to_string)
-                    .collect(),
-                None => Vec::new(),
-            })
-        };
-        let mut inner = entries(tip.map(|t| format!("{t}:{key}")))?;
-        inner.push(format!("100644 blob {blob}\t{cid}"));
-        let inner_tree = self.mktree(&inner)?;
-        let mut outer: Vec<String> = entries(tip.map(|t| format!("{t}^{{tree}}")))?
-            .into_iter()
-            .filter(|e| e.split_once('\t').map(|(_, name)| name) != Some(key))
-            .collect();
-        outer.push(format!("040000 tree {inner_tree}\t{key}"));
-        let tree = self.mktree(&outer)?;
+                    .collect())
+            };
+            if !held(&format!("{tip}^{{tree}}"))?.is_subset(&held(&tree)?) {
+                return Err(RefError::WouldNotVerify {
+                    ref_name: format!("{key}/{cid}"),
+                    reason: "the new derivation tree would drop an entry its parent holds".into(),
+                });
+            }
+        }
         let message = format!("derivation {key}/{cid}");
         let mut args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
         if let Some(tip) = tip {
@@ -1206,6 +1220,15 @@ impl BritRefManager {
             ("GIT_COMMITTER_EMAIL", NOTES_IDENT.1),
         ];
         Ok(self.git_stdin(&args, &env, &[])?.trim().to_string())
+    }
+
+    /// The `ls-tree -z` listing of `<tip>:<key>`, empty only when git lists no `key` entry in the
+    /// tip; any other failure is an error, never read as absence.
+    fn subtree_listing(&self, tip: &str, key: &str) -> Result<String, RefError> {
+        if self.git_text(&["ls-tree", "-z", tip, "--", key])?.is_empty() {
+            return Ok(String::new());
+        }
+        self.git_text(&["ls-tree", "-z", &format!("{tip}:{key}")])
     }
 
     /// `git mktree -z` over `entries` (each `<mode> <type> <oid>\t<name>`).

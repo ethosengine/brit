@@ -159,6 +159,25 @@ fn ff_only_refuses_mirror() -> Result<()> {
 }
 
 #[test]
+fn ff_only_refuses_a_deletion() -> Result<()> {
+    for args in [
+        vec!["--ff-only", "origin", ":refs/heads/main"],
+        vec!["--ff-only", "--delete", "origin", "refs/heads/main"],
+        vec!["--ff-only", "--prune", "origin", "refs/heads/*:refs/heads/*"],
+    ] {
+        let (repo, remote, _, _) = fixture()?;
+        let before = refs(remote.path())?;
+        let stderr = push(repo.path(), false, &args, false)?;
+        ensure!(
+            stderr.contains("--ff-only"),
+            "unexpected refusal for {args:?}: {stderr}"
+        );
+        assert_eq!(refs(remote.path())?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_lease_refuses_before_hook_even_with_force_or_no_verify() -> Result<()> {
     for stock in [true, false] {
         for option in ["--force", "--no-verify", "--dry-run"] {

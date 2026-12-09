@@ -74,6 +74,12 @@ fn put_then_show_returns_the_exact_body() {
     assert_eq!(row["cid"], cid.as_str());
     assert_eq!(row["bodyLen"], body.len());
     assert_eq!(std::fs::read(&body_out).unwrap(), body);
+    let hex: String = body
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0xf])
+        .map(|n| char::from_digit(n.into(), 16).unwrap())
+        .collect();
+    assert_eq!(row["bodyHex"], hex.as_str());
 }
 
 #[test]

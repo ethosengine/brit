@@ -461,6 +461,11 @@ pub(crate) mod function {
             !(opts.ff_only && opts.ref_specs.iter().any(|spec| spec.first() == Some(&b'+'))),
             "--ff-only refuses every non-fast-forward update and cannot be combined with a +refspec, which forces"
         );
+        anyhow::ensure!(
+            !(opts.ff_only
+                && (opts.delete || opts.prune || opts.ref_specs.iter().any(|spec| spec.first() == Some(&b':')))),
+            "--ff-only refuses every non-fast-forward update and cannot be combined with --delete, --prune or a :dst refspec, which delete"
+        );
         let lease = opts
             .force_with_lease
             .as_deref()
@@ -812,6 +817,14 @@ pub(crate) mod function {
                         // With --ff-only a matching lease still needs a fast-forward.
                         if notes.is_none() && !opts.force && (lease.is_none() || opts.ff_only) {
                             for update in updates.iter().filter(|update| update.old_oid != update.new_oid) {
+                                // A deletion is the furthest a branch can move from a fast-forward.
+                                if opts.ff_only && !update.old_oid.is_null() && update.new_oid.is_null() {
+                                    return Err(std::io::Error::other(format!(
+                                        "--ff-only refuses to delete {}",
+                                        update.remote
+                                    ))
+                                    .into());
+                                }
                                 if update.old_oid.is_null() || update.new_oid.is_null() {
                                     continue;
                                 }

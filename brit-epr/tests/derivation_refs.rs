@@ -218,4 +218,22 @@ fn a_malformed_device_or_key_is_refused() {
     assert!(mgr.put_derivation_note("not-a-did", KEY, &note).is_err());
     assert!(mgr.put_derivation_note("did:key:a/b", KEY, &note).is_err());
     assert!(mgr.put_derivation_note(DEVICE, "../escape", &note).is_err());
+    // `%` would let two DIDs share one ref name (`a:b` and `a%3Ab`).
+    assert!(mgr.put_derivation_note("did:key:a%3Ab", KEY, &note).is_err());
+}
+
+#[test]
+fn appends_under_another_key_keep_every_earlier_key() {
+    let tmp = repo();
+    let mgr = BritRefManager::new(tmp.path()).unwrap();
+    let k = key(&tmp);
+    let first = mgr
+        .put_derivation_note(DEVICE, KEY, &DerivationNote::sign(b"one".to_vec(), &k))
+        .unwrap();
+    mgr.put_derivation_note(DEVICE, "bafyreiotherkey", &DerivationNote::sign(b"two".to_vec(), &k))
+        .unwrap();
+    assert!(matches!(
+        mgr.get_derivation_note(DEVICE, KEY, &first).unwrap(),
+        Lookup::Verified(_)
+    ));
 }

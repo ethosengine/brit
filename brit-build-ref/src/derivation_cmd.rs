@@ -53,7 +53,8 @@ pub fn put(repo: &Path, device: &str, key: &str, body_file: &Path, output_json: 
     Ok(())
 }
 
-/// Show the verified note stored under `cid`; with `body_out`, write its exact body bytes there.
+/// Show the verified note stored under `cid`, its exact body bytes as `bodyHex`; with `body_out`,
+/// also write them there.
 pub fn show(repo: &Path, device: &str, key: &str, cid: &str, body_out: Option<&Path>) -> anyhow::Result<()> {
     let refs = BritRefManager::new(repo)?;
     let note = match refs.get_derivation_note(device, key, cid)? {
@@ -82,6 +83,7 @@ pub fn show(repo: &Path, device: &str, key: &str, cid: &str, body_out: Option<&P
             "scheme": note.scheme,
             "signerKey": hex(&signer),
             "bodyLen": note.body.len(),
+            "bodyHex": hex(&note.body),
         })
     )?;
     Ok(())

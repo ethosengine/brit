@@ -7,7 +7,9 @@
   `--force-with-lease` it still refuses a non-fast-forward and leaves the remote untouched: the
   lease asks whether the remote is where this push expects it, and `--ff-only` asks whether the
   pushed commit contains it. It refuses before anything is sent when combined with `--force`,
-  `--mirror` or a `+refspec`, each of which forces. A bare lease is unchanged and, as in Git,
+  `--mirror` or a `+refspec`, each of which forces, and with `--delete`, `--prune` or a `:dst`
+  refspec, each of which deletes; a deletion any other way is refused per update. A bare lease
+  is unchanged and, as in Git,
   still replaces a non-fast-forward.
 - **Derivation notes (`brit-build-ref derivation put|show`).** brit signs a `DerivationRecord`
   body over its exact bytes and carries it unchanged; it never decodes the body. Notes append
