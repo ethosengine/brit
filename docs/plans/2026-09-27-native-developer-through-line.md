@@ -181,6 +181,32 @@ restore station, as a regression, not a new acceptance register.
 
 ## Execution evidence
 
+### Retirement of the early Git-backed projection prototype (2026-09-28)
+
+The operator confirmed that neither old adapter has consumers and authorized
+retirement of `feat/eprfs` at `8ddf3099de2f6aeee7b000a9e2ec18f9bde5661f`
+and `eprfs-onto-main` at `6ea0b2af4485eb1f296976ca319860667c8708ab`.
+Their `brit-eprfs` source trees are identical; the latter additionally excluded
+the crate from the standalone workspace because it required sibling checkouts.
+Local archival tags retain both tips; retirement does not merge their code.
+
+Preserved contribution: a local projection can describe source provenance,
+materialization state, executable/symlink semantics and external Git boundaries.
+The immutable tree describes content; a projection describes its presentation
+on a particular device. This is a future workspace-experience consideration,
+not a new active station or permission to invent a parallel manifest model.
+If that experience needs a projection, first reuse the existing shared EPRFS
+projection types and verified tree rather than revive a second Git traversal.
+Acceptance candidate: after the original Git repository is unavailable, a
+developer can distinguish materialized content from unresolved external
+boundaries without confusing local availability with authority.
+
+The old `GitObjectStorage` read adapter and `git-blob:<oid>` placeholders are
+retired, not promoted into canonical custody. Published EPRFS dependencies,
+`brit-bridge` and `brit snapshot` provide the replacement tree path. Existing
+byte-name, mode, symlink, gitlink, integrity and exact Git round-trip tests retain
+the useful behavioral contributions; no compatibility shim is needed.
+
 Implementation in progress. No station is declared complete by this document.
 The existing untracked draft and unrelated working-tree changes are preserved.
 
