@@ -394,6 +394,18 @@ pub(crate) const DECLARATIONS: &[Declaration] = &[
         "Brit can run the configured external diff command.",
         RELEASE_CURRENT
     ),
+    gap!(
+        "bundle",
+        "Brit cannot run the bundle command.",
+        "Brit supports the bundle command.",
+        RELEASE_CURRENT
+    ),
+    gap!(
+        "format-patch",
+        "Brit cannot run the format-patch command.",
+        "Brit supports the format-patch command.",
+        RELEASE_CURRENT
+    ),
 ];
 
 #[derive(Serialize)]
@@ -916,6 +928,8 @@ mod tests {
             "brit/capability-absent:diff.submodule-ignore",
             "brit/capability-absent:diff.attributes",
             "brit/capability-absent:diff.external",
+            "brit/capability-absent:bundle",
+            "brit/capability-absent:format-patch",
         ];
         let actual: Vec<_> = DECLARATIONS.iter().map(|row| row.id).collect();
         assert_eq!(

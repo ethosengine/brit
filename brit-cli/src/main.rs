@@ -573,7 +573,16 @@ fn parse_exit(error: &clap::Error, capture: &mut feedback::Capture) -> error::Cl
         capture.outcome = Some("refused");
     }
     if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
-        let claim = feedback::claims::UNKNOWN_CAPABILITY;
+        use clap::error::{ContextKind, ContextValue};
+        // Only these top-level commands are gaps. Never record arbitrary parser input
+        // or classify a nested subcommand as a top-level request.
+        let claim = match (capture.operation, error.get(ContextKind::InvalidSubcommand)) {
+            ("other", Some(ContextValue::String(name))) if matches!(name.as_str(), "bundle" | "format-patch") => {
+                feedback::claims::capability(name)
+            }
+            _ => None,
+        }
+        .unwrap_or(feedback::claims::UNKNOWN_CAPABILITY);
         capture.claim = claim;
         let rendered = error.render().ansi().to_string();
         let (line, rest) = rendered.split_once('\n').unwrap_or((&rendered, ""));

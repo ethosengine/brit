@@ -1200,7 +1200,7 @@ pub mod show {
     /// blank line and its entry names (directories with a trailing slash), as Git does.
     ///
     /// Refused rather than printed differently: a merge whose result differs from every parent at
-    /// some path (Git's combined diff) in the patch, --oneline, --name-only and --name-status forms;
+    /// some path (Git's combined diff) in patch and --name-status output. Use --name-only for paths;
     /// a declared encoding Brit cannot decode exactly as Git; a commit header, message or tagger that
     /// is not ASCII when i18n.logOutputEncoding (or, when that is unset, i18n.commitEncoding) names
     /// an encoding other than UTF-8; a range `A..B`; and the diff limits listed in `brit diff --help`.

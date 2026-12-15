@@ -462,12 +462,13 @@ fn ours_and_octopus_merges_match_git() -> Result<()> {
 /// A merge whose result differs from both parents needs Git's combined diff, which Brit does not
 /// print; it refuses instead of printing a different patch.
 #[test]
-fn merges_needing_a_combined_diff_refuse() -> Result<()> {
+fn combined_diff_lists_names_but_refuses_patches_and_status() -> Result<()> {
     let f = Fixture::new()?;
     f.write("file", "base\n")?;
     f.commit("base")?;
     f.git(&["switch", "-q", "-c", "topic"])?;
     f.write("file", "topic\n")?;
+    f.write("topic-only", "topic\n")?;
     f.commit("topic")?;
     f.git(&["switch", "-q", "main"])?;
     f.write("file", "main\n")?;
@@ -475,9 +476,13 @@ fn merges_needing_a_combined_diff_refuse() -> Result<()> {
     let conflicted = f.run(&["merge", "-q", "topic"])?;
     ensure!(!conflicted.status.success(), "the fixture conflicts");
     f.write("file", "resolved\n")?;
+    f.write("quoted\tname", "added in resolution\n")?;
     f.commit("resolved merge")?;
+    parity(&f, &["--name-only"])?;
+    parity(&f, &["--name-only", "HEAD~1", "HEAD"])?;
+    parity(&f, &["--oneline", "--name-only"])?;
     // Several revisions in one call print nothing when one of them refuses.
-    for format in [&[][..], &["--oneline"], &["--name-only"], &["--name-status"]] {
+    for format in [&[][..], &["--oneline"], &["--name-status"]] {
         for revs in [&["HEAD"][..], &["HEAD~1", "HEAD"]] {
             let mut args = vec!["show"];
             args.extend_from_slice(format);

@@ -1186,6 +1186,17 @@ exec /bin/sleep 30
     }
 
     #[test]
+    fn missing_commands_are_distinct_but_repeats_are_quiet() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.recorder("exit 0\n")?;
+        for command in ["bundle", "format-patch", "bundle", "format-patch"] {
+            fixture.run("one", &[command, "--help"], 2)?;
+        }
+        assert_eq!(fixture.calls()?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn successful_capture_is_once_per_claim_outcome_and_session() -> TestResult {
         let fixture = Fixture::new()?;
         fixture.recorder("exit 0\n")?;
@@ -1235,6 +1246,27 @@ exec /bin/sleep 30
                 "brit/capability-absent:stash",
                 "bridge",
                 "bridge-declared",
+            ),
+            (
+                &["bundle", "--help"][..],
+                2,
+                "brit/capability-absent:bundle",
+                "other",
+                "refused",
+            ),
+            (
+                &["format-patch", "--help"][..],
+                2,
+                "brit/capability-absent:format-patch",
+                "other",
+                "refused",
+            ),
+            (
+                &["PRIVATE_SENTINEL"][..],
+                2,
+                "brit/capability-absent:unknown",
+                "other",
+                "refused",
             ),
             (
                 &["not-a-brit-command"][..],

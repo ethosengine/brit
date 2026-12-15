@@ -2,7 +2,7 @@
 //! Git's default medium format and with `--no-renames`.
 //!
 //! Known limits, each a refusal rather than different output: a merge whose result differs from
-//! every parent at some path (Git's combined diff) in the patch, `--name-only` and `--name-status`
+//! every parent at some path (Git's combined diff) in the patch and `--name-status`
 //! forms; a commit declaring an encoding Brit cannot decode exactly as Git's iconv would; an output
 //! encoding (`i18n.logOutputEncoding`, else `i18n.commitEncoding`) other than UTF-8; and the diff
 //! limits of [`super::diff`].
@@ -44,7 +44,7 @@ pub struct Options {
 /// A commit prints its header and its changes against its first parent (a root or shallow-boundary
 /// commit against the empty tree). A merge prints its header, and with `--stat` or `--numstat` the
 /// changes against its first parent, as Git does; where Git would print a combined diff (a path
-/// that differs from every parent), it refuses rather than print a different patch. With paths, a
+/// that differs from every parent), it lists names but refuses patches and status columns. With paths, a
 /// commit that does not change them is not shown. An annotated tag prints its header and message,
 /// then the object it points to. A blob prints its content, including blobs selected by
 /// `:<path>` or `:<stage>:<path>` from the index. A tree prints `tree <name>`, a blank line
@@ -252,7 +252,7 @@ impl State<'_> {
             .map(|parent| Ok(parent.attach(repo).object()?.peel_to_commit()?.tree_id()?.detach()))
             .collect::<Result<Vec<_>>>()?;
         let against = |parent: Option<ObjectId>| changes(repo, parent, Some(tree), &self.filter);
-        let first = against(parent_trees.first().copied())?;
+        let mut first = against(parent_trees.first().copied())?;
         let merge = parent_trees.len() > 1;
         // With paths, a commit equal to a parent there is not shown at all.
         if self.has_paths {
@@ -305,8 +305,13 @@ impl State<'_> {
         };
         if merge {
             if !matches!(format, Format::Stat | Format::NumStat) {
-                let combined = combined_paths(&first, &parent_trees[1..], &against)?;
-                if let Some(path) = combined.first() {
+                retain_combined(&mut first, &parent_trees[1..], &against)?;
+                if format == Format::NameOnly {
+                    out.write_all(b"\n").or_error()?;
+                    return render(repo, out, &first, (parent_trees.first().copied(), Some(tree)), format);
+                }
+                if let Some(change) = first.first() {
+                    let path = &change.path;
                     bail!(FeedbackCode::ShowCombinedDiff.unsupported(format!(
                         "merge {id} changes '{path}' against every parent, which needs a combined diff; use git show"
                     )));
@@ -424,17 +429,17 @@ pub(crate) fn commit_to_utf8(data: &[u8], id: ObjectId) -> Result<Cow<'_, [u8]>>
 }
 
 /// The paths changed against the first parent (`first`) that also differ from every other parent.
-fn combined_paths(
-    first: &[Change],
+fn retain_combined(
+    first: &mut Vec<Change>,
     others: &[ObjectId],
     against: &dyn Fn(Option<ObjectId>) -> Result<Vec<Change>>,
-) -> Result<Vec<BString>> {
-    let mut paths: Vec<BString> = first.iter().map(|change| change.path.clone()).collect();
+) -> Result<()> {
     for parent in others {
-        let changed = against(Some(*parent))?;
-        paths.retain(|path| changed.iter().any(|change| &change.path == path));
+        let paths: std::collections::BTreeSet<_> =
+            against(Some(*parent))?.into_iter().map(|change| change.path).collect();
+        first.retain(|change| paths.contains(&change.path));
     }
-    Ok(paths)
+    Ok(())
 }
 
 /// Git's `isspace()`, which also counts the vertical tab.
