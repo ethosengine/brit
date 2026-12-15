@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); ver
 
 ## Unreleased
 
+## 0.3.24 — 2026-12-15
+
 - `show --name-only` lists paths that differ from every merge parent. Combined patches
   and `--name-status` still refuse when parent columns are required.
 - Missing `bundle` and `format-patch` commands have separate device-only feedback claims.
