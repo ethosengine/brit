@@ -218,7 +218,7 @@ impl Repository {
         let mut blob_merge = self.merge_resource_cache(Default::default())?;
         let storage = self.merge_storage()?;
         let commit_graph = self.commit_graph_if_enabled()?;
-        let mut graph = self.revision_graph(commit_graph.as_ref());
+        let mut graph = self.revision_graph_with_commit_graph(commit_graph.as_ref())?;
         let mut submodule = submodule::query(self);
         let context = gix_merge::tree::Context {
             submodule: Some(&mut submodule),
@@ -281,8 +281,7 @@ impl Repository {
         merge_bases: impl IntoIterator<Item = impl Into<gix_hash::ObjectId>>,
         options: crate::merge::tree::Options,
     ) -> Result<crate::merge::virtual_merge_base::Outcome<'_>> {
-        let commit_graph = self.commit_graph_if_enabled()?;
-        let mut graph = self.revision_graph(commit_graph.as_ref());
+        let mut graph = self.revision_graph()?;
         self.virtual_merge_base_with_graph(merge_bases, &mut graph, options)
     }
 
@@ -343,7 +342,7 @@ impl Repository {
 }
 
 mod submodule {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, ops::ControlFlow};
 
     use crate::{
         Repository, Result,
@@ -375,14 +374,7 @@ mod submodule {
                     true
                 }
                 gix_merge::submodule::Query::IsAncestor { ancestor, descendant } => {
-                    let cache = repo.commit_graph_if_enabled()?;
-                    let mut graph = gix_revwalk::Graph::new(
-                        crate::revision::walk::Objects {
-                            repo,
-                            shallow: repo.shallow_commits()?,
-                        },
-                        cache.as_ref(),
-                    );
+                    let mut graph = repo.revision_graph()?;
                     gix_revision::merge_base::is_ancestor(ancestor.to_owned(), descendant.to_owned(), &mut graph)?
                 }
             }))
@@ -393,9 +385,12 @@ mod submodule {
         // Git tries the checkout first, including unregistered or renamed submodules.
         if let Some(worktree_gitdir) = crate::submodule::worktree_gitdir(repo, path)?
             && let Some(git_dir) = crate::submodule::git_dir_from_worktree_gitdir(&worktree_gitdir, true)?
-            && let Some(subrepo) = crate::submodule::open(repo, &git_dir, path)?
         {
-            return Ok(Some(subrepo));
+            match crate::submodule::open(repo, &git_dir, path)? {
+                ControlFlow::Break(_) => return Ok(None),
+                ControlFlow::Continue(Some(subrepo)) => return Ok(Some(subrepo)),
+                ControlFlow::Continue(None) => {}
+            }
         }
         if let Some(submodules) = repo.submodules()? {
             for submodule in submodules {

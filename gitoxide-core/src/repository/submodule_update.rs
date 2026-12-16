@@ -187,7 +187,7 @@ where
     let mut options = gix::open::Options::default().config_overrides(overrides.iter().cloned());
     options.permissions.config.git_binary = true;
     let repo = gix::clone::PrepareFetch::new(
-        module.resolved_url()?,
+        module.resolved_url()?.to_bstring(),
         clone_dir.path().join("clone"),
         gix::create::Kind::WithWorktree,
         gix::create::Options {
@@ -196,7 +196,7 @@ where
         },
         options,
     )?
-    .fetch_then_checkout(&mut *progress, &IS_INTERRUPTED)?
+    .fetch_then_checkout(&mut *progress, &gix::interrupt::is_triggered)?
     .0
     .persist();
 
@@ -210,7 +210,8 @@ where
 }
 
 fn lock(path: &Path) -> Result<gix::lock::Marker> {
-    gix::lock::Marker::acquire_to_hold_resource(path, gix::lock::acquire::Fail::Immediately, None, 0).or_error()
+    gix::lock::Marker::acquire_to_hold_resource(path, gix::lock::acquire::Fail::Immediately, None, Default::default())
+        .or_error()
 }
 
 fn fetch_pin<P>(repo: &Repository, commit_id: ObjectId, progress: &mut P) -> Result<()>
@@ -227,7 +228,7 @@ where
     remote
         .connect(Direction::Fetch)?
         .prepare_fetch(&mut *progress, Options::default())?
-        .receive(&mut *progress, &IS_INTERRUPTED)?;
+        .receive(&mut *progress, &gix::interrupt::is_triggered)?;
     if repo.try_find_header(commit_id)?.is_some() {
         return Ok(());
     }
@@ -241,7 +242,7 @@ where
             .prepare_fetch(&mut *progress, Options::default())?;
         // A remote with no tags can still serve the requested object by ID.
         if !tags.ref_map().mappings.is_empty() {
-            tags.receive(&mut *progress, &IS_INTERRUPTED)?;
+            tags.receive(&mut *progress, &gix::interrupt::is_triggered)?;
         }
     }
     if repo.try_find_header(commit_id)?.is_some() {
@@ -253,7 +254,7 @@ where
     remote
         .connect(Direction::Fetch)
         .and_then(|connection| connection.prepare_fetch(&mut *progress, Options::default()))
-        .and_then(|fetch| fetch.receive(progress, &IS_INTERRUPTED))
+        .and_then(|fetch| fetch.receive(progress, &gix::interrupt::is_triggered))
         .or_raise(|| message!("No ref the remote serves contains pinned commit {commit_id}"))?;
     Ok(())
 }
@@ -270,7 +271,7 @@ fn refuse_local_changes(repo: &Repository) -> Result<()> {
             ignore: gix::submodule::config::Ignore::None,
             check_dirty: true,
         })
-        .should_interrupt_shared(&IS_INTERRUPTED)
+        .should_interrupt(gix::interrupt::is_triggered)
         .into_iter(None)?;
     if status.next().transpose()?.is_some() {
         bail!("The submodule has local modifications".conflict());
@@ -315,7 +316,7 @@ fn checkout(
     let mut next = stage_checkout(&repo, commit_id, &staged, scratch.path())?;
     let next_index = metadata.path().join("index");
     next.set_path(next_index.clone());
-    next.write(Default::default())?;
+    next.write(Default::default(), Default::default())?;
     let next_head = metadata.path().join("HEAD");
     fs::write(&next_head, format!("{commit_id}\n")).or_error()?;
     let gitfile = staged.join(".git");

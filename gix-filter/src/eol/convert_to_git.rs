@@ -38,7 +38,7 @@ pub(crate) mod function {
     use crate::{
         clear_and_set_capacity,
         eol::{
-            AttributesDigest, Stats,
+            AttributesDigest, Mode, Stats,
             convert_to_git::{IndexObjectFn, Options, RoundTripCheck},
         },
     };
@@ -65,6 +65,14 @@ pub(crate) mod function {
         use gix_error::{ResultExt, message};
 
         if digest == AttributesDigest::Binary || src.is_empty() {
+            return Ok(false);
+        }
+        // Without CRLF there is nothing to convert, and only a checkout that adds them could fail to round-trip.
+        if (round_trip_check.is_none() || digest.to_eol(config) != Some(Mode::CrLf)) && src.find_byte(b'\r').is_none() {
+            return Ok(false);
+        }
+        // When detecting text, a null byte early on is the fastest way to tell that it's binary and thus never converted.
+        if digest.is_auto_text() && src[..src.len().min(8000)].find_byte(0).is_some() {
             return Ok(false);
         }
 

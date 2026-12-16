@@ -7,7 +7,7 @@ repository = "https://github.com/GitoxideLabs/gitoxide"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-version = "0.61.17"
+version = "0.62.0"
 # Rust 1.100 is the pinned toolchain (rust-toolchain.toml); brit raises each crate as it changes.
 rust-version = "1.100"
 include = ["/src/**/*", "/build.rs", "/LICENSE-*", "/README.md"]
@@ -32,7 +32,10 @@ switch-test-faults = ["gitoxide-core/switch-test-faults"]
 ## Everything, all at once.
 ##
 ## As fast as possible, tracing, progress line rendering with autoconfiguration, all transports based on their most mature implementation (HTTP), all `ein` tools, CLI colors and local-time support, JSON output, regex support for rev-specs.
-## Can be amended with the `http-client-curl-rustls` feature to avoid `openssl` as backend.
+## Can be amended with the `http-client-curl-rustls` feature to avoid `openssl` as backend and offer post-quantum key exchange first.
+##
+## `libcurl`, which may be the system's, decides HTTPS behavior such as whether post-quantum key exchange is offered.
+## `max-pure` offers post-quantum key exchange first.
 ##
 ## ### Note
 ##
@@ -48,11 +51,15 @@ max = [
     "http-client-curl-openssl",
 ]
 
+# For maintainers: `max-pure` exists to build without other languages' toolchains or libraries, so don't add dependencies
+# that compile code in other languages, and remove `aws-lc-sys` when that becomes possible. `tests/it/qa/pure-rust.sh` checks for such dependencies.
 ## Like `max`, but only Rust is allowed.
 ##
-## This is the most compatible build as it won't need a C compiler or C toolchains to build. Thanks to zlib-rs, you don't have to trade off between compatibility and performance.
+## This is meant to be the most compatible build, needing no toolchain or libraries for other languages. Thanks to zlib-rs, you don't have to trade off between compatibility and performance.
+## Currently, `aws-lc-sys`, which `rustls` uses for cryptography, compiles C, so building `max-pure` also needs a C compiler.
 ##
-## This uses Rust's HTTP implementation.
+## This uses Rust's HTTP implementation, which supports only Basic authentication with HTTP and HTTPS proxies.
+## Its TLS library, `rustls`, offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
 ##
 ## As fast as possible, with progress line rendering and auto-configuration, all transports available but less mature pure Rust HTTP implementation, all `ein` tools, CLI colors and local-time support, JSON output, regex support for rev-specs.
 max-pure = [
@@ -230,7 +237,7 @@ http-client-curl = ["gix/blocking-http-transport-curl"]
 http-client-curl-rustls = ["gix/blocking-http-transport-curl-rustls"]
 ## Implies `http-client-curl` and configures `curl` to use the `openssl` backend.
 http-client-curl-openssl = ["gix/blocking-http-transport-curl-openssl"]
-## Support synchronous 'http' and 'https' transports (e.g. for clone, fetch and push) using **reqwest**.
+## Support synchronous 'http' and 'https' transports (e.g. for clone, fetch and push) using **gix-reqwest**, Gitoxide's patched reqwest fork.
 http-client-reqwest = ["gix/blocking-http-transport-reqwest-rust-tls"]
 
 #! #### Async
@@ -240,15 +247,15 @@ gitoxide-core-async-client = ["gitoxide-core/async-client", "futures-lite"]
 
 [dependencies]
 anyhow = "1.0.98"
-gitoxide-core = { version = "^0.64.16", path = "gitoxide-core", registry = "elohim" }
-gix = { version = "^0.90.6", path = "gix", registry = "elohim", default-features = false, features = [
+gitoxide-core = { version = "^0.65.0", path = "gitoxide-core", registry = "elohim" }
+gix = { version = "^0.91.0", path = "gix", registry = "elohim", default-features = false, features = ["unstable", 
     "error-print-location",
     # brit's commit-encoding range (`show`, `log`); gitoxide-core's own manifest stays upstream's.
     "encoding-legacy",
     "encoding-asian",
     "notes",
 ] }
-gix-tix = { version = "^0.6.3", path = "gix-tix", registry = "elohim", default-features = false, optional = true }
+gix-tix = { version = "^0.7.0", path = "gix-tix", registry = "elohim", default-features = false, optional = true }
 
 clap = { version = "4.5.42", features = ["derive", "cargo"] }
 clap_complete = "4.5.55"
@@ -374,6 +381,7 @@ members = [
     "gix-sequencer",
     "gix-submodule",
     "gix-transport",
+    "gix-reqwest",
     "gix-credentials",
     "gix-protocol",
     "gix-pack",

@@ -20,34 +20,57 @@ use crate::{
 /// Changes to the index are collected, and it's possible to write the index back using [Outcome::write_changes()].
 /// Note that these changes are not observable, they will always be kept.
 ///
-/// ### Parallel Operation
+/// An inaccessible worktree entry yields an error with [`gix_status::EntryError`] as its root
+/// context. This also applies to discovered names that cannot be converted to Git path bytes.
+/// The error carries the original native path, including any unpaired UTF-16 surrogate.
+/// Iteration continues with the other entries. An incomplete scan suppresses index refresh so
+/// advancing its timestamp cannot hide a racily clean file.
 ///
-/// Note that without the `parallel` feature, the iterator becomes 'serial', which means all status will be computed in advance,
-/// and it's non-interruptible, yielding worse performance for is-dirty checks for instance as interruptions won't happen.
-/// It's a crutch that is just there to make single-threaded applications possible at all, as it's not really an iterator
-/// anymore. If this matters, better run [Repository::index_worktree_status()](crate::Repository::index_worktree_status) by hand
-/// as it provides all control one would need, just not as an iterator.
+/// ### Deviation
 ///
-/// Also, even with `parallel` set, the first call to `next()` will block until there is an item available, without a chance
-/// to interrupt unless [`status::Platform::should_interrupt_*()`](crate::status::Platform::should_interrupt_shared()) was
-/// configured.
+/// If a named clean filter cannot be applied when checking a tracked file or initially hashing a
+/// rewrite candidate, the iterator yields an error with [`gix_status::EntryError`] as its root context
+/// and continues. For a tracked file, the error replaces the modification item even when its
+/// executable bit changed. Git can compare unfiltered contents when an optional filter fails.
+/// See [`Repository::index_worktree_status()`](crate::Repository::index_worktree_status).
+///
+/// Errors during rewrite similarity scoring, including clean-filter failures, fail the scan
+/// without an outcome. With `parallel`, the iterator yields a final error and does not emit any buffered,
+/// sorted worktree changes. Without `parallel`, constructing the iterator returns the error.
+///
+/// The above limitations can be removed if there is demand.
+///
+/// ### Cancellation
+///
+/// To interrupt a scan, have the predicate supplied through [`should_interrupt()`](crate::status::Platform::should_interrupt)
+/// return `true` until the scan stops. An interrupted scan produces no outcome.
+///
+/// With `parallel`, [`next()`](Iterator::next) reports an error once when interrupted and then returns `None`.
+/// An already observed scan failure takes precedence over a cancellation error. The iterator stops without waiting
+/// for workers or reading further results. Previously yielded items do not represent a complete scan.
+/// Dropping the iterator also requests worker cancellation without waiting for them to finish.
+///
+/// Without `parallel`, the scan runs in [`Platform::into_iter()`](crate::status::Platform::into_iter), which
+/// propagates scan failures directly and checks for cancellation after each successful scan.
 pub struct Iter {
     #[cfg(feature = "parallel")]
-    #[expect(clippy::type_complexity)]
-    pub(super) rx_and_join: Option<(
-        std::sync::mpsc::Receiver<Item>,
-        std::thread::JoinHandle<Result<Outcome>>,
-        Option<std::thread::JoinHandle<Result<tree_index::Outcome>>>,
-    )>,
+    pub(super) pending: Option<super::Pending>,
     #[cfg(feature = "parallel")]
-    pub(super) should_interrupt: crate::status::OwnedOrStaticAtomicBool,
+    pub(super) should_interrupt: Option<crate::status::Interrupt<'static>>,
+    #[cfg(feature = "parallel")]
+    pub(super) stop_workers: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Without parallelization, the iterator has to buffer all changes in advance.
     #[cfg(not(feature = "parallel"))]
-    pub(super) items: std::vec::IntoIter<Item>,
+    pub(super) items: std::vec::IntoIter<Result<Item>>,
     /// The outcome of the operation, only available once the operation has ended.
     pub(in crate::status) out: Option<Outcome>,
-    /// The set of `(entry_index, change)` we extracted in order to potentially write back the worktree index with the changes applied.
-    pub(super) index_changes: Vec<(usize, ApplyChange)>,
+    /// Pending `(entry_index, change)` updates for [`Outcome::write_changes()`].
+    ///
+    /// While collecting results, `Some` (even with an empty buffer) allows more updates to be queued.
+    /// An entry error sets this to `None`, discarding queued updates and disabling write-back:
+    /// advancing the index timestamp after an incomplete scan could hide a racily clean file.
+    /// Finalizing the outcome also takes the buffer, leaving `None`.
+    pub(super) index_changes: Option<Vec<(usize, ApplyChange)>>,
 }
 
 /// The item produced by the [iterator](Iter).
@@ -71,6 +94,7 @@ pub struct Outcome {
     /// The worktree index that was used for the operation.
     pub worktree_index: IndexPersistedOrInMemory,
     pub(super) skip_hash: bool,
+    pub(super) shared_repository_permissions: gix_fs::SharedPermissions,
     pub(super) changes: Option<Vec<(usize, ApplyChange)>>,
 }
 
@@ -106,10 +130,13 @@ impl Outcome {
             }
         }
 
-        Some(index.write(crate::index::write::Options {
-            extensions: Default::default(),
-            skip_hash: self.skip_hash,
-        }))
+        Some(index.write(
+            crate::index::write::Options {
+                extensions: Default::default(),
+                skip_hash: self.skip_hash,
+            },
+            self.shared_repository_permissions,
+        ))
     }
 }
 

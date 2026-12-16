@@ -14,6 +14,90 @@ pub use gix_worktree_stream as stream;
 pub mod add;
 #[cfg(feature = "worktree-mutation")]
 mod checkout;
+#[cfg(feature = "worktree-mutation")]
+mod gitfile {
+    use std::path::{Path, PathBuf};
+
+    use gix_path::realpath::MAX_SYMLINKS;
+
+    use crate::{
+        Error, Repository, Result,
+        error::{ResultExt, ensure, message, validation},
+    };
+
+    pub(super) fn validate(
+        repo: &Repository,
+        path: &Path,
+        expected_git_dir: &Path,
+        mismatch: impl FnOnce(PathBuf, PathBuf) -> Error,
+    ) -> Result<()> {
+        let cwd = repo.current_dir();
+        let path = cwd.join(path);
+        ensure!(
+            path.is_absolute(),
+            validation("A relative gitfile path must be anchored to an absolute working directory")
+        );
+        ensure!(
+            path.metadata().or_error()?.is_file(),
+            validation(format!("Expected a regular gitfile at \"{}\"", path.display()))
+        );
+        let git_dir = gix_discover::path::from_gitdir_file(&path)?;
+        ensure!(
+            git_dir.is_absolute(),
+            validation(format!(
+                "The gitfile at \"{}\" has a target that cannot be anchored to its containing directory",
+                path.display()
+            ))
+        );
+
+        // Check the layout as written, so normalization can't hide an invalid component.
+        let common_dir = gix_discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
+            .transpose()
+            .or_error()?
+            .unwrap_or_else(|| git_dir.clone());
+        ensure!(
+            common_dir.is_absolute(),
+            validation(format!(
+                "Cannot anchor the common directory at \"{}\"",
+                common_dir.display()
+            ))
+        );
+        // Git creates a `refs` directory as a discovery marker even for reftable repositories.
+        for directory in [common_dir.join("objects"), common_dir.join("refs")] {
+            ensure!(
+                directory.is_dir(),
+                message!("Expected a directory at \"{}\"", directory.display()).not_found()
+            );
+        }
+
+        let actual = gix_path::realpath_strict(&git_dir, cwd, MAX_SYMLINKS)?;
+        let expected = gix_path::realpath_strict(expected_git_dir, cwd, MAX_SYMLINKS).or_raise(|| {
+            message!(
+                "Could not resolve the private Git directory \"{}\"",
+                expected_git_dir.display()
+            )
+        })?;
+        if !super::remove::path_eq(&actual, &expected, repo.config.ignore_case) {
+            return Err(mismatch(expected, actual));
+        }
+
+        // Use the repository's hash kind only once we know the target belongs to it. Look up HEAD without following it:
+        // an unborn branch or a detached ID that doesn't exist yet does not make the gitfile invalid.
+        let refs = crate::RefStore::for_linked_worktree(git_dir, common_dir, repo.object_hash());
+        let head = refs
+            .find("HEAD")
+            .or_raise(|| message!("Could not read HEAD for the worktree at \"{}\"", path.display()))?;
+        let valid_target = head
+            .target
+            .try_name()
+            .is_none_or(|name| name.as_bstr().starts_with(b"refs/"));
+        ensure!(
+            head.name.as_bstr() == "HEAD" && valid_target,
+            message!("Expected a valid HEAD for the worktree at \"{}\"", path.display()).corrupted()
+        );
+        Ok(())
+    }
+}
 /// Remove linked worktrees.
 #[cfg(feature = "worktree-mutation")]
 pub mod remove;
@@ -92,13 +176,11 @@ impl<'repo> crate::Worktree<'repo> {
 
     /// Provide a reason for the locking of this worktree, if it is locked at all.
     ///
-    /// Always `None` for the main worktree.
-    ///
-    /// Note that we squelch errors in case the file cannot be read in which case the
-    /// reason is an empty string.
-    pub fn lock_reason(&self) -> Option<BString> {
+    /// Always `Ok(None)` for the main worktree. For linked worktrees, see [`Proxy::lock_reason()`]
+    /// for how the reason is read and when errors are returned.
+    pub fn lock_reason(&self) -> Result<Option<BString>> {
         if self.is_main() {
-            return None;
+            return Ok(None);
         }
         Proxy::new(self.parent, self.parent.git_dir()).lock_reason()
     }
@@ -238,7 +320,8 @@ pub mod pathspec {
         /// Configure pathspecs `patterns` to be matched against, with pathspec attributes read from the worktree and then from the index
         /// if needed.
         ///
-        /// Note that the `empty_patterns_match_prefix` flag of the [parent method](crate::Repository::pathspec()) defaults to `true`.
+        /// Empty, nil (`:`), and exclusion-only pathspecs implicitly include paths only under the
+        /// [repository prefix](crate::Repository::prefix).
         ///
         /// ### Deviation
         ///
@@ -258,11 +341,13 @@ pub mod pathspec {
                 )?
                 .unwrap_or(gitoxide::Pathspec::INHERIT_IGNORE_CASE_DEFAULT);
             self.parent.pathspec(
-                true, /* empty patterns match prefix */
                 patterns,
-                inherit_ignore_case,
                 &index,
                 gix_worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                crate::pathspec::Options {
+                    empty_patterns_match_prefix: true,
+                    inherit_ignore_case,
+                },
             )
         }
     }

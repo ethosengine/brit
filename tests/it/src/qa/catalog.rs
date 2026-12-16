@@ -330,6 +330,14 @@ fn unfiltered_tasks(metadata: &Value, selection: &Value, platform: &str) -> Resu
             vec![command],
         ));
     }
+    if selected.contains(&"gix-odb") && platform == "linux-x86_64" {
+        out.push(Task::new(
+            "odb-threaded-scenarios",
+            "odb-threaded-scenarios",
+            &["tests"],
+            vec![Command::new("just", &["test-odb-threaded-scenarios"])],
+        ));
+    }
     let isolated_tests = core("isolated-tests")?;
     if !isolated_tests.is_empty() {
         out.push(Task::new(
@@ -547,7 +555,7 @@ fn job(metadata: &Value, platform: &str, group: &str, tasks: &[Task]) -> Result<
         ),
         "linux-arm" => (
             "ubuntu-24.04-arm",
-            "arm32v7/debian:stable-slim@sha256:f388bccfe138b76e6f6b8b235bcd00ea9935c8310b40a34592541b4f7a176b39",
+            "arm32v7/debian:stable-slim@sha256:2efbfcdccb4d1082e39e0dc539c296d8b5cbe61eca0ad29652f4c897f4aad61d",
             "armv7-unknown-linux-gnueabihf",
             "arm64",
         ),
@@ -573,12 +581,33 @@ fn job(metadata: &Value, platform: &str, group: &str, tasks: &[Task]) -> Result<
     Ok(row)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheduled {
+    All,
+    /// Tasks whose failure blocks a pull request.
+    Blocking,
+    /// Blocking tasks and dependency advisories, for runs on `main`. Advisory failures usually
+    /// come from dependencies already locked on `main`, not from the change under test.
+    MainBranch,
+}
+
 pub fn ci_plan(
     metadata: &Value,
     selection: &Value,
     platforms: &[String],
     stages: &[String],
     fast_dispatch: bool,
+) -> Result<Value> {
+    scheduled_ci_plan(metadata, selection, platforms, stages, fast_dispatch, Scheduled::All)
+}
+
+pub fn scheduled_ci_plan(
+    metadata: &Value,
+    selection: &Value,
+    platforms: &[String],
+    stages: &[String],
+    fast_dispatch: bool,
+    scheduled: Scheduled,
 ) -> Result<Value> {
     let explicit: BTreeSet<_> = platforms.iter().map(String::as_str).collect();
     let explicit: Vec<_> = explicit.into_iter().collect();
@@ -590,6 +619,7 @@ pub fn ci_plan(
         stages,
         true,
         fast_dispatch || !explicit.is_empty(),
+        scheduled,
     )?;
     plan["downstream"] = if platforms.contains(&"linux-x86_64")
         && selection["tests"].is_null()
@@ -604,7 +634,7 @@ pub fn ci_plan(
 }
 
 pub fn local_plan(metadata: &Value, selection: &Value, platform: &str, stages: &[String]) -> Result<Value> {
-    assignment(metadata, selection, [platform], stages, false, false)
+    assignment(metadata, selection, [platform], stages, false, false, Scheduled::All)
 }
 
 fn assignment<'a>(
@@ -614,13 +644,18 @@ fn assignment<'a>(
     stages: &[String],
     ci: bool,
     wide_native: bool,
+    scheduled: Scheduled,
 ) -> Result<Value> {
     let mut described = Vec::new();
     let mut jobs = Vec::new();
     for platform in platforms {
         let tasks = select(tasks(metadata, selection, platform)?, stages)?;
         let mut grouped: BTreeMap<&str, Vec<Task>> = BTreeMap::new();
-        for task in tasks {
+        for task in tasks.into_iter().filter(|task| match scheduled {
+            Scheduled::All => true,
+            Scheduled::Blocking => task.blocking,
+            Scheduled::MainBranch => task.blocking || task.id == "advisories",
+        }) {
             if !ci || assigned(&task, platform, selection["mode"] == "exhaustive", wide_native) {
                 described.push(json!({"platform": platform, "task": task.json(metadata)?}));
                 grouped.entry(task.group).or_default().push(task);
@@ -1155,6 +1190,57 @@ mod tests {
     }
 
     #[test]
+    fn contending_odb_scenarios_follow_selection_and_run_once_in_ci() -> gix_error::TestResult {
+        let mut metadata = metadata();
+        metadata["packages"].as_array_mut().expect("test packages").push(json!({
+            "name":"gix-odb","id":"path+file:///workspace/gix-odb#0.88.0", "targets":[{"kind":["lib"],"test":true}]
+        }));
+        for (selection, expected) in [
+            (json!({"mode":"fast", "packages":[]}), false),
+            (json!({"mode":"fast", "packages":["gix-path"]}), false),
+            (json!({"mode":"fast", "packages":["gix-odb"]}), true),
+            (json!({"mode":"exhaustive", "packages":[]}), true),
+        ] {
+            let plan = scheduled_ci_plan(&metadata, &selection, &[], &["all".into()], false, Scheduled::All)?;
+            let jobs: Vec<_> = plan["jobs"]
+                .as_array()
+                .expect("plan jobs")
+                .iter()
+                .filter(|job| {
+                    job["tasks"]
+                        .as_array()
+                        .expect("job tasks")
+                        .contains(&json!("odb-threaded-scenarios"))
+                })
+                .collect();
+            assert_eq!(
+                jobs.len(),
+                usize::from(expected),
+                "selected ODB scenarios have exactly one CI owner"
+            );
+            if let Some(job) = jobs.first() {
+                assert_eq!(
+                    job["platform"], "linux-x86_64",
+                    "contention runs on the original CI platform"
+                );
+                assert_eq!(job["just"], true, "the recipe requires Just to be installed");
+                assert_eq!(job["blocking"], true, "contention failures must block merging");
+                let tasks = tasks(&metadata, &selection, "linux-x86_64")?;
+                let task = tasks
+                    .iter()
+                    .find(|task| task.id == "odb-threaded-scenarios")
+                    .expect("contention task");
+                assert_eq!(
+                    task.commands,
+                    vec![Command::new("just", &["test-odb-threaded-scenarios"])],
+                    "CI and local QA run the same contention recipe"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn specialties_follow_manifest_roles_for_new_package_names() -> gix_error::TestResult {
         let mut metadata = metadata();
         metadata["packages"].as_array_mut().expect("test packages").push(json!({
@@ -1236,6 +1322,56 @@ mod tests {
                 "fast compilation selects only packages with untested binaries"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_only_plan_keeps_required_jobs() -> gix_error::TestResult {
+        let mut metadata = metadata();
+        metadata["packages"][0]["metadata"]["qa"]["wasm"] = json!({"targets": ["wasm32-wasip1"]});
+        let selection = json!({"mode":"exhaustive", "packages":[]});
+        let full = scheduled_ci_plan(&metadata, &selection, &[], &["all".into()], false, Scheduled::All)?;
+        let blocking = scheduled_ci_plan(&metadata, &selection, &[], &["all".into()], false, Scheduled::Blocking)?;
+        let full_jobs = full["jobs"].as_array().expect("plan jobs");
+        let required: Vec<_> = full_jobs.iter().filter(|job| job["blocking"] == true).collect();
+        assert!(required.len() < full_jobs.len(), "the full plan includes advisory jobs");
+        assert_eq!(blocking["jobs"], json!(required), "every blocking job is kept");
+        Ok(())
+    }
+
+    #[test]
+    fn main_branch_plan_keeps_required_jobs_and_advisories() -> gix_error::TestResult {
+        let mut metadata = metadata();
+        metadata["packages"][0]["metadata"]["qa"]["wasm"] = json!({"targets": ["wasm32-wasip1"]});
+        let selection = json!({"mode":"exhaustive", "packages":[]});
+        let full = scheduled_ci_plan(&metadata, &selection, &[], &["all".into()], false, Scheduled::All)?;
+        let main_branch = scheduled_ci_plan(
+            &metadata,
+            &selection,
+            &[],
+            &["all".into()],
+            false,
+            Scheduled::MainBranch,
+        )?;
+        let full_jobs = full["jobs"].as_array().expect("plan jobs");
+        let advisories = |job: &&Value| job["tasks"] == json!(["advisories"]);
+        assert!(
+            full_jobs.iter().any(|job| advisories(&job) && job["blocking"] == false),
+            "the full plan includes the nonblocking advisories job"
+        );
+        let kept: Vec<_> = full_jobs
+            .iter()
+            .filter(|job| job["blocking"] == true || advisories(job))
+            .collect();
+        assert!(
+            kept.len() < full_jobs.len(),
+            "the full plan includes other nonblocking jobs"
+        );
+        assert_eq!(
+            main_branch["jobs"],
+            json!(kept),
+            "every blocking job and the advisories job are kept"
+        );
         Ok(())
     }
 

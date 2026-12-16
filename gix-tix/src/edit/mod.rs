@@ -83,8 +83,6 @@ fn load_graph(
     revisions: &[std::ffi::OsString],
     hidden_revisions: &[std::ffi::OsString],
 ) -> Result<crate::history::HistoryGraph> {
-    use std::sync::atomic::AtomicBool;
-
     let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(crate::history::Authors::default()));
     let mut graph = None;
     crate::history::load(
@@ -93,7 +91,7 @@ fn load_graph(
         hidden_revisions,
         false,
         &authors,
-        &AtomicBool::new(false),
+        || false,
         |event| {
             if let crate::history::Event::Complete(value) = event {
                 graph = Some(value);

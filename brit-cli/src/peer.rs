@@ -159,7 +159,12 @@ fn state_directory() -> Result<(PathBuf, &'static str)> {
 }
 
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
-    let mut lock = gix::lock::File::acquire_to_update_resource(path, gix::lock::acquire::Fail::Immediately, None, 0)?;
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )?;
     serde_json::to_writer(&mut lock, value)?;
     lock.commit()?;
     Ok(())

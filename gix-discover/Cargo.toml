@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-discover"
-version = "0.57.6"
+version = "0.58.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "Discover git repositories and check if a directory is a git repository"
@@ -21,16 +21,17 @@ sha1 = ["gix-ref/sha1"]
 sha256 = ["gix-ref/sha256"]
 
 [dependencies]
-gix-sec = { version = "^0.16.2", path = "../gix-sec", registry = "elohim" }
+gix-sec = { version = "^0.17.0", path = "../gix-sec", registry = "elohim" }
 gix-path = { version = "^0.14.2", path = "../gix-path", registry = "elohim" }
-gix-ref = { version = "^0.69.4", path = "../gix-ref", registry = "elohim" }
+gix-ref = { version = "^0.70.0", path = "../gix-ref", registry = "elohim" }
 gix-fs = { version = "^1.0.1", path = "../gix-fs", registry = "elohim", features = ["unstable"] }
 gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim" }
+gix-utils = { version = "^0.5.3", registry = "elohim", path = "../gix-utils" }
 
 bstr = { version = "1.12.0", default-features = false, features = ["std", "unicode"] }
 
 [target.'cfg(windows)'.dependencies]
-dunce = "1.0.3"
+dunce = "1.0.5"
 
 [dev-dependencies]
 insta = "1.46.3"

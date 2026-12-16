@@ -31,7 +31,7 @@ pub(super) mod function {
         let repo = gix::open(worktree_dir)?;
 
         let suspect: gix::ObjectId = repo.head()?.into_peeled_id()?.into();
-        let cache: Option<gix::commitgraph::Graph> = repo.commit_graph_if_enabled()?;
+        let mut graph = repo.revision_graph()?;
         let mut resource_cache = repo.diff_resource_cache_for_tree_diff()?;
         let diff_algorithm = repo.diff_algorithm()?;
 
@@ -49,11 +49,13 @@ pub(super) mod function {
         // `gitoxide_core::repository::blame`.
         let file = gix::path::os_str_into_bstr(file)?;
         let specs = repo.pathspec(
-            false,
             [file],
-            true,
             &index,
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping.adjust_for_bare(repo.is_bare()),
+            gix::pathspec::Options {
+                inherit_ignore_case: true,
+                ..Default::default()
+            },
         )?;
         // TODO: there should be a way to normalize paths without going through patterns, at least in this case maybe?
         //       `Search` actually sorts patterns by excluding or not, all that can lead to strange results.
@@ -67,7 +69,7 @@ pub(super) mod function {
         let outcome = gix::blame::file(
             &repo.objects,
             gix::blame::Start::Commit(suspect),
-            cache,
+            &mut graph,
             &mut resource_cache,
             file.as_bstr(),
             options,

@@ -1,5 +1,4 @@
 use crate::error::message;
-use std::sync::atomic::AtomicBool;
 
 use crate::{
     Error, Repository, Result,
@@ -24,11 +23,18 @@ pub struct Options {
     /// If immediate output of entries in any order is desired, this should be `None`,
     /// along with `rewrites` being `None` as well.
     pub sorting: Option<gix_status::index_as_worktree_with_renames::Sorting>,
-    /// If not `None`, the options to configure the directory walk, determining how its results will look like.
+    /// Options for the walk that reports untracked and, if requested, ignored entries.
     ///
-    /// If `None`, only modification checks are performed.
+    /// If `None`, only tracked-file modification checks are performed. Use [`Repository::dirwalk_options()`]
+    /// to obtain defaults for this repository.
     ///
-    /// Can be instantiated with [Repository::dirwalk_options()].
+    /// Setting [`for_deletion`](crate::dirwalk::Options::for_deletion) changes how status walks the worktree
+    /// and reports entries, but does not remove anything. For example, with directory collapsing enabled,
+    /// ordinary status can report `sample/` for an untracked `sample/remove` alongside an ignored `sample/cache/`.
+    /// In deletion mode, status reports `sample/remove` instead if `sample/cache/` is to be kept. Deletion mode
+    /// also aborts the walk on directory read errors instead of skipping unreadable directories.
+    ///
+    /// For cleanup, use [`Repository::clean()`] rather than treating status output as a list of paths to remove.
     pub dirwalk_options: Option<crate::dirwalk::Options>,
     /// If `Some(_)`, along with `Some(_)` in `dirwalk_options`, rewrite tracking will be performed between the
     /// index and the working tree.
@@ -64,7 +70,7 @@ impl Repository {
     /// * `patterns`
     ///     - Optional patterns to use to limit the paths to look at. If empty, all paths are considered.
     /// * `delegate`
-    ///     - The sink for receiving all status data.
+    ///     - Receives status data and can stop the operation by returning [`std::ops::ControlFlow::Break`].
     /// * `compare`
     ///     - The implementations for fine-grained control over what happens if a hash must be recalculated.
     /// * `submodule`
@@ -72,9 +78,22 @@ impl Repository {
     /// * `progress`
     ///     - A progress indication for index modification checks.
     /// * `should_interrupt`
-    ///     - A flag to stop the whole operation.
+    ///     - A predicate that requests cancellation when it returns `true`.
     /// * `options`
     ///     - Additional configuration for all parts of the operation.
+    ///
+    /// ### Deviation
+    ///
+    /// When an optional clean filter cannot be applied, `git status` compares without it and can
+    /// report a file as modified even if the filtered contents would match the index. A required
+    /// clean-filter failure aborts `git status` instead.
+    ///
+    /// If a named clean filter cannot be applied when checking a tracked file or initially hashing a rewrite
+    /// candidate, this method reports the failure to
+    /// [`VisitEntry::visit_entry_error()`](gix_status::index_as_worktree_with_renames::VisitEntry::visit_entry_error).
+    /// The [`status`](Repository::status()) iterator yields an error item rather than a modification,
+    /// leaving it to the caller to decide how to handle the path. A failure during rewrite similarity
+    /// scoring is instead returned as a scan error.
     ///
     /// ### Note
     ///
@@ -92,7 +111,7 @@ impl Repository {
         compare: impl CompareBlobs<Output = T> + Send + Clone,
         submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
         progress: &mut dyn gix_utils::progress::Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: impl Fn() -> bool + Sync,
         options: Options,
     ) -> Result<gix_status::index_as_worktree_with_renames::Outcome>
     where
@@ -113,14 +132,14 @@ impl Repository {
 
         let cwd = self.current_dir();
         let git_dir_realpath = crate::path::realpath_opts(self.git_dir(), cwd, crate::path::realpath::MAX_SYMLINKS)?;
-        let fs_caps = self.filesystem_options()?;
+        let fs_caps = self.config.fs_capabilities(None)?;
         let fscache = config::tree::Core::FS_CACHE
             .enrich_error(self.config.resolved.boolean(config::tree::Core::FS_CACHE))
             .with_lenient_default(self.config.lenient_config)?
             // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
             .unwrap_or(cfg!(windows));
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
-        let resource_cache = crate::diff::resource_cache(
+        let mut resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
             attrs_and_excludes.inner,
@@ -129,6 +148,10 @@ impl Repository {
                 new_root: Some(workdir.to_owned()),
             },
         )?;
+        resource_cache
+            .filter
+            .worktree_filter
+            .set_fail_on_clean_filter_error(true);
 
         let out = gix_status::index_as_worktree_with_renames(
             index,
@@ -141,13 +164,13 @@ impl Repository {
             gix_status::index_as_worktree_with_renames::Context {
                 pathspec: pathspec.search,
                 resource_cache,
-                should_interrupt,
                 dirwalk: gix_status::index_as_worktree_with_renames::DirwalkContext {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
                 },
             },
+            should_interrupt,
             gix_status::index_as_worktree_with_renames::Options {
                 sorting: options.sorting,
                 tracked_file_modifications: gix_status::index_as_worktree::Options {
@@ -174,13 +197,14 @@ impl Repository {
         index: &gix_index::State,
         options: Option<&crate::dirwalk::Options>,
     ) -> Result<crate::Pathspec<'_>> {
-        let empty_patterns_match_prefix = options.is_some_and(|opts| opts.empty_patterns_match_prefix);
         self.pathspec(
-            empty_patterns_match_prefix,
             patterns,
-            true, /* inherit ignore case */
             index,
             crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            crate::pathspec::Options {
+                empty_patterns_match_prefix: options.is_some_and(|opts| opts.empty_patterns_match_prefix),
+                inherit_ignore_case: true,
+            },
         )
     }
 }
@@ -219,6 +243,7 @@ impl Clone for BuiltinSubmoduleStatus {
 
 ///
 mod submodule_status {
+    use std::ops::ControlFlow;
 
     use crate::{Result, config::cache::util::ApplyLeniency};
     use crate::{
@@ -301,10 +326,11 @@ mod submodule_status {
             };
             let (ignore, check_dirty) = match self.mode {
                 Submodule::AsConfigured { check_dirty } => {
-                    // diff.ignoreSubmodules is the global setting, and if it exists, it overrides the submodule's own ignore setting.
+                    // An eligible diff.ignoreSubmodules setting overrides the submodule's own ignore setting.
                     let global_ignore = repo
-                        .config_snapshot()
-                        .string(config::tree::Diff::IGNORE_SUBMODULES)
+                        .config
+                        .resolved
+                        .string_filter(config::tree::Diff::IGNORE_SUBMODULES, repo.filter_config_section())
                         .map(|value| config::tree::Diff::IGNORE_SUBMODULES.try_into_ignore(value))
                         .transpose()
                         .with_leniency(repo.config.lenient_config)?;
@@ -335,8 +361,10 @@ mod submodule_status {
                     let Some(git_dir) = crate::submodule::git_dir_from_worktree_gitdir(&worktree_gitdir, true)? else {
                         return Ok(None);
                     };
-                    let Some(sm_repo) = crate::submodule::open(&repo, &git_dir, rela_path)? else {
-                        return Ok(None);
+                    let sm_repo = match crate::submodule::open(&repo, &git_dir, rela_path)? {
+                        ControlFlow::Break(git_dir) => return Err(crate::open::related_repository_skipped(&git_dir)),
+                        ControlFlow::Continue(None) => return Ok(None),
+                        ControlFlow::Continue(Some(repo)) => repo,
                     };
                     crate::submodule::Status {
                         state: crate::submodule::State {
@@ -371,17 +399,7 @@ mod submodule_status {
 /// Changes to the index are collected and it's possible to write the index back using [Outcome::write_changes()](crate::status::Outcome).
 /// Note that these changes are not observable, they will always be kept.
 ///
-/// ### Parallel Operation
-///
-/// Note that without the `parallel` feature, the iterator becomes 'serial', which means all status will be computed in advance
-/// and it's non-interruptible, yielding worse performance for is-dirty checks for instance as interruptions won't happen.
-/// It's a crutch that is just there to make single-threaded applications possible at all, as it's not really an iterator
-/// anymore. If this matters, better run [Repository::index_worktree_status()] by hand as it provides all control one would need,
-/// just not as an iterator.
-///
-/// Also, even with `parallel` set, the first call to `next()` will block until there is an item available, without a chance
-/// to interrupt unless [`status::Platform::should_interrupt_*()`](crate::status::Platform::should_interrupt_shared()) was
-/// configured.
+/// See [`crate::status::Iter`] for how cancellation is reported.
 pub struct Iter {
     inner: crate::status::Iter,
 }
@@ -406,10 +424,8 @@ pub enum Item {
     DirectoryContents {
         /// The entry found during the disk traversal.
         entry: gix_dir::Entry,
-        /// `collapsed_directory_status` is `Some(dir_status)` if this `entry` was part of a directory with the given
-        /// `dir_status` that wasn't the same as the one of `entry` and if [gix_dir::walk::Options::emit_collapsed] was
-        /// [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
-        /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
+        /// The status of the directory that `entry` was collapsed into when
+        /// [`crate::dirwalk::Options::emit_collapsed()`] is enabled, or `None` if `entry` wasn't collapsed.
         collapsed_directory_status: Option<gix_dir::entry::Status>,
     },
     /// The rewrite tracking discovered a match between a deleted and added file, and considers them equal enough,
@@ -425,10 +441,8 @@ pub enum Item {
         /// Note that its [`rela_path`](gix_dir::EntryRef::rela_path) is the destination of the rewrite, and the current
         /// location of the entry.
         dirwalk_entry: gix_dir::Entry,
-        /// `collapsed_directory_status` is `Some(dir_status)` if this `dirwalk_entry` was part of a directory with the given
-        /// `dir_status` that wasn't the same as the one of `dirwalk_entry` and if [gix_dir::walk::Options::emit_collapsed] was
-        /// [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
-        /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
+        /// The status of the directory that `dirwalk_entry` was collapsed into when
+        /// [`crate::dirwalk::Options::emit_collapsed()`] is enabled, or `None` if `dirwalk_entry` wasn't collapsed.
         dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
         /// The object id as it would appear if the entry was written to the object database, specifically hashed in order to determine equality.
         /// Note that it doesn't (necessarily) exist in the object database, and is `None` if hashing was not performed or the file could not be read.
@@ -468,10 +482,8 @@ pub enum RewriteSource {
         ///
         /// Note that its [`rela_path`](gix_dir::EntryRef::rela_path) is the source of the rewrite.
         source_dirwalk_entry: gix_dir::Entry,
-        /// `collapsed_directory_status` is `Some(dir_status)` if this `source_dirwalk_entry` was part of a directory with the given
-        /// `dir_status` that wasn't the same as the one of `source_dirwalk_entry` and
-        /// if [gix_dir::walk::Options::emit_collapsed] was [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
-        /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
+        /// The status of the directory that `source_dirwalk_entry` was collapsed into when
+        /// [`crate::dirwalk::Options::emit_collapsed()`] is enabled, or `None` if `source_dirwalk_entry` wasn't collapsed.
         source_dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
         /// The object ID as it would appear in the object database, or `None` if its hash is unavailable.
         /// It's the same available ID as [`dirwalk_entry_id`](Item::Rewrite), or `similarity` is `Some(_)` to indicate that the copy
@@ -659,13 +671,12 @@ pub mod iter {
 
     /// Access
     impl super::Iter {
-        /// Return the outcome of the iteration, or `None` if the iterator isn't fully consumed.
+        /// Return the scan outcome if available. See [`crate::status::Iter::outcome_mut()`] for details.
         pub fn outcome_mut(&mut self) -> Option<&mut crate::status::Outcome> {
             self.inner.out.as_mut()
         }
 
-        /// Turn the iterator into the iteration outcome, which is `None` on error or if the iteration
-        /// isn't complete.
+        /// Consume the iterator and return the scan outcome, if available as described in [`Self::outcome_mut()`].
         pub fn into_outcome(mut self) -> Option<crate::status::Outcome> {
             self.inner.out.take()
         }

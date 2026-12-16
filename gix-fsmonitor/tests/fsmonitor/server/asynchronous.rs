@@ -33,7 +33,7 @@ async fn ipc_helpers_wait_for_a_busy_pipe_without_blocking_the_executor() -> Tes
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(2), &mut request).await??;
-        handle.shutdown()?;
+        tokio::task::spawn_blocking(move || handle.shutdown()).await??;
     }
     Ok(())
 }
@@ -63,22 +63,39 @@ async fn both_frontends_preserve_tokens_paths_and_native_client_interoperability
             baseline.ends_with(b"\0/\0"),
             "unknown tokens request a full baseline on both frontends"
         );
-        let previous = token(&baseline)?.to_vec();
-        std::fs::write(fixture.worktree.join("changed"), b"data")?;
-        let response = client::daemon::query_async(
-            &endpoint,
-            previous.as_bstr(),
-            async || {
-                panic!("ready servers never require startup");
-            },
-            Default::default(),
-        )
-        .await?;
-        if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        let mut previous = baseline;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for attempt in 0.. {
+            let changed = format!("changed-{attempt}");
+            std::fs::write(fixture.worktree.join(&changed), b"data")?;
+            let response = client::daemon::query_async(
+                &endpoint,
+                token(&previous)?.as_bstr(),
+                async || {
+                    panic!("ready servers never require startup");
+                },
+                Default::default(),
+            )
+            .await?;
+            if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+                break;
+            }
+            if !response.ends_with(b"\0/\0") {
+                assert!(
+                    response.split(|byte| *byte == 0).any(|path| path == changed.as_bytes()),
+                    "a same-stream fence publishes preceding worktree writes (async server: {asynchronous}): {:?}",
+                    response.as_bstr()
+                );
+                break;
+            }
+            // Startup events can invalidate the baseline before the first incremental query.
             assert!(
-                response.split(|byte| *byte == 0).any(|path| path == b"changed"),
-                "a same-stream fence publishes preceding worktree writes"
+                Instant::now() < deadline,
+                "native synchronization must produce an incremental reply (async server: {asynchronous}): {:?}",
+                response.as_bstr()
             );
+            previous = response;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let path = endpoint.clone();
         let reply = tokio::task::spawn_blocking(move || ipc::query(&path, Request::Message(b""))).await??;
@@ -92,6 +109,10 @@ async fn both_frontends_preserve_tokens_paths_and_native_client_interoperability
             "flush invalidates journal history in both frontends"
         );
         assert!(
+            ipc::is_running_async(&endpoint).await?,
+            "a connect-and-close probe also works after a completed exchange"
+        );
+        assert!(
             ipc::query_async(&endpoint, Request::Quit).await?.is_empty(),
             "quit acknowledges cleanup"
         );
@@ -99,7 +120,7 @@ async fn both_frontends_preserve_tokens_paths_and_native_client_interoperability
             handle.wait().await?;
         }
         if let Some(handle) = blocking {
-            handle.wait()?;
+            tokio::task::spawn_blocking(move || handle.wait()).await??;
         }
         assert!(!ipc::is_running_async(&endpoint).await?, "quit releases the endpoint");
     }
@@ -190,7 +211,8 @@ async fn startup_failure_and_dropped_handles_allow_replacement() -> TestResult {
 async fn cancelling_startup_does_not_leave_an_endpoint_owned() -> TestResult {
     let fixture = Fixture::new()?;
     let endpoint = fixture.context().endpoint;
-    let startup_lock = gix_lock::Marker::acquire_to_hold_resource(&endpoint, Default::default(), None, 0)?;
+    let startup_lock =
+        gix_lock::Marker::acquire_to_hold_resource(&endpoint, Default::default(), None, Default::default())?;
     let result = tokio::time::timeout(
         Duration::from_millis(10),
         server::asynchronous::spawn(fixture.context(), Default::default()),

@@ -16,18 +16,16 @@ impl<T: gix_object::Find> Source for T {
     }
 }
 
-pub(super) fn find<'cache, 'buf>(
-    cache: Option<&'cache gix_commitgraph::Graph>,
-    objects: &impl Source,
-    id: &gix_hash::oid,
-    buffer: &'buf mut Buffer,
-) -> Result<crate::commit::Either<'buf, 'cache>> {
-    use crate::commit::Either;
-    match cache.and_then(|cache| cache.commit_by_id(id).map(Either::CachedCommit)) {
-        Some(commit) => {
-            buffer.clear();
-            Ok(commit)
-        }
-        None => objects.find_commit(id, buffer).map(Either::CommitRefIter),
+/// Use the same commit view (including grafts) to paint the hidden frontier.
+pub(super) struct FrontierSource<'a, T>(pub &'a T);
+
+impl<T: Source> gix_object::find::Source for FrontierSource<'_, T> {
+    fn try_find<'a>(&self, id: &gix_hash::oid, buffer: &'a mut Buffer) -> Result<Option<gix_object::Data<'a>>> {
+        let commit = self.0.find_commit(id, buffer)?;
+        Ok(Some(gix_object::Data {
+            kind: gix_object::Kind::Commit,
+            data: commit.remaining_bytes(),
+            object_hash: id.kind(),
+        }))
     }
 }

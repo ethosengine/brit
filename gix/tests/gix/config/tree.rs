@@ -67,6 +67,7 @@ mod keys {
             (&gix::config::tree::gpg::Ssh::PROGRAM, BStr::new(b"ssh-keygen")),
             (&gix::config::tree::Commit::GPG_SIGN, BStr::new(b"false")),
             (&gix::config::tree::gitoxide::Core::SHALLOW_FILE, BStr::new(b"shallow")),
+            (&gix::config::tree::gitoxide::Objects::REFRESH_AFTER, BStr::new(b"1000")),
             (
                 &gix::config::tree::gitoxide::Objects::REPLACE_REF_BASE,
                 BStr::new(b"refs/replace/"),
@@ -854,19 +855,22 @@ mod core {
 
     #[test]
     fn shared_repository() -> TestResult {
+        use gix::fs::SharedPermissions::{Everybody, Explicit, Group, Umask};
+
         for (value, expected) in [
-            (None, 0o660),
-            (Some("umask"), 0),
-            (Some("false"), 0),
-            (Some("0"), 0),
-            (Some("group"), 0o660),
-            (Some("true"), 0o660),
-            (Some("1"), 0o660),
-            (Some("all"), 0o664),
-            (Some("world"), 0o664),
-            (Some("everybody"), 0o664),
-            (Some("2"), 0o664),
-            (Some("0640"), -0o640),
+            (None, Group),
+            (Some("umask"), Umask),
+            (Some("false"), Umask),
+            (Some("0"), Umask),
+            (Some("group"), Group),
+            (Some("true"), Group),
+            (Some("1"), Group),
+            (Some("all"), Everybody),
+            (Some("world"), Everybody),
+            (Some("everybody"), Everybody),
+            (Some("2"), Everybody),
+            (Some("0640"), Explicit(0o640)),
+            (Some(" 0660"), Explicit(0o660)),
         ] {
             assert_eq!(
                 Core::SHARED_REPOSITORY.try_into_shared_repository(value)?,
@@ -1013,7 +1017,13 @@ mod core {
     fn abbrev() -> TestResult {
         let object_hash = gix_hash::Kind::Sha1;
         assert_eq!(Core::ABBREV.try_into_abbreviation("4", object_hash)?, Some(4));
-        for (input, expected) in [("0x4", 4), ("010", 8), ("0b100", 4), ("40", 40)] {
+        for (input, expected) in [
+            ("0x4", 4),
+            ("010", 8),
+            ("0b100", 4),
+            ("40", 40),
+            (" \t\n\r\x0b\x0c7", 7),
+        ] {
             assert_eq!(
                 Core::ABBREV.try_into_abbreviation(input, object_hash)?,
                 Some(expected),
@@ -1021,11 +1031,7 @@ mod core {
             );
         }
         assert_eq!(Core::ABBREV.try_into_abbreviation("auto", object_hash)?, None);
-        assert_eq!(
-            Core::ABBREV.try_into_abbreviation(" auto ", object_hash)?,
-            None,
-            "automatic abbreviation still ignores surrounding whitespace"
-        );
+
         assert_eq!(
             Core::ABBREV.try_into_abbreviation("AUto", object_hash)?,
             None,
@@ -1039,16 +1045,38 @@ mod core {
 
         insta::assert_debug_snapshot!(Core::ABBREV
                 .try_into_abbreviation("   ", object_hash)
-                .expect_err("abbrev"), "abbrev", @"Invalid value for 'core.abbrev' = '   '. It must be between 4 and 40");
-        for input in ["0", "0k", "off"] {
+                .expect_err("whitespace alone is not an abbreviation length"), "whitespace-only values retain the integer parse error", @r#"
+        Invalid value for 'core.abbrev' = '   '. It must be between 4 and 40
+
+        Caused by:
+            0: Integers needs to be positive or negative numbers which may have a suffix like 1k, 42, or 50G, input="   "
+        "#);
+        for input in ["", "NO", "off"] {
             assert_eq!(
                 Core::ABBREV.try_into_abbreviation(input, object_hash)?,
                 Some(object_hash.len_in_hex()),
                 "false values still disable abbreviation"
             );
         }
-        for invalid in ["foo", "-1", "3", "41", "1k", "9223372036854775807k"] {
-            assert!(Core::ABBREV.try_into_abbreviation(invalid, object_hash).is_err());
+        for invalid in [
+            "foo",
+            "-1",
+            "0",
+            "0k",
+            "3",
+            "41",
+            "1k",
+            "9223372036854775807k",
+            " auto ",
+            "auto\u{a0}",
+            " false",
+            "7 ",
+            "\u{a0}7",
+        ] {
+            assert!(
+                Core::ABBREV.try_into_abbreviation(invalid, object_hash).is_err(),
+                "invalid abbreviation {invalid:?} must not be accepted"
+            );
         }
         Ok(())
     }
@@ -1274,6 +1302,10 @@ mod extensions {
             None,
         );
         assert!(Extensions::OBJECT_FORMAT.validate("invalid".into()).is_err());
+        assert!(
+            Extensions::COMPAT_OBJECT_FORMAT.validate("invalid".into()).is_err(),
+            "the compatibility extension also requires a known object format"
+        );
         Ok(())
     }
 }
@@ -1545,13 +1577,18 @@ mod gpg {
             assert_eq!(key.default_value(), Some(expected), "default for {key:?}");
         }
         #[cfg(feature = "command")]
-        for valid in ["undefined", "NEVER", "Marginal", "fully", " ultimate "] {
+        for valid in ["undefined", "NEVER", "Marginal", "fully", "ultimate"] {
             assert!(
                 Gpg::MIN_TRUST_LEVEL.validate(valid.into()).is_ok(),
                 "Git accepts {valid} as a minimum trust level"
             );
         }
-        assert!(Gpg::MIN_TRUST_LEVEL.validate("unknown".into()).is_err());
+        for invalid in ["unknown", " ultimate ", "fully\u{a0}"] {
+            assert!(
+                Gpg::MIN_TRUST_LEVEL.validate(invalid.into()).is_err(),
+                "Git rejects {invalid:?} as a minimum trust level"
+            );
+        }
     }
 }
 
@@ -1683,23 +1720,16 @@ mod gitoxide {
         }
     }
     mod objects {
+        use std::time::Duration;
+
         use gix::config::tree::{Key, gitoxide};
         use gix_testtools::TestResult;
 
         #[test]
-        fn alloc_limit() -> TestResult {
+        fn refresh_after() -> TestResult {
             assert_eq!(
-                gitoxide::Objects::ALLOC_LIMIT.validated_assignment("16m".into())?,
-                "gitoxide.objects.allocLimit=16m"
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn alloc_limit_if_reduced_trust() -> TestResult {
-            assert_eq!(
-                gitoxide::Objects::ALLOC_LIMIT_IF_REDUCED_TRUST.validated_assignment("16m".into())?,
-                "gitoxide.objects.allocLimitIfReducedTrust=16m"
+                gitoxide::Objects::REFRESH_AFTER.validated_assignment_fmt(&Duration::from_secs(1).as_millis())?,
+                "gitoxide.objects.refreshAfter=1000"
             );
             Ok(())
         }

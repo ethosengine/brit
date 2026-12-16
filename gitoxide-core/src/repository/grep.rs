@@ -37,7 +37,15 @@ pub fn grep(
     let source = Source::deferred(repo);
     let tree_id = source.peel(repo.rev_parse_single(revision)?.detach(), Kind::Tree)?;
     let index = repo.index_from_tree(&tree_id)?;
-    let mut pathspec = repo.pathspec(true, paths, false, &index, attributes::Source::IdMapping)?;
+    let mut pathspec = repo.pathspec(
+        paths,
+        &index,
+        attributes::Source::IdMapping,
+        gix::pathspec::Options {
+            empty_patterns_match_prefix: true,
+            inherit_ignore_case: false,
+        },
+    )?;
     let prefix = repo.prefix()?;
     let quote_high = quote_path(repo)?;
     let mut buffer = Buffer::default();
@@ -47,7 +55,7 @@ pub fn grep(
             bail!(message("grep interrupted"));
         }
         let path = entry.path(&index);
-        if !matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) || !pathspec.is_included(path, Some(false)) {
+        if !matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) || !pathspec.is_included(path, Some(false))? {
             continue;
         }
         let blob = source.load(&entry.id, &mut buffer)?;

@@ -384,7 +384,7 @@ fn line_counts_for_change(
         FileChange::Worktree { old, new } => {
             let cache = worktree_cache.ok_or_raise(|| message("a working tree is required to count changed lines"))?;
             set_worktree_resources(repository, cache, old.as_ref(), new.as_ref())?;
-            gix::object::blob::diff::Platform { resource_cache: cache }.line_counts()?
+            gix::object::blob::diff::Platform::new(cache).line_counts()?
         }
         FileChange::Unavailable(_) => None,
     };
@@ -1168,7 +1168,7 @@ fn event_loop(
     }
     let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(Authors::default()));
     let initial_history_is_bare = repository_is_bare;
-    let (cancelled, receiver) = start_history(
+    let (cancel_history, receiver) = start_history(
         repository,
         &revisions,
         if show_hidden { &[] } else { &hide },
@@ -2545,7 +2545,7 @@ fn event_loop(
                     }
                     WorktrunkInput::Cancel { force: false } if disarm_only => {}
                     WorktrunkInput::Cancel { force } if force || background_task.is_none() => {
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel_history();
                         return Ok(EventLoopExit::Quit(None));
                     }
                     WorktrunkInput::Cancel { .. } => {
@@ -2705,7 +2705,7 @@ fn event_loop(
                             urgent = true;
                             continue;
                         };
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel_history();
                         return Ok(EventLoopExit::Promote(path));
                     }
                     WorktrunkInput::Promote if switching_blocked => {
@@ -2716,7 +2716,7 @@ fn event_loop(
                             .selected_path()
                             .ok_or_raise(|| message("worktree selection disappeared"))?
                             .to_owned();
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel_history();
                         return Ok(EventLoopExit::Promote(path));
                     }
                 }
@@ -3589,7 +3589,7 @@ fn event_loop(
                 app.cancel_held_prefix();
             }
             match effect {
-                Effect::Cancel => cancelled.store(true, Ordering::Relaxed),
+                Effect::Cancel => cancel_history(),
                 direction @ (Effect::Undo | Effect::Redo) => {
                     let undoing = matches!(direction, Effect::Undo);
                     fill_repository.retain = false;
@@ -5075,7 +5075,7 @@ fn fetch_remote(
     phase.set(15);
     phase.set_name("remote enumeration");
     fetch
-        .receive(&mut progress, &AtomicBool::default())
+        .receive(&mut progress, &|| false)
         .or_raise(|| message!("could not fetch from {remote_name}"))?;
     phase.set(95);
     phase.set_name("finalizing refs");
@@ -5128,7 +5128,7 @@ fn push_branch(
                     directory.join(gix::path::from_bstr(relative)?),
                     gix::lock::acquire::Fail::Immediately,
                     Some(directory.to_owned()),
-                    0,
+                    Default::default(),
                 )
                 .or_raise(|| message!("cannot push {branch}: could not lock {name}"))?,
             );
@@ -5303,7 +5303,7 @@ fn start_history(
     hidden_revisions: &[OsString],
     include_worktrees: bool,
     authors: SharedAuthors,
-) -> (Arc<AtomicBool>, mpsc::Receiver<Result<Event>>) {
+) -> (impl Fn() + use<>, mpsc::Receiver<Result<Event>>) {
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
     let (sender, receiver) = mpsc::channel();
@@ -5318,14 +5318,14 @@ fn start_history(
             &hidden_revisions,
             include_worktrees,
             &authors,
-            &worker_cancelled,
+            || worker_cancelled.load(Ordering::Relaxed),
             |event| sender.send(Ok(event)).is_ok(),
         );
         if let Err(err) = result {
             let _ = sender.send(Err(err));
         }
     }));
-    (cancelled, receiver)
+    (move || cancelled.store(true, Ordering::Relaxed), receiver)
 }
 
 fn start_worktree_metadata(
@@ -5831,7 +5831,6 @@ fn active_branch_name(refs: &history::RefSnapshot) -> Option<BString> {
 fn push_remote_name(repository: &gix::Repository, branch: &BStr) -> BString {
     repository
         .branch_remote_name(branch, gix::remote::Direction::Push)
-        .map(|name| name.as_bstr().to_owned())
         .or_else(|| repository.remote_default_name(gix::remote::Direction::Push))
         .unwrap_or_else(|| "origin".into())
 }
@@ -6475,7 +6474,7 @@ fn open_repository(repository_path: &Path, bare: bool, isolated: bool) -> Result
 
 fn configured_author_identity(repository: &gix::Repository) -> Option<gix::actor::Identity> {
     match repository.author() {
-        Some(Ok(author)) => Some(author.actor().trim().to_owned()),
+        Some(Ok(author)) => Some(author.actor().to_owned()),
         Some(Err(err)) => {
             tracing::warn!(error = %err, "could not resolve configured Git author");
             None
@@ -6835,7 +6834,11 @@ fn built_in_diff(path: &PathChange, change: &FileChange, rendered: Option<BStrin
     if binary {
         lines.push("Binary files differ".into());
     } else if let Some(rendered) = rendered {
-        lines.extend(rendered.lines().map(BString::from));
+        lines.extend(
+            rendered
+                .lines_with_terminator()
+                .map(|line| BString::from(line.strip_suffix(b"\n").unwrap_or(line))),
+        );
     }
     BuiltInDiff::new(
         format!("{} {}", path.kind.letter(), path.path.to_str_lossy()).into(),
@@ -8276,11 +8279,10 @@ fn load_staged_changes_without_lines(repository: &gix::Repository) -> Result<Cha
         .or_raise(|| message("could not open index for staged status"))?;
     let mut pathspec = repository
         .pathspec(
-            false,
             None::<&str>,
-            false,
             &index,
             gix::worktree::stack::state::attributes::Source::IdMapping,
+            Default::default(),
         )
         .or_raise(|| message("could not initialize staged status pathspec"))?;
     let mut raw = Vec::new();
@@ -8436,7 +8438,10 @@ fn update_worktree_changes(
             load_unstaged_changes_without_lines(repository, patterns)?,
             line_diff_pool,
         )?;
-        let ignore_case = repository.filesystem_options()?.ignore_case;
+        let ignore_case = repository
+            .config_snapshot()
+            .boolean("core.ignoreCase")
+            .unwrap_or_default();
         replace_cached_changes(repository, cached, unstaged, |change| {
             change.group == ChangeGroup::Unstaged
                 && scopes
@@ -10125,7 +10130,7 @@ mod tests {
                         repository.common_dir().join(&reference),
                         gix::lock::acquire::Fail::Immediately,
                         Some(repository.common_dir().to_owned()),
-                        0,
+                        Default::default(),
                     )
                 })
                 .transpose()?;
@@ -10429,6 +10434,20 @@ mod tests {
                 .as_ref()
                 .map(|name| name.as_bstr()),
             Some(b"upstream".as_bstr())
+        );
+        drop(repository);
+
+        assert!(git(&["config", "branch.main.remote", "./direct.git"])?.success());
+        let repository = test_repository::open(fixture.path())?;
+        assert_eq!(
+            history::snapshot(&repository, &[], &[], false)?.fetch_remote,
+            Some(BString::from("./direct.git")),
+            "a direct destination takes precedence over the default named remote for fetch"
+        );
+        assert_eq!(
+            push_remote_name(&repository, b"main".as_bstr()),
+            "./direct.git",
+            "a direct destination takes precedence over the default named remote for push"
         );
         drop(repository);
 
@@ -10911,7 +10930,7 @@ mod tests {
             &[],
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 if let Event::Complete(value) = event {
                     graph = Some(value);
@@ -10984,7 +11003,7 @@ mod tests {
             &[],
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 if let Event::Complete(value) = event {
                     graph = Some(value);
@@ -12213,6 +12232,38 @@ added
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn incremental_worktree_status_does_not_write_to_the_worktree() -> gix_error::TestResult {
+        let (root, ()) = gix_testtools::scripted_fixture_read_only_with_post("history.sh", 2, |state| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = state {
+                std::fs::File::open(path)?.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+            }
+            Ok(())
+        })?;
+        let repo = test_repository::open(&root)?;
+        let options = repo
+            .open_options()
+            .clone_without_trust()
+            .filter_config_section(|_| false);
+        let repo = gix::open_opts(&root, options)?;
+        let mut pool = LineDiffPool::new(&root, false, 1);
+        let mut cached = load_worktree_changes(&repo, &mut pool)?;
+        let parts = WorktreeStatusParts {
+            staged: false,
+            scopes: HashSet::from([BString::from("main")]),
+        };
+        let before = std::fs::metadata(&root)?.modified()?;
+        let full_refresh = update_worktree_changes(&repo, &mut cached, &parts, &mut pool)?;
+        assert!(!full_refresh, "the fixture exercises scoped status");
+        assert_eq!(
+            std::fs::metadata(&root)?.modified()?,
+            before,
+            "refreshing the changes pane must not create temporary entries that invalidate the monitor"
+        );
+        Ok(())
+    }
+
     #[test]
     fn incremental_worktree_status_matches_a_full_refresh() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
@@ -12330,6 +12381,30 @@ added
                 "the exit code is retained"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pager_keeps_carriage_returns_in_hunks() -> gix_testtools::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("pager-line-ending.sh")?;
+        let repository = test_repository::open_with(&fixture, ["core.pager=delta"])?;
+        let mut pool = LineDiffPool::new(&fixture, false, 1);
+        let changes = load_worktree_changes(&repository, &mut pool)?;
+        let [path] = changes.paths.as_slice() else {
+            unreachable!("only one file changed");
+        };
+        assert_eq!(path.lines, Some((1, 1)), "changing CRLF to LF replaces one line");
+        let FileDiff::Pager { diff, .. } = prepare_file_diff_with_repository(&repository, &changes.diffs[0], path)?
+        else {
+            unreachable!("the configured pager receives the built-in diff");
+        };
+        let mut patch = Vec::new();
+        diff.write_to(&mut patch)?;
+        assert!(
+            patch.ends_with(b"-b\r\n+b\n"),
+            "the pager receives the difference between CRLF and LF: {:?}",
+            patch.as_bstr()
+        );
         Ok(())
     }
 

@@ -81,7 +81,7 @@ pub(crate) fn checksum(input: &mut impl Read, size: u64) -> Result<String> {
         input,
         size,
         &mut gix::progress::Discard,
-        &gix::interrupt::IS_INTERRUPTED,
+        &gix::interrupt::is_triggered,
     )?
     .to_string())
 }

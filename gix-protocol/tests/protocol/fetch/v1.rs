@@ -76,7 +76,7 @@ async fn fetch_receives_pack_after_ready_with_no_done() -> TestResult {
                 Ok(true)
             },
             progress::Discard,
-            &std::sync::atomic::AtomicBool::new(false),
+            &|| false,
             fetch::Context {
                 handshake: &mut handshake,
                 transport: &mut transport,
@@ -84,11 +84,12 @@ async fn fetch_receives_pack_after_ready_with_no_done() -> TestResult {
                 trace_packetlines: false,
             },
             fetch::Options {
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 shallow_file: temp.path().join("shallow"),
                 shallow: &fetch::Shallow::NoChange,
                 tags: fetch::Tags::None,
                 filter: None,
-                reject_shallow_remote: false,
+                unrequested_shallow_updates: fetch::UnrequestedShallowUpdates::KeepLocal,
             },
         )
         .await?

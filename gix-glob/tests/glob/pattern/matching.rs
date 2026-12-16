@@ -42,16 +42,16 @@ impl<'a> Baseline<'a> {
 }
 
 #[test]
-fn compare_baseline_with_ours() {
-    let dir = gix_testtools::scripted_fixture_read_only("make_baseline.sh").unwrap();
+fn compare_baseline_with_ours() -> gix_testtools::TestResult {
+    let dir = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
     let (mut total_matches, mut total_correct, mut panics) = (0, 0, 0);
     let mut mismatches = Vec::new();
     for (input_file, expected_matches, case) in &[
-        ("git-baseline.match", true, pattern::Case::Sensitive),
-        ("git-baseline.nmatch", false, pattern::Case::Sensitive),
-        ("git-baseline.match-icase", true, pattern::Case::Fold),
+        ("git-baseline.match", Some(true), pattern::Case::Sensitive),
+        ("git-baseline.nmatch", Some(false), pattern::Case::Sensitive),
+        ("git-baseline.icase", None, pattern::Case::Fold),
     ] {
-        let input = std::fs::read(dir.join(*input_file)).unwrap();
+        let input = std::fs::read(dir.join(*input_file))?;
         let mut seen = BTreeSet::default();
 
         for m @ GitMatch {
@@ -62,10 +62,12 @@ fn compare_baseline_with_ours() {
         {
             total_matches += 1;
             assert!(seen.insert(m), "duplicate match entry: {m:?}");
-            assert_eq!(
-                is_match, *expected_matches,
-                "baseline for matches must be {expected_matches} - check baseline and git version: {m:?}"
-            );
+            if let Some(expected_matches) = expected_matches {
+                assert_eq!(
+                    is_match, *expected_matches,
+                    "Git's baseline must agree with the fixture's expected result: {m:?}"
+                );
+            }
             let actual = std::panic::catch_unwind(|| {
                 let pattern = pat(pattern);
                 pattern.matches_repo_relative_path(
@@ -81,7 +83,7 @@ fn compare_baseline_with_ours() {
                     if actual_match == is_match {
                         total_correct += 1;
                     } else {
-                        mismatches.push((pattern.to_owned(), value.to_owned(), is_match, expected_matches));
+                        mismatches.push((pattern.to_owned(), value.to_owned(), actual_match, is_match));
                     }
                 }
                 Err(_) => {
@@ -99,6 +101,7 @@ fn compare_baseline_with_ours() {
         "We perfectly agree with git here"
     );
     assert_eq!(panics, 0);
+    Ok(())
 }
 
 #[test]
@@ -118,14 +121,14 @@ fn compare_whitespace_baseline_with_ours() -> gix_testtools::TestResult {
         assert!(remainder.is_empty(), "each baseline record has five fields");
         assert_eq!(
             records.len(),
-            12,
-            "both classes are tested against all six whitespace bytes"
+            18,
+            "both classes and the literal tab are tested against all six whitespace bytes"
         );
         for record in records {
             let [pattern, source, _line, matched_pattern, value] = record;
             let is_match = !source.is_empty();
             if is_match {
-                assert_eq!(matched_pattern, pattern, "Git matched the requested character class");
+                assert_eq!(matched_pattern, pattern, "Git matched the requested pattern");
             }
             assert_eq!(
                 match_file(&pat(*pattern), *value, case),
@@ -407,6 +410,66 @@ fn pathological_recursive_globstar_matches_at_various_depths() {
         "dir/dir/dir/dir/dir/dir/onfig",
     ] {
         assert!(match_path(&pattern, path, Some(false), Case::Sensitive), "{path:?}");
+    }
+}
+
+#[test]
+fn many_recursive_globs_fail_without_exponential_runtime() {
+    // Like in Git, each `**/a/` used to multiply the time it takes to see that the last component differs by 1.6.
+    let pattern = pat(format!("{}b", "**/a/".repeat(48)).as_str());
+    let dirs = "a/".repeat(50);
+    for case in [Case::Sensitive, Case::Fold] {
+        assert!(
+            !match_file(&pattern, format!("{dirs}c").as_str(), case),
+            "the mismatch is found without trying all ways to distribute the directories"
+        );
+        assert!(
+            match_file(&pattern, format!("{dirs}b").as_str(), case),
+            "more directories than needed are still matched by `**/`"
+        );
+    }
+
+    let pattern = pat(format!("{}b", "**/a/".repeat(128)).as_str());
+    assert!(
+        !match_file(&pattern, format!("{}b", "a/".repeat(128)).as_str(), Case::Sensitive),
+        "the recursion limit prevents the match, and running into it stops all attempts"
+    );
+}
+
+#[test]
+fn shortcuts_agree_with_wildmatch() {
+    use gix_glob::wildmatch::Mode;
+    let patterns = [
+        "*", "**", "*.rs", "*b/c.rs", "*B", "a*", "a**", "a*b", "A*B", "a**b", "a/*", "a/**", "a/*.rs", "a/*b",
+        "a**/b", "a/**/b", "a/**b", "a?*", "a[/b]*", r"a\**", r"a\*",
+    ];
+    let values = [
+        "", "a", "b", "ab", "AB", "axb", "a*", "a/", "a/b", "A/B", "a/xb", "a/x/b", "ax/b", "a/b/c.rs", "ab/c.rs",
+        "a/c.rs", "c.rs",
+    ];
+    for pattern in patterns {
+        let parsed = pat(pattern);
+        assert_eq!(parsed.text, pattern, "the pattern is used as is");
+        for value in values {
+            for mode in [
+                Mode::empty(),
+                Mode::IGNORE_CASE,
+                Mode::NO_MATCH_SLASH_LITERAL,
+                Mode::NO_MATCH_SLASH_LITERAL | Mode::IGNORE_CASE,
+            ] {
+                assert_eq!(
+                    parsed.matches(value.into(), mode),
+                    gix_glob::wildmatch(pattern.into(), value.into(), mode),
+                    "{pattern:?} on {value:?} with {mode:?}: shortcuts must not change the result"
+                );
+            }
+        }
+    }
+    for case in [Case::Sensitive, Case::Fold] {
+        assert!(
+            !match_file(&pat("foo**/bar"), "foo/x/bar", case),
+            "non-leading `**` behaves like `*` and does not match across path separators"
+        );
     }
 }
 

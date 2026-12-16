@@ -1,5 +1,4 @@
 use gix_error::{Result, corruption};
-use std::sync::atomic::AtomicBool;
 
 use gix_error::{ErrorExt, ResultExt, bail, message};
 use gix_parallel as parallel;
@@ -90,7 +89,7 @@ where
         &self,
         pack: &crate::data::File<D>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         processor: Processor,
         Options {
             traversal,
@@ -141,7 +140,7 @@ where
         check: SafetyCheck,
         pack_progress: &mut dyn Progress,
         index_progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId>
     where
         D: crate::FileData + Send + Sync,
@@ -173,7 +172,7 @@ where
         index_entry: &index::Entry,
         processor: &mut impl FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> Result,
         decode_budget: Option<&std::sync::Arc<gix_utils::stream::Budget>>,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<crate::data::decode::entry::Outcome>>
     where
         C: crate::cache::DecodeEntry,
@@ -189,7 +188,7 @@ where
             &|id, _| {
                 self.lookup(id)
                     .map(|index| {
-                        pack.entry(self.pack_offset_at_index(index))
+                        pack.entry(self.pack_offset_at_index(index)?)
                             .map(crate::data::decode::entry::ResolvedBase::InPack)
                     })
                     .transpose()
@@ -203,7 +202,7 @@ where
                         pack_entry,
                         |id| {
                             self.lookup(id)
-                                .map(|index| pack.entry(self.pack_offset_at_index(index)))
+                                .map(|index| pack.entry(self.pack_offset_at_index(index)?))
                                 .transpose()
                         },
                         decode_budget.expect("guarded scratch budget"),
@@ -252,7 +251,7 @@ where
 }
 
 fn process_entry(
-    (check, should_interrupt): (SafetyCheck, &AtomicBool),
+    (check, should_interrupt): (SafetyCheck, &dyn Fn() -> bool),
     object_kind: gix_object::Kind,
     decompressed: &[u8],
     index_entry: &index::Entry,

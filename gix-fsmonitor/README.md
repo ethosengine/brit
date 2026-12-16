@@ -95,9 +95,14 @@ unique cookie and consumes the complete queued batch; missing cookies,
 notification loss, or changed watch coverage require a full scan.
 
 Reported event loss, incomplete delivery fences, and tokens outside the retained
-journal history require full scans. Native root checks and delivery fences do not
-detect every silent notification gap. Applications that need protection against
-those gaps must arrange independent full verification.
+journal history require full scans. After watch repair, the server applies the new
+watch generation before issuing a baseline token. Only requests with a retained
+token wait for a fence. Before issuing a reusable full-scan token on Linux, the
+server checks the watched roots and mount table. If coverage cannot be verified
+within the request's fence budget, the token requires another full scan. Native
+root checks and delivery fences do not detect every silent notification gap.
+Applications that need protection against those gaps must arrange independent
+full verification.
 
 ### Explicit shutdown
 
@@ -164,7 +169,9 @@ let response = ipc::query(server.endpoint(), Request::Message(b""))?;
 server.shutdown()?;
 ```
 
-Async use requires both `server` and `async-tokio`, within a Tokio runtime:
+Async use requires both `server` and `async-tokio`, within a Tokio runtime.
+On Windows, both frontends serve the named pipe on a native worker thread.
+The Tokio frontend awaits startup and shutdown without blocking the executor.
 
 ```rust,ignore
 use gix_fsmonitor::server::{self, Options, ipc::{self, Request}};
@@ -187,7 +194,7 @@ the caller thread. Await `shutdown()` to observe safe resource release, or call
 also requests cleanup.
 
 Deadlines do not imply native cancellation: synchronization work may continue
-until it can safely release its resources. Filesystem housekeeping runs on
+until it can safely release its resources. On Unix, Tokio filesystem housekeeping runs on
 bounded workers whose permits remain held through completion and cookie cleanup,
 even when waits are cancelled. Batches are ingested before asynchronous root
 checks; interrupted checks retain conservative recovery state. Server shutdown
@@ -198,7 +205,6 @@ transmitted control request may still execute. Cancelling an async hook query
 kills its active child process.
 
 The server's event interpretation, bounded journal, generation/token invalidation,
-fence consumption and response construction are shared. Its blocking and Tokio
-loops use their own transport and deadline adapters. Async cookie waits are
-notification-driven, bounded by the fence deadline; they do not poll every 20 ms.
-Native watcher root checks and the server's ownership check remain unchanged.
+fence consumption and response construction are shared. On Unix, the blocking and
+Tokio loops use their own transport and deadline adapters. On Windows, the native
+server uses the pipe exchange deadline to cap synchronization waits for both frontends.

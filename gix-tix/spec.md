@@ -346,6 +346,8 @@ without trading responsiveness for metadata that is not visible.
   inside the current worktree's Git metadata. Bare opt-in needs no output file.
   A path-placement conflict can have only stage-zero entries. Its saved operation
   is ready to continue with the provisional placement or with staged changes.
+  On Unix, the provisional index is written with the repository's
+  `core.sharedRepository` policy.
   `=CONTINUE` additionally creates a new export file; `=-` explicitly writes the
   todo to stdout. Optional filenames require `=` and never consume a positional
   input file. Export errors prevent materialization. Materialization exits
@@ -542,7 +544,9 @@ without trading responsiveness for metadata that is not visible.
 ### Metadata and attribution
 
 - Mailmap resolution is enabled by default and is obtained from a non-isolated
-  repository.
+  repository. For commit authors and structured attribution trailers, lookup
+  preserves significant whitespace before the name separator and inside email
+  addresses.
 - Recognized attribution trailers are `Co-authored-by`, `Assisted-by`,
   `Reviewed-by`, `Acked-by`, `Tested-by`, and `Signed-off-by`.
 - Every displayed `Assisted-by` value is classified as an agent. Agent names are
@@ -1217,13 +1221,15 @@ views.
 - A selected Worktree path offers `Actions discard` (`a d`), regardless of the
   selected history entry. Unstaged changes restore that path from the index;
   untracked and intent-to-add files are removed. Discarding a collapsed untracked
-  directory removes its untracked contents through Git and preserves ignored files.
+  directory uses gitoxide's cleanup and preserves ignored files, nested repositories,
+  and registered worktrees.
   Staged or conflicted changes
   reset that path in both the index and worktree to HEAD, including any unstaged
   edits to the same path. An unborn HEAD uses the empty tree. Renames restore
   their source and remove their destination; copies only remove the destination.
   Paths are literal, unrelated paths and history remain unchanged, and stale
-  selections or unsupported submodule changes report an error. Discard closes the
+  selections, submodule changes, or directory obstructions to a file restore
+  report an error. Discard closes the
   actions group, refreshes the changes panes, and reports its result in a notice.
 - `Shift-P` cycles the comparison parent while Tree has focus. Merge commits are
   compared to one parent at a time; root commits compare against an empty tree.
@@ -1252,6 +1258,7 @@ views.
   per-path external diff drivers.
 - Diff preparation honors Git attributes, text conversion, binary detection,
   external diff commands, and the configured `core.pager` pipeline.
+- Hunks sent to the pager preserve the carriage returns in CRLF lines.
 - Only validated text is tokenized for patches and line counts, including counts
   for external diff commands. Additions and deletions compare the existing text
   with an empty side; an existing empty file remains a text resource. Binary
@@ -1953,6 +1960,8 @@ views.
 - `fixup` discards its source message and adds no author trailer. `fixup -C`
   replaces the accumulated message with its source's complete message, or with
   the body after the subject paragraph when the source has an `amend! ` marker.
+  Leading indentation is ignored when recognizing the marker, and the
+  replacement body keeps its original bytes.
   An empty replacement is allowed. The last replacement wins, including over
   earlier squash messages and generated trailers; subsequent `squash` messages
   append normally. Neither fixup mode changes the first member's author or
@@ -1965,7 +1974,8 @@ views.
   `--squash=<target>`, or `--fixup=amend:<target>`. Git's
   `--fixup=reword:<target>` creates an `amend!` commit containing only a message
   change and ignores staged changes during creation.
-- Autosquash matches original normalized subjects and IDs within each source's
+- Autosquash ignores leading indentation when recognizing markers and matches
+  original normalized subjects and IDs within each source's
   editable first-parent ancestry. It tries an exact subject, then a commit name
   or hash, then a subject prefix, choosing the earliest matching ancestor.
   Nested markers are stripped for lookup; the outermost marker selects the
@@ -2397,6 +2407,8 @@ views.
   object-type hints are advisory; status refresh uses every reported path regardless
   of its hints. Ignored directories stay excluded even when a negated pattern
   matches a descendant, such as `!out/` beneath an ignored build tree.
+- The changes pane reads `core.ignoreCase` directly when matching refreshed
+  paths against cached rows, keeping symlink probes out of the worktree event stream.
 - Worktree updates retain the history selection and restore changed-path
   selection by raw path and relative viewport position. They never select the
   newest commit merely because status changed.

@@ -67,9 +67,18 @@ mod process {
             let child = helper_command(temp.path())
                 .args(["handshake-response", response.as_str()])
                 .spawn()?;
+            #[cfg(unix)]
+            let pid = child.id().to_string();
             let err = gix_filter::driver::process::Client::handshake(child, "git-filter", &[2], &["clean"])
                 .err()
                 .expect("the peer response must fail the handshake");
+            #[cfg(unix)]
+            {
+                let probe = Command::new("sh")
+                    .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", &pid])
+                    .status()?;
+                assert!(!probe.success(), "failed handshake must reap the child {pid}");
+            }
             assert_eq!(err.to_string(), expected, "the protocol diagnostic remains unchanged");
             assert_eq!(
                 err.classify().map(|class| class.class()).collect::<Vec<_>>(),
@@ -186,6 +195,44 @@ mod process {
                 std::str::from_utf8(&output.stderr)?.trim_end(),
                 expected,
                 "the server diagnostic remains unchanged"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn server_request_strips_only_one_final_lf() -> TestResult {
+        let temp = gix_testtools::tempfile::TempDir::new()?;
+        for (command_packet, pathname_packet, command, pathname) in [
+            ("command=smudge\n", "pathname=  file \n", "smudge", "  file "),
+            ("command=smudge \n", "pathname=file\u{a0}\n", "smudge ", "file\u{a0}"),
+            ("command=smudge\n\n", "pathname=file\n\n", "smudge\n", "file\n"),
+            ("command=smudge\r\n", "pathname=file\r\n", "smudge\r", "file\r"),
+            ("command=smudge", "pathname=file ", "smudge", "file "),
+        ] {
+            let input = packet_lines(&[
+                Some("git-filter-client\n"),
+                Some("version=2\n"),
+                None,
+                Some("capability=smudge\n"),
+                None,
+                Some(command_packet),
+                Some(pathname_packet),
+                None,
+            ])?;
+            let mut child = helper_command(temp.path())
+                .args(["assert-server-request", command, pathname])
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(input.as_bytes())?;
+            let output = child.wait_with_output()?;
+            assert!(
+                output.status.success(),
+                "request packets {command_packet:?} and {pathname_packet:?} must preserve the payload: {}",
+                String::from_utf8_lossy(&output.stderr)
             );
         }
         Ok(())
@@ -534,6 +581,44 @@ pub(crate) mod apply {
         let mut buf = Vec::new();
         filtered.read_to_end(&mut buf)?;
         assert_eq!(buf.len(), 0, "nothing was done if input is empty, but it was applied");
+        Ok(())
+    }
+
+    #[test]
+    fn a_process_that_truncates_its_output_restarts_for_the_next_file() -> TestResult {
+        let mut state = gix_filter::driver::State::default();
+        let driver = driver_with_process();
+        let mut buf = Vec::new();
+        {
+            let mut filtered = state
+                .apply(
+                    &driver,
+                    &mut &b"hi\n"[..],
+                    Operation::Clean,
+                    context_from_path("truncated-output"),
+                )?
+                .expect("the process reported initial success");
+            let err = filtered
+                .read_to_end(&mut buf)
+                .expect_err("the output stream ended before a flush packet");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "retain the protocol read error"
+            );
+        }
+
+        buf.clear();
+        state
+            .apply(
+                &driver,
+                &mut "➡hi\n".as_bytes(),
+                Operation::Clean,
+                context_from_path("next"),
+            )?
+            .expect("the next file starts a fresh process")
+            .read_to_end(&mut buf)?;
+        assert_eq!(buf, b"hi\n", "the next file is filtered by the replacement process");
         Ok(())
     }
 
@@ -1022,7 +1107,7 @@ pub(crate) mod apply {
     }
 }
 
-fn driver_path() -> BString {
+pub(crate) fn driver_path() -> BString {
     fn quote_driver_path(path: &str) -> BString {
         let path = gix_path::to_unix_separators_on_windows(BStr::new(path));
         gix_quote::single(path.as_ref())

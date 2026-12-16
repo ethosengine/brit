@@ -57,6 +57,9 @@
 # Both files are 3.2 MB in size for some reason, let's not increase the repo size on each change.
 /make_submodules.tar
 /make_submodules_sha256.tar
+# Regenerate the config fixtures locally rather than store two ~1.5 MiB archives.
+/make_config_repos.tar*
+/make_config_repos_sha256.tar*
 # Generate this small symbolic-reference reflog fixture, including its Git baseline.
 /make_symbolic_ref_reflogs.tar
 /make_symbolic_ref_reflogs_sha256.tar
@@ -106,3 +109,8 @@
 # Generate these small status fixtures with host-local symlink preflight and index timestamps.
 /make_status_attribute_and_ignore_repos.tar
 /make_status_attribute_and_ignore_repos_sha256.tar
+# These fixtures contain inaccessible files and cannot be archived.
+/status-inaccessible*.tar*
+/status-cancel-queued-rewrite.post-v*.tar*
+# Generate this small malformed pack index fixture without an archive.
+/make_repo_with_malformed_pack_index*.tar*

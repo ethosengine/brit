@@ -416,10 +416,6 @@ pub fn new() -> Worker {
     let (res_send, res_recv) = sync_channel(0);
     let handle = std::thread::spawn(gix_trace::in_thread(move || -> Result {
         let mut handle = Easy2::new(Handler::default());
-        // We don't wait for the possibility for pipelining to become clear, and curl tries to reuse connections by default anyway.
-        curl!(handle.pipewait(false));
-        curl!(handle.tcp_keepalive(true));
-
         let mut follow = None;
 
         for Request {
@@ -436,6 +432,7 @@ pub fn new() -> Worker {
                     connect_timeout,
                     proxy,
                     no_proxy,
+                    proxy_fallback,
                     proxy_auth_method,
                     user_agent,
                     proxy_authenticate,
@@ -448,6 +445,11 @@ pub fn new() -> Worker {
                 },
         } in req_recv
         {
+            // Clear options from the previous transfer (including proxy credentials) without dropping live connections.
+            handle.reset();
+            // Don't wait for the possibility of pipelining to become clear; curl still tries to reuse connections.
+            curl!(handle.pipewait(false));
+
             let redirected_base_url = redirected_base_url_shared.lock().clone();
             let effective_url = redirect::swap_tails(redirected_base_url.as_deref(), &base_url, url.clone());
             curl!(handle.url(&effective_url));
@@ -461,6 +463,18 @@ pub fn new() -> Worker {
             curl!(headers.append("Expect:"));
             curl!(handle.verbose(verbose));
 
+            let mut ssl_options = curl::easy::SslOpt::new();
+            let mut set_ssl_options = false;
+            // The static libcurl that `curl-sys` builds has no default CA bundle, so it needs the platform's store.
+            // That store takes precedence over `cainfo`, so request it only when no bundle is configured.
+            // `libcurl` doesn't use `cainfo` for HTTPS proxies, so always request the platform's store for them.
+            if cfg!(feature = "http-client-curl-rust-tls") {
+                curl!(handle.proxy_ssl_options(curl::easy::SslOpt::new().native_ca(true)));
+                if ssl_ca_info.is_none() {
+                    ssl_options.native_ca(true);
+                    set_ssl_options = true;
+                }
+            }
             if let Some(ca_info) = ssl_ca_info {
                 curl!(handle.cainfo(ca_info));
             }
@@ -469,7 +483,11 @@ pub fn new() -> Worker {
                 && let Some(opts) = curl_options.downcast_mut::<super::Options>()
                 && let Some(enabled) = opts.schannel_check_revoke
             {
-                curl!(handle.ssl_options(curl::easy::SslOpt::new().no_revoke(!enabled)));
+                ssl_options.no_revoke(!enabled);
+                set_ssl_options = true;
+            }
+            if set_ssl_options {
+                curl!(handle.ssl_options(&ssl_options));
             }
 
             if let Some(ssl_version) = ssl_version {
@@ -497,7 +515,19 @@ pub fn new() -> Worker {
             }
 
             let mut proxy_auth_action = None;
-            if let Some(proxy) = proxy {
+            let proxy_type = if let Some(mut proxy) = proxy {
+                let proxy_authenticate = proxy_authenticate.filter(|_| !proxy.is_empty());
+                if proxy_authenticate.is_some() {
+                    if !proxy.contains("://") {
+                        proxy.insert_str(0, "http://");
+                    }
+                    let mut proxy_url =
+                        gix_url::parse(proxy.as_str()).or_raise(|| message("Could not parse proxy URL"))?;
+                    // Libcurl gives URL credentials precedence over the helper's username/password options.
+                    proxy_url.user = None;
+                    proxy_url.password = None;
+                    proxy = proxy_url.to_bstring().to_string();
+                }
                 curl!(handle.proxy(&proxy));
                 let proxy_type = if proxy.starts_with("socks5h") {
                     curl::easy::ProxyType::Socks5Hostname
@@ -530,10 +560,16 @@ pub fn new() -> Worker {
                     }
                     proxy_auth_action = Some((creds.next, authenticate));
                 }
-            }
-            if let Some(no_proxy) = no_proxy {
-                curl!(handle.noproxy(&no_proxy));
-            }
+                Some(proxy_type)
+            } else {
+                let scheme = effective_url.split_once("://").map_or("", |(scheme, _)| scheme);
+                // Set the proxy even when empty so curl does not consult the environment.
+                curl!(handle.proxy(proxy_fallback.for_scheme(scheme).unwrap_or_default()));
+                None
+            };
+            // Likewise, an empty bypass list must override any environment settings.
+            let no_proxy = no_proxy.or(proxy_fallback.no_proxy).unwrap_or_default();
+            curl!(handle.noproxy(&no_proxy));
             if let Some(user_agent) = user_agent {
                 curl!(handle.useragent(&user_agent));
             }
@@ -553,10 +589,18 @@ pub fn new() -> Worker {
                         .aws_sigv4(true),
                     ProxyAuthMethod::Basic => auth.basic(true),
                     ProxyAuthMethod::Digest => auth.digest(true),
-                    ProxyAuthMethod::Negotiate => auth.digest_ie(true),
+                    ProxyAuthMethod::Negotiate => auth.gssnegotiate(true),
                     ProxyAuthMethod::Ntlm => auth.ntlm(true),
                 };
-                curl!(handle.proxy_auth(&auth));
+                // This can fail if `libcurl` lacks the method. Then allow none, so requests that use no proxy
+                // still work. Git ignores the failure and keeps `libcurl`'s default, Basic.
+                if handle.proxy_auth(&auth).is_err() {
+                    curl!(handle.proxy_auth(&Auth::new()));
+                    if matches!(proxy_type, Some(curl::easy::ProxyType::Http)) {
+                        // No HTTP proxy credentials will be used. SOCKS authentication is separate.
+                        proxy_auth_action = None;
+                    }
+                }
             }
             curl!(handle.tcp_keepalive(true));
 

@@ -1,5 +1,4 @@
-use bstr::ByteSlice;
-use gix_error::{Result, ResultExt, corruption, message};
+use gix_error::{Result, ResultExt, message};
 use gix_transport::client::Capabilities;
 
 use crate::{
@@ -94,17 +93,6 @@ impl RefMap {
 /// don't advertise it at all, and even newer ones may omit it for empty repositories.
 /// In builds whose `gix-hash` lacks the `sha1` feature, it's treated as unknown object format error.
 /// Errors include the object format bytes as `input` [metadata](gix_error::Error::metadata()).
-fn extract_object_hash(capabilities: &Capabilities) -> Result<gix_hash::Kind> {
-    let object_format = match capabilities.capability("object-format").and_then(|c| c.value()) {
-        Some(object_format) => object_format.to_str().or_raise(|| {
-            corruption("The object format used by the remote isn't valid UTF-8").with_input(object_format.as_bytes())
-        })?,
-        None => "sha1",
-    };
-    match object_format.parse::<gix_hash::Kind>() {
-        Ok(kind) => Ok(kind),
-        Err(err) => Err(message!("The object format used by the remote is unsupported: {err}")
-            .with_input(object_format.as_bytes())
-            .unsupported_error()),
-    }
+pub(crate) fn extract_object_hash(capabilities: &Capabilities) -> Result<gix_hash::Kind> {
+    crate::handshake::parse_object_format(capabilities.capability("object-format").and_then(|c| c.value()))
 }

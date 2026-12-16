@@ -4,7 +4,7 @@ use gix_error::{Error, OptionExt, Result};
 use gix_hash::oid;
 use smallvec::SmallVec;
 
-use crate::Graph;
+use crate::{CommitGraph, Graph};
 
 /// A mapping between an object id and arbitrary data, and produced when calling [`Graph::detach()`].
 pub type IdMap<T> = gix_hashtable::HashMap<gix_hash::ObjectId, T>;
@@ -14,11 +14,7 @@ pub mod commit;
 
 use gix_date::SecondsSinceUnixEpoch;
 
-/// The generation away from the HEAD of graph, useful to limit algorithms by topological depth as well.
-///
-/// 0 would mean the starting point of the hierarchy, and 1 their parents.
-/// This number is only available natively if there is a commit-graph.
-pub type Generation = u32;
+pub use gix_commitgraph::Generation;
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Graph<'_, '_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -26,7 +22,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Graph<'_, '_, T> {
     }
 }
 
-impl<'cache, T: Default> Graph<'_, 'cache, T> {
+impl<T: Default> Graph<'_, '_, T> {
     /// Lookup `id` without failing if the object doesn't exist or isn't a commit, and assure that `id` is inserted into our set.
     /// If it wasn't, associate it with the default value. Assure `update_data(data)` gets run.
     ///
@@ -37,16 +33,32 @@ impl<'cache, T: Default> Graph<'_, 'cache, T> {
         &mut self,
         id: gix_hash::ObjectId,
         update_data: impl FnOnce(&mut T),
-    ) -> Result<Option<LazyCommit<'_, 'cache>>> {
+    ) -> Result<Option<LazyCommit<'_, '_>>> {
         self.try_lookup_or_insert_default(id, T::default, update_data)
     }
 }
 
 /// Access and mutation
-impl<'cache, T> Graph<'_, 'cache, T> {
-    /// Return the optional commit graph used to accelerate object access and provide generation data.
-    pub fn commit_graph(&self) -> Option<&'cache gix_commitgraph::Graph> {
-        self.cache
+impl<T> Graph<'_, '_, T> {
+    /// Return the optional commit-graph used to accelerate object access and provide generation data.
+    pub fn commit_graph(&self) -> Option<&gix_commitgraph::Graph> {
+        self.commit_graph.as_ref().map(CommitGraph::as_ref)
+    }
+
+    /// Return the order of the backing graph, or the default order without ancestry cutoffs.
+    pub fn generation_order(&self) -> gix_commitgraph::GenerationOrder {
+        self.commit_graph()
+            .map(gix_commitgraph::Graph::generation_order)
+            .unwrap_or_default()
+    }
+
+    /// Consume this graph and recover its owned commit-graph, if any.
+    /// Returns `None` for a borrowed commit-graph, which stays with its original owner.
+    pub fn into_commit_graph(self) -> Option<gix_commitgraph::Graph> {
+        match self.commit_graph {
+            Some(CommitGraph::Owned(commit_graph)) => Some(commit_graph),
+            Some(CommitGraph::Borrowed(_)) | None => None,
+        }
     }
 
     /// Returns the amount of entries in the graph.
@@ -71,12 +83,14 @@ impl<'cache, T> Graph<'_, 'cache, T> {
 
     /// Returns `Some(data)` with a mutable reference to the data associated with `id`, or `None` if `id` isn't stored in the graph.
     pub fn get_mut(&mut self, id: &gix_hash::oid) -> Option<&mut T> {
+        self.mark_dirty(id);
         self.map.get_mut(id)
     }
 
     /// Insert `id` into the graph and associate it with `value`, returning `Some(previous_value)` if `id` was already stored,
     /// or `None` if it was newly inserted.
     pub fn insert(&mut self, id: gix_hash::ObjectId, value: T) -> Option<T> {
+        self.mark_dirty(&id);
         self.map.insert(id, value)
     }
 
@@ -87,12 +101,13 @@ impl<'cache, T> Graph<'_, 'cache, T> {
     pub fn insert_data<E>(
         &mut self,
         id: gix_hash::ObjectId,
-        mut make_data: impl FnMut(LazyCommit<'_, 'cache>) -> std::result::Result<T, E>,
+        mut make_data: impl FnMut(LazyCommit<'_, '_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<Option<T>, E>
     where
         E: From<Error>,
     {
         let value = make_data(self.lookup(&id).map_err(E::from)?)?;
+        self.mark_dirty(&id);
         Ok(self.map.insert(id, value))
     }
 
@@ -101,6 +116,7 @@ impl<'cache, T> Graph<'_, 'cache, T> {
         self.map.clear();
         self.buf.clear();
         self.parent_buf.clear();
+        self.dirty_ids.get_or_insert_with(Vec::new).clear();
     }
 
     /// Insert the parents of commit named `id` to the graph and associate new parents with data
@@ -121,9 +137,11 @@ impl<'cache, T> Graph<'_, 'cache, T> {
         let parents: SmallVec<[_; 2]> = commit.iter_parents().collect();
         for parent_id in parents {
             let parent_id = parent_id?;
+            self.mark_dirty(&parent_id);
+            let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
             match self.map.entry(parent_id) {
                 gix_hashtable::hash_map::Entry::Vacant(entry) => {
-                    let parent = match try_lookup(&parent_id, &*self.find, self.cache, &mut self.parent_buf)? {
+                    let parent = match try_lookup(&parent_id, &*self.find, commit_graph, &mut self.parent_buf)? {
                         Some(p) => p,
                         None => continue, // skip missing objects, this is due to shallow clones for instance.
                     };
@@ -157,7 +175,7 @@ impl<'cache, T> Graph<'_, 'cache, T> {
         id: &gix_hash::oid,
         parent_data: &mut dyn FnMut(
             gix_hash::ObjectId,
-            LazyCommit<'_, 'cache>,
+            LazyCommit<'_, '_>,
             Option<&mut T>,
         ) -> std::result::Result<T, E>,
     ) -> std::result::Result<(), E>
@@ -168,10 +186,13 @@ impl<'cache, T> Graph<'_, 'cache, T> {
         let parents: SmallVec<[_; 2]> = commit.iter_parents().collect();
         for parent_id in parents {
             let parent_id = parent_id.map_err(E::from)?;
-            let parent = match try_lookup(&parent_id, &*self.find, self.cache, &mut self.parent_buf).map_err(E::from)? {
-                Some(p) => p,
-                None => continue, // skip missing objects, this is due to shallow clones for instance.
-            };
+            self.mark_dirty(&parent_id);
+            let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
+            let parent =
+                match try_lookup(&parent_id, &*self.find, commit_graph, &mut self.parent_buf).map_err(E::from)? {
+                    Some(p) => p,
+                    None => continue, // skip missing objects, this is due to shallow clones for instance.
+                };
 
             match self.map.entry(parent_id) {
                 gix_hashtable::hash_map::Entry::Vacant(entry) => {
@@ -189,11 +210,26 @@ impl<'cache, T> Graph<'_, 'cache, T> {
     pub fn detach(self) -> IdMap<T> {
         self.map
     }
+
+    /// Remember that the data of `id` may change, to be called before inserting it or handing out mutable access to it.
+    fn mark_dirty(&mut self, id: &gix_hash::oid) {
+        if let Some(ids) = &mut self.dirty_ids {
+            if ids.last().is_some_and(|last| *last == id) {
+                return;
+            }
+            // Visiting all entries in order is as fast as looking up more than an eighth of them individually.
+            if ids.len() < self.map.len() / 8 {
+                ids.push(id.to_owned());
+            } else {
+                self.dirty_ids = None;
+            }
+        }
+    }
 }
 
 /// Initialization
-impl<'find, 'cache, T> Graph<'find, 'cache, T> {
-    /// Create a new instance with `objects` to retrieve commits and optionally `cache` to accelerate commit access.
+impl<'find, 'commit_graph, T> Graph<'find, 'commit_graph, T> {
+    /// Create a new instance with `objects` to retrieve commits and optionally `commit_graph` to accelerate commit access.
     ///
     /// ### Performance
     ///
@@ -201,21 +237,46 @@ impl<'find, 'cache, T> Graph<'find, 'cache, T> {
     /// most recently used commits.
     /// Furthermore, **none-existing commits should not trigger the pack-db to be refreshed.** Otherwise, performance may be sub-optimal
     /// in shallow repositories as running into non-existing commits will trigger a refresh of the `packs` directory.
-    pub fn new(objects: impl gix_object::Find + 'find, cache: Option<&'cache gix_commitgraph::Graph>) -> Self {
-        Self::with_source(objects, cache)
+    pub fn new(
+        objects: impl gix_object::Find + 'find,
+        commit_graph: Option<&'commit_graph gix_commitgraph::Graph>,
+    ) -> Self {
+        Self::with_source(objects, commit_graph)
     }
 
-    /// Create a graph with immutable external or buffered commit storage, preserving graph semantics.
+    /// Build a graph backed by buffered or externally stored objects.
     pub fn with_source(
         objects: impl gix_object::find::Source + 'find,
-        cache: Option<&'cache gix_commitgraph::Graph>,
+        commit_graph: Option<&'commit_graph gix_commitgraph::Graph>,
     ) -> Self {
         Graph {
             find: Box::new(objects),
-            cache,
+            commit_graph: commit_graph.map(CommitGraph::Borrowed),
             map: gix_hashtable::HashMap::default(),
+            dirty_ids: Some(Vec::new()),
             buf: Default::default(),
             parent_buf: Default::default(),
+        }
+    }
+
+    /// Use an owned commit-graph instead of borrowing one. Pass `None` to remove the commit-graph.
+    /// Discards previously stored commit data, which may describe a different graph.
+    pub fn with_owned_commit_graph(self, commit_graph: Option<gix_commitgraph::Graph>) -> Graph<'find, 'static, T> {
+        let Graph {
+            find,
+            mut map,
+            buf,
+            parent_buf,
+            ..
+        } = self;
+        map.clear();
+        Graph {
+            find,
+            commit_graph: commit_graph.map(CommitGraph::Owned),
+            map,
+            dirty_ids: Some(Vec::new()),
+            buf,
+            parent_buf,
         }
     }
 }
@@ -236,9 +297,15 @@ impl<T> Graph<'_, '_, Commit<T>> {
         new_data: impl FnOnce() -> T,
         update_data: impl FnOnce(&mut T),
     ) -> Result<Option<&mut Commit<T>>> {
+        self.mark_dirty(&id);
         match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
-                let res = try_lookup(&id, &*self.find, self.cache, &mut self.buf)?;
+                let res = try_lookup(
+                    &id,
+                    &*self.find,
+                    self.commit_graph.as_ref().map(CommitGraph::as_ref),
+                    &mut self.buf,
+                )?;
                 let commit = match res {
                     None => return Ok(None),
                     Some(commit) => commit,
@@ -253,15 +320,32 @@ impl<T> Graph<'_, '_, Commit<T>> {
         }
         Ok(self.map.get_mut(&id))
     }
-
-    /// For each stored commit, call `clear` on its data.
-    pub fn clear_commit_data(&mut self, mut clear: impl FnMut(&mut T)) {
-        self.map.values_mut().for_each(|c| clear(&mut c.data));
-    }
 }
 
 /// Commit based methods
 impl<T: Default> Graph<'_, '_, Commit<T>> {
+    /// Replace the data of commits inserted or mutably accessed since the last reset with `T::default()`,
+    /// passing the old values to `consume`. Pass `drop` to discard them. This keeps resets cheap when a traversal
+    /// uses only a few of the cached commits. Repeated mutable access to the same commit can
+    /// cause `consume` to visit it more than once.
+    ///
+    /// `consume` may also receive default values. Changes made through shared references go unnoticed.
+    pub fn reset_commit_data(&mut self, mut consume: impl FnMut(T)) {
+        // If defaulting or consuming data panics, the next reset must revisit every commit.
+        let mut reset = |commit: &mut Commit<T>| consume(std::mem::take(&mut commit.data));
+        let mut dirty_ids = self.dirty_ids.take();
+        if let Some(ids) = &mut dirty_ids {
+            for id in ids.drain(..) {
+                if let Some(commit) = self.map.get_mut(&id) {
+                    reset(commit);
+                }
+            }
+        } else {
+            self.map.values_mut().for_each(reset);
+        }
+        self.dirty_ids = Some(dirty_ids.unwrap_or_default());
+    }
+
     /// Lookup `id` in the graph, but insert it if it's not yet present by looking it up without failing if the commit doesn't exist.
     /// Newly inserted commits are populated with default data.
     /// `update_data(data)` gets run either on existing or on new data.
@@ -293,9 +377,15 @@ impl<T: Default> Graph<'_, '_, Commit<T>> {
         id: gix_hash::ObjectId,
         update_commit: impl FnOnce(&mut Commit<T>),
     ) -> Result<Option<&mut Commit<T>>> {
+        self.mark_dirty(&id);
         match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
-                let res = try_lookup(&id, &*self.find, self.cache, &mut self.buf)?;
+                let res = try_lookup(
+                    &id,
+                    &*self.find,
+                    self.commit_graph.as_ref().map(CommitGraph::as_ref),
+                    &mut self.buf,
+                )?;
                 let commit = match res {
                     None => return Ok(None),
                     Some(commit) => commit,
@@ -313,7 +403,7 @@ impl<T: Default> Graph<'_, '_, Commit<T>> {
 }
 
 /// Lazy commit access
-impl<'cache, T> Graph<'_, 'cache, T> {
+impl<T> Graph<'_, '_, T> {
     /// Lookup `id` without failing if the commit doesn't exist or `id` isn't a commit,
     /// and assure that `id` is inserted into our set
     /// with a `default` value assigned to it.
@@ -330,8 +420,14 @@ impl<'cache, T> Graph<'_, 'cache, T> {
         id: gix_hash::ObjectId,
         default: impl FnOnce() -> T,
         update_data: impl FnOnce(&mut T),
-    ) -> Result<Option<LazyCommit<'_, 'cache>>> {
-        let res = try_lookup(&id, &*self.find, self.cache, &mut self.buf)?;
+    ) -> Result<Option<LazyCommit<'_, '_>>> {
+        self.mark_dirty(&id);
+        let res = try_lookup(
+            &id,
+            &*self.find,
+            self.commit_graph.as_ref().map(CommitGraph::as_ref),
+            &mut self.buf,
+        )?;
         Ok(res.inspect(|_commit| match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
                 let mut data = default();
@@ -348,31 +444,36 @@ impl<'cache, T> Graph<'_, 'cache, T> {
     /// or `Ok(None)` if the object doesn't exist or isn't a commit. Return an error if object lookup fails.
     ///
     /// It's possible that commits don't exist if the repository is shallow.
-    pub fn try_lookup(&mut self, id: &gix_hash::oid) -> Result<Option<LazyCommit<'_, 'cache>>> {
-        try_lookup(id, &*self.find, self.cache, &mut self.buf)
+    pub fn try_lookup(&mut self, id: &gix_hash::oid) -> Result<Option<LazyCommit<'_, '_>>> {
+        try_lookup(
+            id,
+            &*self.find,
+            self.commit_graph.as_ref().map(CommitGraph::as_ref),
+            &mut self.buf,
+        )
     }
 
     /// Lookup `id` and return `Ok(commit)` with a lazy commit handle.
     /// Return an error if the object doesn't exist or isn't a commit, or if object lookup fails.
-    pub fn lookup(&mut self, id: &gix_hash::oid) -> Result<LazyCommit<'_, 'cache>> {
+    pub fn lookup(&mut self, id: &gix_hash::oid) -> Result<LazyCommit<'_, '_>> {
         self.try_lookup(id)?
             .ok_or_raise(|| gix_error::message!("An object with id {id} could not be found").not_found())
     }
 }
 
-fn try_lookup<'graph, 'cache>(
+fn try_lookup<'graph, 'commit_graph>(
     id: &gix_hash::oid,
     objects: &dyn gix_object::find::Source,
-    cache: Option<&'cache gix_commitgraph::Graph>,
+    commit_graph: Option<&'commit_graph gix_commitgraph::Graph>,
     buf: &'graph mut gix_object::find::Buffer,
-) -> Result<Option<LazyCommit<'graph, 'cache>>> {
-    if let Some(cache) = cache
-        && let Some(pos) = cache.lookup(id)
+) -> Result<Option<LazyCommit<'graph, 'commit_graph>>> {
+    if let Some(commit_graph) = commit_graph
+        && let Some(pos) = commit_graph.lookup(id)
     {
         buf.clear();
         return Ok(Some(LazyCommit {
             object_hash: id.kind(),
-            backing: Either::Right((cache, pos)),
+            backing: Either::Right((commit_graph, pos)),
         }));
     }
     Ok(match objects.try_find(id, buf)? {
@@ -398,15 +499,22 @@ pub struct Commit<T> {
     pub parents: SmallVec<[gix_hash::ObjectId; 1]>,
     /// The time at which the commit was created.
     pub commit_time: SecondsSinceUnixEpoch,
-    /// The generation of the commit, if available.
-    pub generation: Option<u32>,
+    /// The v1 topological generation if read from a commit-graph, including uncomputed or capped values.
+    pub generation: Option<Generation>,
     /// The corrected commit date (generation version 2), if every commit-graph layer provides it.
-    ///
-    /// Unlike the timestamp, this value is strictly greater than the value of each parent.
-    /// Git reserves zero for unavailable generation data.
-    pub corrected_commit_date: Option<std::num::NonZeroU64>,
+    pub corrected_commit_date: Option<gix_commitgraph::CorrectedCommitDate>,
     /// Any kind of data to associate with this commit.
     pub data: T,
+}
+
+impl<T> Commit<T> {
+    /// Select a usable ancestry key for this commit, using the order of the graph it was read from.
+    pub fn ancestry_generation(
+        &self,
+        order: gix_commitgraph::GenerationOrder,
+    ) -> Option<gix_commitgraph::AncestryGeneration> {
+        order.ancestry_generation(self.generation, self.corrected_commit_date)
+    }
 }
 
 impl<T> std::fmt::Debug for Commit<T>
@@ -442,9 +550,9 @@ where
 /// A commit that provides access to graph-related information, on demand.
 ///
 /// The owned version of this type is called [`Commit`] and can be obtained by calling [`LazyCommit::to_owned()`].
-pub struct LazyCommit<'graph, 'cache> {
+pub struct LazyCommit<'graph, 'commit_graph> {
     object_hash: gix_hash::Kind,
-    backing: Either<&'graph [u8], (&'cache gix_commitgraph::Graph, gix_commitgraph::Position)>,
+    backing: Either<&'graph [u8], (&'commit_graph gix_commitgraph::Graph, gix_commitgraph::Position)>,
 }
 
 enum Either<T, U> {

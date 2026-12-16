@@ -14,7 +14,7 @@ rust-version = "1.100"
 anyhow = "1"
 bytes = "1"
 eprfs-core = { version = "=0.3.3", registry = "elohim" }
-gix = { version = "^0.90.3", path = "../gix", registry = "elohim", default-features = false, features = ["basic", "sha1", "sha256"] }
+gix = { version = "^0.91.0", path = "../gix", registry = "elohim", default-features = false, features = ["basic", "sha1", "sha256"] }
 hex = "0.4"
 
 [dev-dependencies]

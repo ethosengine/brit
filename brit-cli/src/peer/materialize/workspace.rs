@@ -286,7 +286,7 @@ fn snapshot(source: &gix::Repository, id: ObjectId, dir: &Path, target: &Path) -
             && outcome.delayed_paths_unknown.is_empty(),
         "checkout could not reproduce every selected file"
     );
-    index.write(Default::default())?;
+    index.write(Default::default(), Default::default())?;
     fs::rename(temp.path(), target)?;
     Ok("materialized")
 }

@@ -5,6 +5,7 @@ use std::{
 };
 
 use gix_error::{Class, ClassificationMarker, ErrorExt, Result, message};
+use gix_fs::SharedPermissions;
 use gix_tempfile::{AutoRemove, ContainingDirectory};
 use gix_utils::backoff;
 
@@ -54,8 +55,7 @@ impl File {
     /// resolver used by Git-style callers that must update a symlink's target instead of replacing the link itself.
     ///
     /// Apply `shared_repository_permissions`, Git's parsed sharing policy, to the lock file and newly created directories
-    /// after the process umask. Pass `0` to keep the umask permissions without reading or rewriting permission metadata.
-    /// See [`gix_fs::set_shared_repository_permissions()`] for the encoding.
+    /// after the process umask. Pass [`gix_fs::SharedPermissions::Umask`] to skip reading or rewriting permission metadata.
     ///
     /// On Unix, lock files start with `0o666` before the umask and sharing policy are applied.
     ///
@@ -68,7 +68,7 @@ impl File {
         at_path: impl AsRef<Path>,
         mode: Fail,
         boundary_directory: Option<PathBuf>,
-        shared_repository_permissions: i32,
+        shared_repository_permissions: SharedPermissions,
         resolve_resource: Option<&dyn Fn(&Path) -> PathBuf>,
     ) -> Result<File> {
         let resolve_resource = resolve_resource.unwrap_or(&keep_resource);
@@ -98,7 +98,7 @@ impl File {
         at_path: impl AsRef<Path>,
         mode: Fail,
         boundary_directory: Option<PathBuf>,
-        shared_repository_permissions: i32,
+        shared_repository_permissions: SharedPermissions,
     ) -> Result<File> {
         Self::acquire(at_path, mode, boundary_directory, shared_repository_permissions, None)
     }
@@ -110,7 +110,7 @@ impl Marker {
     ///
     /// If `boundary_directory` is given, missing directories will be created and removed up to that boundary on rollback.
     ///
-    /// The sharing policy applies to both the marker and newly created directories; `0` keeps the umask permissions.
+    /// The sharing policy applies to both the marker and newly created directories.
     /// On Unix, marker files start with `0o666` before the umask and sharing policy are applied.
     ///
     /// ### Warning of potential resource leak
@@ -122,7 +122,7 @@ impl Marker {
         at_path: impl AsRef<Path>,
         mode: Fail,
         boundary_directory: Option<PathBuf>,
-        shared_repository_permissions: i32,
+        shared_repository_permissions: SharedPermissions,
     ) -> Result<Marker> {
         let (resource_path, lock_path, handle) = lock_with_mode(
             at_path.as_ref(),
@@ -147,7 +147,10 @@ impl Marker {
     }
 }
 
-fn dir_cleanup(boundary: Option<PathBuf>, shared_repository_permissions: i32) -> (ContainingDirectory, AutoRemove) {
+fn dir_cleanup(
+    boundary: Option<PathBuf>,
+    shared_repository_permissions: SharedPermissions,
+) -> (ContainingDirectory, AutoRemove) {
     match boundary {
         None => (ContainingDirectory::Exists, AutoRemove::Tempfile),
         Some(boundary_directory) => (
@@ -187,7 +190,7 @@ fn lock_with_mode<T>(
     resource: &Path,
     mode: Fail,
     boundary_directory: Option<PathBuf>,
-    shared_repository_permissions: i32,
+    shared_repository_permissions: SharedPermissions,
     resolve_resource: &dyn Fn(&Path) -> PathBuf,
     try_lock: &dyn Fn(&Path, ContainingDirectory, AutoRemove) -> std::io::Result<T>,
 ) -> Result<(PathBuf, PathBuf, T)> {
@@ -196,7 +199,7 @@ fn lock_with_mode<T>(
     let (directory, cleanup) = dir_cleanup(boundary_directory, shared_repository_permissions);
     let try_once = |cleanup| {
         let resource_path = resolve_resource(resource);
-        let lock_path = add_lock_suffix(&resource_path);
+        let lock_path = lock_path(&resource_path);
         match try_lock(&lock_path, directory, cleanup).and_then(|value| {
             gix_fs::set_shared_repository_permissions(&lock_path, shared_repository_permissions)?;
             Ok(value)
@@ -240,7 +243,8 @@ fn lock_with_mode<T>(
     })
 }
 
-fn add_lock_suffix(resource_path: &Path) -> PathBuf {
+/// Return the path used to lock `resource_path`, with no filesystem access or symlink resolution.
+pub fn lock_path(resource_path: &Path) -> PathBuf {
     let mut lock_path = resource_path.as_os_str().to_owned();
     lock_path.push(DOT_LOCK_SUFFIX);
     lock_path.into()
@@ -264,12 +268,12 @@ mod tests {
 
     #[test]
     fn add_lock_suffix_to_file_with_extension() {
-        assert_eq!(add_lock_suffix(Path::new("hello.ext")), Path::new("hello.ext.lock"));
+        assert_eq!(lock_path(Path::new("hello.ext")), Path::new("hello.ext.lock"));
     }
 
     #[test]
     fn add_lock_suffix_to_file_without_extension() {
-        assert_eq!(add_lock_suffix(Path::new("hello")), Path::new("hello.lock"));
+        assert_eq!(lock_path(Path::new("hello")), Path::new("hello.lock"));
     }
 
     #[test]
@@ -278,18 +282,25 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let path = Path::new(std::ffi::OsStr::from_bytes(b"hello.\xff"));
-        assert_eq!(add_lock_suffix(path).as_os_str().as_bytes(), b"hello.\xff.lock");
+        assert_eq!(lock_path(path).as_os_str().as_bytes(), b"hello.\xff.lock");
     }
 
     #[test]
     fn permission_denied_preserves_the_io_source() {
         for mode in [Fail::Immediately, Fail::AfterDurationWithBackoff(Duration::ZERO)] {
-            let err = lock_with_mode::<()>(Path::new("resource"), mode, None, 0, &keep_resource, &|_, _, _| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "access denied",
-                ))
-            })
+            let err = lock_with_mode::<()>(
+                Path::new("resource"),
+                mode,
+                None,
+                SharedPermissions::Umask,
+                &keep_resource,
+                &|_, _, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))
+                },
+            )
             .expect_err("authorization is required to obtain the lock");
             assert!(err.is_permission_denied(), "authorization failure is classified");
             assert!(!err.is_retryable(), "authorization is not ordinary lock contention");
@@ -317,7 +328,7 @@ mod tests {
             Path::new("link"),
             Fail::AfterDurationWithBackoff(Duration::ZERO),
             None,
-            0,
+            SharedPermissions::Umask,
             &resolve,
             &|path, _, _| {
                 if path == Path::new("first.lock") {

@@ -4,7 +4,7 @@ use gix_parallel::OwnShared;
 
 use crate::{
     AsBStrOpt, File,
-    file::{self, IntoBStringOpt, Metadata, SectionId, SectionMut, write::ends_with_newline},
+    file::{self, IntoBStringOpt, Metadata, SectionFilter, SectionId, SectionMut, write::newlines_needed},
     lookup,
     parse::{Event, FrontMatterEvents, Span, section},
 };
@@ -100,7 +100,7 @@ impl File {
         &mut self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<SectionMut<'_>> {
         self.section_mut_or_create_new_filter_inner(name.as_ref(), subsection_name.as_bstr_opt(), filter)
     }
@@ -109,7 +109,7 @@ impl File {
         &'a mut self,
         name: &str,
         subsection_name: Option<&BStr>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<SectionMut<'a>> {
         match self
             .section_ids_by_name_and_subname(name, subsection_name)
@@ -140,7 +140,7 @@ impl File {
         &mut self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<file::SectionMut<'_>>> {
         self.section_mut_filter_inner(name.as_ref(), subsection_name.as_bstr_opt(), filter)
     }
@@ -149,7 +149,7 @@ impl File {
         &'a mut self,
         name: &str,
         subsection_name: Option<&BStr>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<Option<file::SectionMut<'a>>> {
         let id = self
             .section_ids_by_name_and_subname(name, subsection_name)?
@@ -167,7 +167,7 @@ impl File {
     pub fn section_mut_filter_by_key(
         &mut self,
         key: impl crate::AsBStr,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<file::SectionMut<'_>>> {
         let key = section::unvalidated::KeyRef::parse(&key).ok_or_else(lookup::existing::key_missing)?;
         self.section_mut_filter_inner(key.section_name, key.subsection_name, filter)
@@ -297,6 +297,7 @@ impl File {
     /// Note that section ids are unambiguous even in the face of removals and additions of sections.
     pub fn remove_section_by_id(&mut self, id: SectionId) -> Option<file::Section> {
         let section = self.sections.remove(&id)?;
+        self.frontmatter_post_section.remove(&id);
         let position = self.section_order_position(id);
         self.section_order.remove(position);
         let lookup_name = section::Name(section.header.name.to_bstring_in(&self.backing));
@@ -317,7 +318,7 @@ impl File {
         &mut self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Option<file::Section> {
         self.remove_section_filter_inner(name.as_ref(), subsection_name.as_bstr_opt(), filter)
     }
@@ -326,7 +327,7 @@ impl File {
         &mut self,
         name: &str,
         subsection_name: Option<&BStr>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Option<file::Section> {
         let id = self
             .section_ids_by_name_and_subname(name, subsection_name)
@@ -374,7 +375,7 @@ impl File {
         subsection_name: impl AsBStrOpt,
         new_name: impl AsRef<str>,
         new_subsection_name: impl IntoBStringOpt,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result {
         let ids: Vec<_> = self
             .section_ids_by_name_and_subname(name.as_ref(), subsection_name.as_bstr_opt())?
@@ -399,39 +400,52 @@ impl File {
         Ok(())
     }
 
-    /// Append another File to the end of ourselves, without losing any information.
+    /// Append another file, keeping its section order.
+    /// A preamble containing unsectioned keys is added before the first section to preserve their scope.
     pub fn append(&mut self, other: Self) -> Result<&mut Self> {
-        self.append_or_insert(other, None)
+        self.append_or_insert(other, None)?;
+        Ok(self)
     }
 
-    /// Append another File to the end of ourselves, without losing any information.
+    /// Like [`Self::append`], but insert sections after `insert_after` when given.
+    /// Return the insertion cursor, advancing it past any inserted sections.
     pub(crate) fn append_or_insert(
         &mut self,
         mut other: Self,
         mut insert_after: Option<SectionId>,
-    ) -> Result<&mut Self> {
-        let nl = self.detect_newline_style_smallvec();
-        let our_last_section_before_append =
-            insert_after.or_else(|| (self.next_section_id != 0).then(|| SectionId(self.next_section_id - 1)));
-        let needs_separator = if other.frontmatter_events.is_empty() {
-            false
+    ) -> Result<Option<SectionId>> {
+        let postmatter_section = if other
+            .frontmatter_events
+            .iter()
+            .any(|event| matches!(event, Event::SectionValueName(_)))
+        {
+            None
         } else {
-            let lhs_ends_with_newline = match our_last_section_before_append {
+            insert_after.or_else(|| self.section_order.last().copied())
+        };
+        let separator = if let Some(first) = other.frontmatter_events.first() {
+            let lhs = match postmatter_section {
                 Some(id) => self
                     .frontmatter_post_section
                     .get(&id)
-                    .is_none_or(|events| ends_with_newline(events, &self.backing, &nl, true)),
-                None => ends_with_newline(self.frontmatter_events.as_ref(), &self.backing, &nl, true),
+                    .map_or(&[][..], |events| events.as_slice()),
+                None => self.frontmatter_events.as_slice(),
             };
-            !lhs_ends_with_newline
-                && !other
-                    .frontmatter_events
-                    .first()
-                    .is_none_or(|event| event.to_bstr_lossy_in(&other.backing).starts_with(nl.as_ref()))
+            let newlines =
+                newlines_needed(lhs, &self.backing).saturating_sub(usize::from(matches!(first, Event::Newline(_))));
+            (newlines != 0)
+                .then(|| {
+                    let nl = self.detect_newline_style_smallvec();
+                    let mut separator = smallvec::SmallVec::<[u8; 4]>::new();
+                    for _ in 0..newlines {
+                        separator.extend_from_slice(&nl);
+                    }
+                    Span::append(&mut self.backing, &separator).map(Event::Newline)
+                })
+                .transpose()?
+        } else {
+            None
         };
-        let separator = needs_separator
-            .then(|| Span::append(&mut self.backing, nl.as_ref()).map(Event::Newline))
-            .transpose()?;
         other.rebase_events(self.backing.len())?;
         self.backing.extend_from_slice(&other.backing);
 
@@ -459,10 +473,10 @@ impl File {
         }
 
         if other.frontmatter_events.is_empty() {
-            return Ok(self);
+            return Ok(insert_after);
         }
 
-        match our_last_section_before_append {
+        match postmatter_section {
             Some(last_id) => extend_with_separator(
                 self.frontmatter_post_section.entry(last_id).or_default(),
                 separator,
@@ -470,7 +484,7 @@ impl File {
             ),
             None => extend_with_separator(&mut self.frontmatter_events, separator, other.frontmatter_events),
         }
-        Ok(self)
+        Ok(insert_after)
     }
 
     fn rebase_events(&mut self, offset: usize) -> Result {

@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use bstr::BString;
 use gix_hash::ObjectId;
 
@@ -7,7 +9,7 @@ use crate::{extension::Signature, util::split_at_byte_exclusive};
 pub type Paths = Vec<ResolvePath>;
 
 /// A path with merge stages recorded by the resolve-undo extension.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvePath {
     /// relative to the root of the repository, or what would be stored in the index
     pub name: BString,
@@ -17,7 +19,7 @@ pub struct ResolvePath {
 }
 
 /// The file mode and object ID of a recorded merge stage.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage {
     /// Git file mode.
     pub mode: u32,
@@ -27,6 +29,26 @@ pub struct Stage {
 
 /// The signature of the resolve-undo extension.
 pub const SIGNATURE: Signature = *b"REUC";
+
+/// Write the extension header and records.
+pub fn write_to(paths: &[ResolvePath], mut out: impl Write) -> io::Result<()> {
+    let mut data = Vec::new();
+    for path in paths {
+        data.write_all(&path.name)?;
+        data.push(0);
+        for stage in &path.stages {
+            write!(data, "{:o}\0", stage.map_or(0, |stage| stage.mode))?;
+        }
+        for stage in path.stages.iter().flatten() {
+            data.write_all(stage.id.as_bytes())?;
+        }
+    }
+    let len = u32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "resolve-undo extension exceeds 4GB"))?;
+    out.write_all(&SIGNATURE)?;
+    out.write_all(&len.to_be_bytes())?;
+    out.write_all(&data)
+}
 
 /// Decode resolve-undo extension `data` using `object_hash`, returning `None` if it is malformed.
 pub fn decode(mut data: &[u8], object_hash: gix_hash::Kind) -> Option<Paths> {
@@ -63,24 +85,4 @@ pub fn decode(mut data: &[u8], object_hash: gix_hash::Kind) -> Option<Paths> {
         });
     }
     out.into()
-}
-
-/// Serialize resolve-undo records with their extension header.
-pub fn write_to(paths: &Paths, mut out: impl std::io::Write) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut bytes = Vec::new();
-    for path in paths {
-        bytes.extend_from_slice(&path.name);
-        bytes.push(0);
-        for stage in &path.stages {
-            write!(bytes, "{:o}\0", stage.map_or(0, |s| s.mode))?;
-        }
-        for stage in path.stages.iter().flatten() {
-            bytes.extend_from_slice(stage.id.as_bytes());
-        }
-    }
-    let size = u32::try_from(bytes.len()).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    out.write_all(&SIGNATURE)?;
-    out.write_all(&size.to_be_bytes())?;
-    out.write_all(&bytes)
 }

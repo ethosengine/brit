@@ -8,7 +8,7 @@ use gix_ref::{
 
 use crate::{
     Error, Repository, Result,
-    bstr::{BStr, BString, ByteSlice},
+    bstr::{BStr, ByteSlice},
 };
 
 enum WriteMode {
@@ -17,11 +17,11 @@ enum WriteMode {
 }
 pub fn append_remote_to_local_config_file(
     remote: &mut crate::Remote<'_>,
-    remote_name: BString,
+    remote_name: crate::remote::Name,
 ) -> Result<gix_config::File> {
     let mut config = gix_config::File::new(local_config_meta(remote.repo));
     remote
-        .save_as_to(remote_name, &mut config)
+        .save_as_validated(remote_name, &mut config)
         .or_raise(|| message("Failed to store configured remote in memory"))?;
 
     write_to_local_config(&config, WriteMode::Append)
@@ -50,8 +50,9 @@ pub(super) fn reinitialize_with_object_hash(repo: &mut crate::Repository, object
     let git_dir = repo.git_dir();
     let config_path = git_dir.join("config");
 
-    let mut config = gix_config::File::from_path_no_includes(config_path.clone(), gix_config::Source::Local)
-        .or_raise(|| message("Failed to load repo-local git configuration before writing"))?;
+    let mut config = repo
+        .config_file_mut(&config_path)
+        .or_raise(|| message("Failed to update repository configuration"))?;
     // Mirror what `crate::create` writes at init time: only SHA-256 repositories get
     // `repositoryformatversion = 1` along with the `objectformat` extension.
     let is_sha256 = object_hash == gix_hash::Kind::Sha256;
@@ -68,14 +69,9 @@ pub(super) fn reinitialize_with_object_hash(repo: &mut crate::Repository, object
         // In a freshly initialized repository, this section exists solely to carry `objectformat`.
         config.remove_section("extensions", None);
     }
-    let mut lock =
-        gix_lock::File::acquire_to_update_resource(&config_path, gix_lock::acquire::Fail::Immediately, None, 0)
-            .or_raise(|| message("Failed to acquire lock to write repository configuration to disk"))?;
     config
-        .write_to_filter(&mut lock, |section| section.meta().source == gix_config::Source::Local)
-        .or_raise(|| message("Failed to write repository configuration to disk"))?;
-    lock.commit()
-        .or_raise(|| message("Failed to commit lock after writing repository configuration to disk"))?;
+        .commit()
+        .or_raise(|| message("Failed to update repository configuration"))?;
 
     repo.reload()
         .or_raise(|| message("Failed to reopen the local repository after adopting the remote's object format"))?;
@@ -193,8 +189,7 @@ pub(super) fn update_remote_head(
     let Some(tracking_branch) = mapping.local.as_ref() else {
         return Ok(());
     };
-    let head_name =
-        gix_ref::FullName::try_from(BString::from(format!("refs/remotes/{remote_name}/HEAD"))).or_error()?;
+    let head_name = gix_ref::FullName::try_from(crate::remote::remote_tracking_ref(remote_name, b"HEAD")).or_error()?;
     repo.edit_reference(gix_ref::transaction::RefEdit::update_with_log(
         head_name.clone(),
         gix_ref::FullName::try_from(tracking_branch.clone()).or_error()?,

@@ -931,7 +931,7 @@ fn legacy_authored_object_receipts_preserve_pruned_bytes_on_abort() -> Result<()
     fs::remove_file(repo.common_dir().join("objects").join(&blob[..2]).join(&blob[2..]))?;
     drop(repo);
     let repo = gix::open(root)?;
-    assert!(!repo.has_object(gix::ObjectId::from_hex(blob.as_bytes())?));
+    assert!(!repo.has_object(gix::ObjectId::from_hex(blob.as_bytes())?)?);
     let retained = session.abort(&repo)?;
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(retained.join("objects").join(blob))?)?;
     let payload: Vec<u8> = serde_json::from_value(envelope["payload"].clone())?;

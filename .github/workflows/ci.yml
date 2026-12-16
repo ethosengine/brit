@@ -164,7 +164,6 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     continue-on-error: ${{ !matrix.blocking }}
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }} # zizmor: ignore[unpinned-images] SHA256 pins in tests/it/src/qa/catalog.rs.
     permissions:
       contents: read # Required to check out the repository.
       actions: read # Required to find and download the base commit's coverage artifacts.
@@ -219,20 +218,11 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install coreutils
       - name: Install native Rust
-        if: matrix.container == '' && matrix.freebsd_release == ''
+        if: matrix.freebsd_release == ''
         shell: bash
         run: |
           rustup update stable
           rustup default stable
-      - name: Install container Rust
-        if: matrix.container != ''
-        shell: bash
-        env:
-          HOST_TRIPLE: ${{ matrix.host }}
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --default-host "$HOST_TRIPLE" --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install additional Rust toolchains
         if: join(matrix.rust_toolchains, ' ') != ''
         shell: bash
@@ -265,7 +255,7 @@ jobs:
             while IFS=$'\t' read -r toolchain target; do
               rustup target add --toolchain "$toolchain" "$target"
             done
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         if: matrix.just
         with:
           tool: just@${{ matrix.just_version }} # zizmor: ignore[unpinned-tools] Exact version in Cargo.toml's workspace.metadata.qa.tool-versions.
@@ -276,11 +266,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install the selected Rust tools
         if: join(matrix.tools, ',') != ''
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: ${{ join(matrix.tools, ',') }}
       - name: Install archive test dependencies
-        if: matrix.xz && runner.os == 'Linux'
+        if: matrix.xz && runner.os == 'Linux' && matrix.container == ''
         shell: bash
         run: |
           sudo apt-get update
@@ -294,7 +284,7 @@ jobs:
           curl -LSfs "https://raw.githubusercontent.com/the-lean-crate/cargo-diet/refs/tags/$CARGO_DIET_TAG/ci/install.sh" |
             sh -s -- --git the-lean-crate/cargo-diet --target x86_64-unknown-linux-musl --tag "$CARGO_DIET_TAG"
       - name: Install optional coverage tools
-        if: env.GIX_QA_COVERAGE == 'collect'
+        if: env.GIX_QA_COVERAGE == 'collect' && matrix.container == ''
         continue-on-error: true
         shell: bash
         run: rustup component add llvm-tools-preview --toolchain stable
@@ -313,9 +303,50 @@ jobs:
           gh run download "$coverage_run" --repo "$GITHUB_REPOSITORY" --name "$COVERAGE_ARTIFACT" \
             --dir target/qa-coverage/indexes
       - name: Run the selected checks
-        if: matrix.freebsd_release == ''
+        if: matrix.freebsd_release == '' && matrix.container == ''
+        timeout-minutes: ${{ contains(matrix.tasks, 'odb-threaded-scenarios') && 5 || 360 }}
         # Keep Windows' native shell; the shared runner configures every task's environment.
         run: cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- run --from-env
+      - name: Enable ARMv7 emulation when needed
+        if: matrix.platform == 'linux-arm' && matrix.container != ''
+        shell: bash
+        env:
+          QA_CONTAINER: ${{ matrix.container }}
+        run: |
+          if probe=$(docker run --rm --init --platform linux/arm/v7 "$QA_CONTAINER" bash -c true 2>&1); then
+            exit 0
+          else
+            status=$?
+          fi
+          printf '%s\n' "$probe" >&2
+          [[ "$probe" == *'Exec format error'* ]] || exit "$status"
+          # Some ARM64 hosts cannot execute the 32-bit container's userspace.
+          docker run --rm --privileged docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
+      - name: Run the selected checks in 32-bit Debian
+        if: matrix.container != ''
+        shell: bash
+        env:
+          QA_CONTAINER: ${{ matrix.container }}
+          QA_DOCKER_PLATFORM: ${{ matrix.platform == 'linux-arm' && 'linux/arm/v7' || 'linux/386' }}
+          HOST_TRIPLE: ${{ matrix.host }}
+          RUNNER_ARCHITECTURE: ${{ matrix.runner_architecture }}
+          QA_XZ: ${{ matrix.xz }}
+        run: |
+          # Attach to QA itself so a stopped keepalive cannot mask the container's exit.
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          trap 'docker rm -f qa-32-bit >/dev/null 2>&1 || true' EXIT
+          docker run --name qa-32-bit --init --platform "$QA_DOCKER_PLATFORM" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE" \
+            --mount "type=bind,src=$cargo_home,dst=$cargo_home" --workdir "$GITHUB_WORKSPACE" \
+            --env "CARGO_HOME=$cargo_home" --env "QA_UID=$(id -u)" --env "QA_GID=$(id -g)" \
+            --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB \
+            --env CI --env GITHUB_ACTIONS --env GIX_QA_COVERAGE --env CARGO_TERM_COLOR \
+            --env CLICOLOR --env CARGO_INCREMENTAL --env CARGO_PROFILE_DEV_DEBUG --env CARGO_PROFILE_DEV_STRIP \
+            "$QA_CONTAINER" bash tests/it/qa/run-32-bit.sh || {
+              status=$?
+              docker inspect --format '{{json .State}}' qa-32-bit || true
+              exit "$status"
+            }
       - name: Run the selected checks in FreeBSD
         if: matrix.freebsd_release != ''
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
@@ -410,20 +441,11 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install coreutils
       - name: Install native Rust
-        if: matrix.container == '' && matrix.freebsd_release == ''
+        if: matrix.freebsd_release == ''
         shell: bash
         run: |
           rustup update stable
           rustup default stable
-      - name: Install container Rust
-        if: matrix.container != ''
-        shell: bash
-        env:
-          HOST_TRIPLE: ${{ matrix.host }}
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --default-host "$HOST_TRIPLE" --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install additional Rust toolchains
         if: join(matrix.rust_toolchains, ' ') != ''
         shell: bash
@@ -456,7 +478,7 @@ jobs:
             while IFS=$'\t' read -r toolchain target; do
               rustup target add --toolchain "$toolchain" "$target"
             done
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         if: matrix.just
         with:
           tool: just@${{ matrix.just_version }} # zizmor: ignore[unpinned-tools] Exact version in Cargo.toml's workspace.metadata.qa.tool-versions.
@@ -467,11 +489,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install the selected Rust tools
         if: join(matrix.tools, ',') != ''
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: ${{ join(matrix.tools, ',') }}
       - name: Install archive test dependencies
-        if: matrix.xz && runner.os == 'Linux'
+        if: matrix.xz && runner.os == 'Linux' && matrix.container == ''
         shell: bash
         run: |
           sudo apt-get update
@@ -485,7 +507,7 @@ jobs:
           curl -LSfs "https://raw.githubusercontent.com/the-lean-crate/cargo-diet/refs/tags/$CARGO_DIET_TAG/ci/install.sh" |
             sh -s -- --git the-lean-crate/cargo-diet --target x86_64-unknown-linux-musl --tag "$CARGO_DIET_TAG"
       - name: Install optional coverage tools
-        if: env.GIX_QA_COVERAGE == 'collect'
+        if: env.GIX_QA_COVERAGE == 'collect' && matrix.container == ''
         continue-on-error: true
         shell: bash
         run: rustup component add llvm-tools-preview --toolchain stable
@@ -504,9 +526,50 @@ jobs:
           gh run download "$coverage_run" --repo "$GITHUB_REPOSITORY" --name "$COVERAGE_ARTIFACT" \
             --dir target/qa-coverage/indexes
       - name: Run the selected checks
-        if: matrix.freebsd_release == ''
+        if: matrix.freebsd_release == '' && matrix.container == ''
+        timeout-minutes: ${{ contains(matrix.tasks, 'odb-threaded-scenarios') && 5 || 360 }}
         # Keep Windows' native shell; the shared runner configures every task's environment.
         run: cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- run --from-env
+      - name: Enable ARMv7 emulation when needed
+        if: matrix.platform == 'linux-arm' && matrix.container != ''
+        shell: bash
+        env:
+          QA_CONTAINER: ${{ matrix.container }}
+        run: |
+          if probe=$(docker run --rm --init --platform linux/arm/v7 "$QA_CONTAINER" bash -c true 2>&1); then
+            exit 0
+          else
+            status=$?
+          fi
+          printf '%s\n' "$probe" >&2
+          [[ "$probe" == *'Exec format error'* ]] || exit "$status"
+          # Some ARM64 hosts cannot execute the 32-bit container's userspace.
+          docker run --rm --privileged docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
+      - name: Run the selected checks in 32-bit Debian
+        if: matrix.container != ''
+        shell: bash
+        env:
+          QA_CONTAINER: ${{ matrix.container }}
+          QA_DOCKER_PLATFORM: ${{ matrix.platform == 'linux-arm' && 'linux/arm/v7' || 'linux/386' }}
+          HOST_TRIPLE: ${{ matrix.host }}
+          RUNNER_ARCHITECTURE: ${{ matrix.runner_architecture }}
+          QA_XZ: ${{ matrix.xz }}
+        run: |
+          # Attach to QA itself so a stopped keepalive cannot mask the container's exit.
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          trap 'docker rm -f qa-32-bit >/dev/null 2>&1 || true' EXIT
+          docker run --name qa-32-bit --init --platform "$QA_DOCKER_PLATFORM" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE" \
+            --mount "type=bind,src=$cargo_home,dst=$cargo_home" --workdir "$GITHUB_WORKSPACE" \
+            --env "CARGO_HOME=$cargo_home" --env "QA_UID=$(id -u)" --env "QA_GID=$(id -g)" \
+            --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB \
+            --env CI --env GITHUB_ACTIONS --env GIX_QA_COVERAGE --env CARGO_TERM_COLOR \
+            --env CLICOLOR --env CARGO_INCREMENTAL --env CARGO_PROFILE_DEV_DEBUG --env CARGO_PROFILE_DEV_STRIP \
+            "$QA_CONTAINER" bash tests/it/qa/run-32-bit.sh || {
+              status=$?
+              docker inspect --format '{{json .State}}' qa-32-bit || true
+              exit "$status"
+            }
       - name: Run the selected checks in FreeBSD
         if: matrix.freebsd_release != ''
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0

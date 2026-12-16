@@ -6,31 +6,32 @@ impl Worktree<'_> {
     /// Perform the initial checkout of a persisted linked worktree's current `HEAD`.
     ///
     /// Unlike an unpersisted worktree preparation, failure never removes the registration or
-    /// partial checkout. The destination must be absent or contain only its correct `.git` link,
-    /// and no index may exist. This prevents overwriting user data or a previous checkout.
+    /// partial checkout. The destination must be absent or contain only its `.git` link to the
+    /// valid private Git directory, and no index may exist. This prevents overwriting user data
+    /// or a previous checkout.
     /// Missing directories and links are recreated, including relative registrations.
     /// Relative repository paths use the current directory captured when the repository was opened.
     /// Main worktrees are rejected. Callers must prevent concurrent changes to the destination.
     /// The destination's sparse-checkout configuration and patterns are applied to a full index before checkout.
     ///
+    /// Before checking out files, this may create and remove a temporary symlink in the worktree to probe
+    /// symlink support; see [`crate::Repository::filesystem_options()`] for when this happens.
+    ///
     /// `progress` reports files checked out and bytes written through the `checkout` and `writing`
-    /// child progress items, respectively. Set `should_interrupt` to `true` to request cancellation;
+    /// child progress items, respectively. Have `should_interrupt` return `true` to request cancellation;
     /// it is checked before destination validation, or before and during checkout.
     pub fn checkout<P>(
         &self,
         progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_worktree_state::checkout::Outcome>
     where
         P: gix_utils::progress::NestedProgress,
         P::SubProgress: gix_utils::progress::NestedProgress + 'static,
     {
         use gix_error::{ErrorExt, ResultExt, bail, ensure, message};
-        use std::{fs, sync::atomic::Ordering};
-        ensure!(
-            !should_interrupt.load(Ordering::Relaxed),
-            crate::worktree::add::Error::Interrupted
-        );
+        use std::fs;
+        ensure!(!should_interrupt(), crate::worktree::add::Error::Interrupted);
         let repo = self.parent;
         ensure!(
             !self.is_main(),
@@ -65,11 +66,10 @@ impl Worktree<'_> {
                     meta.is_file() && !meta.file_type().is_symlink(),
                     validation("The worktree link must be a regular file")
                 );
-                let target = gix_discover::path::from_gitdir_file(&dot_git).or_error()?;
-                ensure!(
-                    gix_path::realpath(&target).or_error()? == gix_path::realpath(&git_dir).or_error()?,
-                    validation("The worktree link points to another repository")
-                );
+                super::gitfile::validate(repo, &dot_git, &git_dir, |_, _| {
+                    validation("The worktree link points to another repository").raise()
+                })
+                .or_raise(|| message("Could not validate the worktree link"))?;
                 false
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,

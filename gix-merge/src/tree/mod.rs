@@ -305,9 +305,9 @@ pub enum Resolution {
         merged_blob: ContentMerge,
     },
     /// Both sides replaced the ancestor with conflicting symlinks, and the
-    /// [symlink conflict policy](Options::symlink_conflicts) restored the whole ancestor entry.
+    /// [symlink conflict policy](Options::symlink_conflicts) selected the ancestor leaf.
     /// The selected ancestor need not be a blob; its mode and object ID are preserved in the result.
-    /// If the ancestor is absent, the entry is removed instead.
+    /// If the ancestor is absent or a directory, the symlink is removed. Directory children are merged independently.
     /// This counts as a forced content resolution for [`Conflict::is_unresolved()`].
     OursModifiedTheirsModifiedThenAncestor,
     /// This is a resolution failure was forcefully turned into a usable resolution, i.e. [making a choice](ResolveWith)
@@ -398,7 +398,7 @@ pub enum ResolutionFailure {
         /// where the entry is coming from.
         their_unique_location: BString,
     },
-    /// *ours* was modified, and they renamed the same file, but there is also a non-mergable type-change.
+    /// *ours* was modified, and they renamed the same file, but there is also a non-mergeable type-change.
     /// Here we keep both versions of the file.
     OursModifiedTheirsRenamedTypeMismatch,
     /// *ours* was deleted, but *theirs* was renamed.
@@ -449,8 +449,10 @@ pub struct Options {
     /// When [`rewrites`](Self::rewrites) is `None`, file-rename detection is disabled, so directory renames cannot
     /// be inferred. Every value of this field then behaves like [`DirectoryRenames::Disabled`]: new paths stay
     /// at their explicit locations, without relocation or file-location conflicts from inferred directory renames.
-    /// With rewrite tracking enabled, this field only controls inferred directory relocation; selecting
-    /// [`DirectoryRenames::Disabled`] does not disable explicit file-rename detection.
+    /// With rewrite tracking enabled, file rename detection uses directory hints even with
+    /// [`DirectoryRenames::Disabled`].
+    /// With relocation enabled, rename detection can skip further similarity checks for source files
+    /// left unchanged on the opposite side once their directory destinations are settled.
     pub directory_renames: DirectoryRenames,
     /// If *not* `None`, rename tracking will be performed when determining the changes of each side of the merge.
     ///

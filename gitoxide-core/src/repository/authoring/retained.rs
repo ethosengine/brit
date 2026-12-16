@@ -32,7 +32,7 @@ impl Object {
                 &mut self.data,
                 size,
                 &mut gix::progress::Discard,
-                &gix::interrupt::IS_INTERRUPTED
+                &gix::interrupt::is_triggered
             )? == self.id,
             "corrupt authored object receipt {}",
             self.id

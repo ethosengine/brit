@@ -180,7 +180,7 @@ pub fn execute(repo: &gix::Repository, revision: &BStr) -> Result<()> {
     let proposal = step.propose(repo)?;
     let head = repo.index_from_tree(&repo.tree_id_of_commit(tip)?)?;
     let lock_mode = gix::lock::acquire::Fail::Immediately;
-    let _index_lock = gix::lock::Marker::acquire_to_hold_resource(&index_path, lock_mode, None, 0)?;
+    let _index_lock = gix::lock::Marker::acquire_to_hold_resource(&index_path, lock_mode, None, Default::default())?;
     let index = read_index(repo)?;
     let scratch = tempfile::Builder::new()
         .prefix("brit-pick-")

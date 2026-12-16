@@ -87,9 +87,7 @@ impl State {
                                     .name("gix-index.from_bytes.load-extensions".into())
                                     .spawn_scoped(
                                         scope,
-                                        gix_trace::in_thread(|| {
-                                            extension::decode::all(extensions_data, object_hash, alloc_limit_bytes)
-                                        }),
+                                        gix_trace::in_thread(|| extension::decode::all(extensions_data, object_hash)),
                                     )
                                     .expect("valid name")
                             }
@@ -190,7 +188,7 @@ impl State {
                         ),
                     };
                     let ext_res = extension_loading.map_or_else(
-                        || extension::decode::all(extensions_data, object_hash, alloc_limit_bytes),
+                        || extension::decode::all(extensions_data, object_hash),
                         |thread| thread.join().unwrap(),
                     );
                     (entries_res, ext_res)
@@ -206,7 +204,7 @@ impl State {
                     object_hash,
                     version,
                 )?;
-                let (ext, data) = extension::decode::all(data, object_hash, alloc_limit_bytes)?;
+                let (ext, data) = extension::decode::all(data, object_hash)?;
                 (entries, ext, data)
             }
         };
@@ -274,7 +272,7 @@ struct EntriesOutcome {
 fn vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>> {
     let mut vec = Vec::new();
     vec.try_reserve(capacity)
-        .or_raise(|| message("Index data would require more memory than can be reserved"))?;
+        .or_raise(|| message("Index data would require more memory than can be reserved").allocation_failure())?;
     Ok(vec)
 }
 

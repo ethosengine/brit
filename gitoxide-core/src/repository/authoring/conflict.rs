@@ -108,7 +108,7 @@ impl Preservation {
                             &mut data,
                             size,
                             &mut gix::progress::Discard,
-                            &gix::interrupt::IS_INTERRUPTED,
+                            &gix::interrupt::is_triggered,
                         )? == e.id
                 }
                 None => false,
@@ -1654,7 +1654,7 @@ impl Session {
                                 &mut data,
                                 size,
                                 &mut gix::progress::Discard,
-                                &gix::interrupt::IS_INTERRUPTED,
+                                &gix::interrupt::is_triggered,
                             )? == e.id
                     }
                     _ => false,
@@ -2070,7 +2070,7 @@ impl Session {
                     resource,
                     gix::lock::acquire::Fail::Immediately,
                     None,
-                    0,
+                    Default::default(),
                 )?;
                 ensure!(read_optional(resource)? == old, "metadata changed under lock");
                 lock.write_all(&data)?;

@@ -47,6 +47,8 @@
 //! other backends return [`SynchronizeError::Unsupported`].
 //! BSD kqueue topology changes require re-registration and a fresh baseline, as descendant
 //! watch installation and unpaired rename notifications cannot certify complete incremental coverage.
+//! On iOS, kqueue removal or rename of a registered root also requires re-registration
+//! and a fresh baseline.
 //! [`Watcher::supports_native_recursive_watches()`] reports whether recursive coverage is provided
 //! by the operating system. Callers already enumerating directories can use this to avoid a second
 //! traversal for emulated recursive watches.
@@ -80,8 +82,8 @@
 //! futures do not drain the queue, and draining remains synchronous. This feature is runtime
 //! independent and does not depend on Tokio. Blocking [`Watcher`] remains available.
 //!
-//! Abandoning a reply does not cancel native work. Unobserved registration errors remain queued;
-//! deadlines do not cancel an active native flush. Async watcher drop requests cleanup without
+//! The control owner finishes active filesystem calls even after a reply is abandoned. Unobserved
+//! registration errors remain queued. Async watcher drop requests cleanup without
 //! joining; await its `shutdown()` operation to observe safe native resource release.
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -96,6 +98,8 @@ use gix_parallel::{Mutable, OwnShared, lock};
 
 mod backend;
 mod queue;
+#[cfg(test)]
+mod tests;
 
 /// Runtime-independent asynchronous operations using the same native backends and bounded queue.
 #[cfg(feature = "async")]
@@ -342,7 +346,8 @@ impl Watcher {
 
     /// Replace the desired watch set, reporting any registration failure with its cause.
     ///
-    /// Repeating a healthy set is a no-op; repeating a failed set retries it. Duplicates are
+    /// Repeating a healthy set is a no-op; repeating a failed set retries it. Coverage loss
+    /// reported by a retained backend during replacement still requires a retry. Duplicates are
     /// combined, preferring recursive coverage; descendants of recursive roots are redundant.
     /// A change invalidates the previous generation
     /// before any native registration changes. Success requires a new baseline scan; it does not
@@ -367,21 +372,22 @@ impl Watcher {
                 recursive: *recursive,
             })
             .collect();
-        let reuse_backend = {
-            let state = lock(&self.state);
+        let (reuse_backend, registration) = {
+            // A callback cannot request a restart between the reuse decision and this transition.
+            #[cfg(not(test))]
+            let mut state = lock(&self.state);
+            #[cfg(test)]
+            let mut state = tests::lock_for_reuse(&self.state);
             if desired == self.desired && !state.needs_restart {
                 return Ok(());
             }
-            self.backend.is_some() && !state.needs_restart && !desired.is_empty()
-        };
-        let registration = {
-            let mut state = lock(&self.state);
+            let reuse_backend = self.backend.is_some() && !state.needs_restart && !desired.is_empty();
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
+                state.needs_restart = false;
             }
             state.invalidate(Loss::WatchSetChanged);
-            state.needs_restart = false;
-            state.registration
+            (reuse_backend, state.registration)
         };
         self.desired = desired;
         if !reuse_backend {
@@ -431,6 +437,21 @@ impl Watcher {
     #[cfg(feature = "async")]
     pub fn is_ready(&self) -> bool {
         lock(&self.state).is_ready()
+    }
+
+    /// On Linux, check that inotify's watched roots and intersecting mounts still match registration.
+    ///
+    /// Call this before relying on the watch set to track changes after a baseline scan. A mismatch
+    /// reports coverage loss and requires registration to be retried. The deadline bounds the wait
+    /// for the check. This operation leaves pending notifications available and creates no delivery
+    /// fence. Use [`Self::synchronize_at()`] to certify delivery of preceding writes.
+    #[cfg(target_os = "linux")]
+    pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        let generation = lock(&self.state).fence()?.generation;
+        self.backend
+            .as_ref()
+            .ok_or(SynchronizeError::Unsupported)?
+            .verify_coverage(deadline, generation)
     }
 
     /// Request a delivery barrier without writing a filesystem marker.

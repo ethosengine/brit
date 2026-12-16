@@ -729,7 +729,7 @@ pub(crate) mod function {
             let name: &gix::bstr::BStr = remote_name.as_bstr();
             let remote = match repo.try_find_remote(name).and_then(Result::ok) {
                 Some(r) => r,
-                None => repo.remote_at(gix::url::parse(name)?)?,
+                None => repo.remote_at(name)?,
             };
             // Resolve the URL the transport will actually use, for `--porcelain` /
             // human-readable "To <url>" rendering. mirrors `transport_anonymize_url`

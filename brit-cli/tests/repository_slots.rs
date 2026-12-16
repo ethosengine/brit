@@ -181,7 +181,7 @@ fn discovery_resolves_head_beyond_what_a_32_slot_store_can_load() -> TestResult 
         repo_path,
         gix::open::Options::default()
             .with_trust(gix::sec::Trust::Full)
-            .object_store_slots(gix::odb::store::init::Slots::Given(32)),
+            .object_store_slots(gix::odb::store::init::Slots::Limit(32)),
     )?;
     let err = capped
         .find_object(head_id)

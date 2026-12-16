@@ -2,12 +2,12 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use gix::{
     Error, ObjectId, Result,
     bstr::{BStr, BString, ByteSlice, ByteVec},
+    commitgraph::Generation,
     error::{ErrorExt, OptionExt, ResultExt, message},
     object::bounded::Source,
     objs::commit::ref_iter::Token,
@@ -136,13 +136,13 @@ struct GraphCommit {
     id: ObjectId,
     parents: std::ops::Range<u32>,
     commit_time: gix::date::SecondsSinceUnixEpoch,
-    generation: u32,
+    generation: Generation,
     state: u8,
 }
 
 impl GraphCommit {
-    fn generation(&self) -> Option<gix::revwalk::graph::Generation> {
-        (self.generation != 0).then_some(self.generation)
+    fn generation(&self) -> Option<Generation> {
+        (self.generation != Generation::UNCOMPUTED).then_some(self.generation)
     }
 }
 
@@ -172,16 +172,14 @@ pub(crate) struct HistoryGraph {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct GenThenTime {
-    generation: gix::revwalk::graph::Generation,
+    generation: Generation,
     time: gix::date::SecondsSinceUnixEpoch,
 }
 
 impl From<&GraphCommit> for GenThenTime {
     fn from(commit: &GraphCommit) -> Self {
         GenThenTime {
-            generation: commit
-                .generation()
-                .unwrap_or(gix::commitgraph::GENERATION_NUMBER_INFINITY),
+            generation: commit.generation().unwrap_or(Generation::INFINITY),
             time: commit.commit_time,
         }
     }
@@ -219,7 +217,8 @@ impl HistoryGraph {
                 id: *id,
                 parents: start..end,
                 commit_time: index.as_usize() as i64,
-                generation: index.as_usize() as u32 + 1,
+                // These synthetic commits use their timestamps for queue ordering.
+                generation: Generation::UNCOMPUTED,
                 state: NODE_LOADED,
             };
         }
@@ -258,7 +257,7 @@ impl HistoryGraph {
             id,
             parents: 0..0,
             commit_time: 0,
-            generation: 0,
+            generation: Generation::UNCOMPUTED,
             state: 0,
         });
         self.by_id.insert(id, index);
@@ -519,7 +518,7 @@ impl HistoryGraph {
         let commit = match cache.and_then(|cache| cache.commit_by_id(id)) {
             Some(commit) => {
                 buf.clear();
-                gix::traverse::commit::Either::CachedCommit(commit)
+                gix::traverse::commit::Either::CommitGraph(commit)
             }
             None => gix::traverse::commit::Either::CommitRefIter(objects.find_commit(&id, buf)?),
         };
@@ -540,12 +539,12 @@ impl HistoryGraph {
                 }
                 (parents, commit_time, None)
             }
-            gix::traverse::commit::Either::CachedCommit(commit) => {
-                let cache = cache.expect("cached commits originate from the provided commit-graph");
+            gix::traverse::commit::Either::CommitGraph(commit) => {
+                let commit_graph = cache.expect("the commit came from the commit-graph");
                 let mut parents = gix::traverse::commit::ParentIds::new();
                 for parent in commit.iter_parents() {
                     let parent = parent.or_raise(|| message("could not decode commit-graph parent"))?;
-                    parents.push(cache.id_at(parent).to_owned());
+                    parents.push(commit_graph.id_at(parent).to_owned());
                 }
                 (
                     parents,
@@ -569,7 +568,7 @@ impl HistoryGraph {
         let node = &mut self.commits[index.as_usize()];
         node.parents = start..end;
         node.commit_time = commit_time;
-        node.generation = generation.unwrap_or_default();
+        node.generation = generation.unwrap_or(Generation::UNCOMPUTED);
         node.state |= NODE_LOADED;
         Ok(index)
     }
@@ -813,7 +812,7 @@ impl HistoryGraph {
             .into_iter()
             .flat_map(|commits| commits.iter().copied().collect::<Vec<_>>())
             .collect();
-        let cache = repo.commit_graph_if_enabled()?;
+        let commit_graph = repo.commit_graph_if_enabled()?;
         let local_refs = local_refs_by_target(repo)?;
         let mut tracking = HashMap::new();
         let mut states = vec![WalkState::default(); self.commits.len()];
@@ -823,7 +822,7 @@ impl HistoryGraph {
         for id in refs.view_tips.iter().chain(&refs.hidden_tips).copied() {
             self.schedule_cached(
                 &objects,
-                cache.as_ref(),
+                commit_graph.as_ref(),
                 &shallow,
                 &mut states,
                 &mut queue,
@@ -835,7 +834,7 @@ impl HistoryGraph {
         for &id in expand {
             self.schedule_cached(
                 &objects,
-                cache.as_ref(),
+                commit_graph.as_ref(),
                 &shallow,
                 &mut states,
                 &mut queue,
@@ -853,7 +852,7 @@ impl HistoryGraph {
             if tracked.iter().any(|reference| reference.upstream.flatten().is_some()) {
                 self.schedule_cached(
                     &objects,
-                    cache.as_ref(),
+                    commit_graph.as_ref(),
                     &shallow,
                     &mut states,
                     &mut queue,
@@ -865,7 +864,7 @@ impl HistoryGraph {
             for upstream in tracked.iter().filter_map(|reference| reference.upstream.flatten()) {
                 self.schedule_cached(
                     &objects,
-                    cache.as_ref(),
+                    commit_graph.as_ref(),
                     &shallow,
                     &mut states,
                     &mut queue,
@@ -903,7 +902,7 @@ impl HistoryGraph {
                     if tracked.iter().any(|reference| reference.upstream.flatten().is_some()) {
                         self.schedule_cached(
                             &objects,
-                            cache.as_ref(),
+                            commit_graph.as_ref(),
                             &shallow,
                             &mut states,
                             &mut queue,
@@ -915,7 +914,7 @@ impl HistoryGraph {
                     for upstream in tracked.iter().filter_map(|reference| reference.upstream.flatten()) {
                         self.schedule_cached(
                             &objects,
-                            cache.as_ref(),
+                            commit_graph.as_ref(),
                             &shallow,
                             &mut states,
                             &mut queue,
@@ -982,7 +981,7 @@ impl HistoryGraph {
             for parent in parent_indices {
                 self.schedule_cached(
                     &objects,
-                    cache.as_ref(),
+                    commit_graph.as_ref(),
                     &shallow,
                     &mut states,
                     &mut queue,
@@ -1130,7 +1129,7 @@ fn schedule(
 fn hidden_frontier(
     graph: &mut HistoryGraph,
     repo: &gix::Repository,
-    cache: Option<&gix::commitgraph::Graph>,
+    commit_graph: Option<&gix::commitgraph::Graph>,
     visible_tips: &[ObjectId],
     hidden_tips: &[ObjectId],
     shallow: &HashSet<ObjectId>,
@@ -1144,7 +1143,7 @@ fn hidden_frontier(
     let mut buf = Buffer::default();
     for (tips, flag) in [(visible_tips, VISIBLE), (hidden_tips, HIDDEN)] {
         for &id in tips {
-            let index = graph.ensure_commit(&objects, cache, shallow, id, &mut buf)?;
+            let index = graph.ensure_commit(&objects, commit_graph, shallow, id, &mut buf)?;
             flags.resize(graph.commits.len(), 0);
             flags[index.as_usize()] |= flag;
             queue.insert(GenThenTime::from(&graph.commits[index.as_usize()]), index);
@@ -1160,7 +1159,7 @@ fn hidden_frontier(
         let parents = graph.known_parents(index).to_vec();
         for parent in parents {
             let parent_id = graph.id(parent);
-            let parent = graph.ensure_commit(&objects, cache, shallow, parent_id, &mut buf)?;
+            let parent = graph.ensure_commit(&objects, commit_graph, shallow, parent_id, &mut buf)?;
             flags.resize(graph.commits.len(), 0);
             let parent_flags = &mut flags[parent.as_usize()];
             if *parent_flags & propagated != propagated {
@@ -1243,7 +1242,7 @@ pub(crate) fn load(
     hidden_revisions: &[OsString],
     include_worktrees: bool,
     authors: &SharedAuthors,
-    cancelled: &AtomicBool,
+    mut should_interrupt: impl FnMut() -> bool,
     mut emit: impl FnMut(Event) -> bool,
 ) -> Result<()> {
     let refs = snapshot(repo, revisions, hidden_revisions, include_worktrees)?;
@@ -1272,7 +1271,7 @@ pub(crate) fn load(
         let objects = object_source(repo)?;
         let mut buf = Buffer::default();
         for &id in &hidden_tips {
-            if cancelled.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 emit(Event::Cancelled);
                 return Ok(());
             }
@@ -1335,7 +1334,7 @@ pub(crate) fn load(
     let mut connected = Vec::new();
     let mut connected_seen = HashSet::new();
     while let Some((_time, index)) = queue.pop() {
-        if cancelled.load(Ordering::Relaxed) {
+        if should_interrupt() {
             emit(Event::Cancelled);
             return Ok(());
         }
@@ -1494,7 +1493,7 @@ pub(crate) fn load(
         let mut attributions = Vec::new();
         let mut authors = gix::parallel::lock(authors);
         for id in connected {
-            if cancelled.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 emit(Event::Cancelled);
                 return Ok(());
             }
@@ -1580,7 +1579,6 @@ fn snapshot_inner(
     let fetch_remote = active_branch
         .as_ref()
         .and_then(|branch| repo.branch_remote_name(branch.shorten(), gix::remote::Direction::Fetch))
-        .map(|name| name.as_bstr().to_owned())
         .or_else(|| repo.remote_default_name(gix::remote::Direction::Fetch));
     let pins = pins
         .into_iter()
@@ -1902,14 +1900,14 @@ pub(crate) fn referenced_refs(
             .or_raise(|| message!("could not parse revision {revision}"))?;
         for reference in [spec.first_reference(), spec.second_reference()].into_iter().flatten() {
             gix::error::ensure!(
-                !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name.as_ref())?,
+                !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name())?,
                 message("internal Tix state is not a selectable revision")
             );
             gix::error::ensure!(
-                !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name.as_ref())?,
+                !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name())?,
                 "merge replay resources are not selectable revisions"
             );
-            insert_ref_chain(repo, reference.name.as_bstr(), &mut out)?;
+            insert_ref_chain(repo, reference.name().as_bstr(), &mut out)?;
         }
     }
     Ok(out)
@@ -2017,7 +2015,6 @@ fn decode_metadata<'a>(
         match token? {
             Token::Author { signature } => {
                 author_time = Some(signature.time()?);
-                let signature = signature.trim();
                 author = Some(authors.intern_author(signature.name, signature.email));
             }
             Token::Committer { signature } => {
@@ -2034,7 +2031,7 @@ fn decode_metadata<'a>(
                         };
                         let mut value: &[u8] = trailer.value.as_ref();
                         let identity = match gix::actor::IdentityRef::from_bytes_consuming(&mut value) {
-                            Ok(identity) if value.trim().is_empty() => identity.trim(),
+                            Ok(identity) if value.trim().is_empty() => identity,
                             _ if kind == AttributionKind::Assisted && !trailer.value.trim().is_empty() => {
                                 gix::actor::IdentityRef {
                                     name: trailer.value.trim().as_bstr(),
@@ -2191,14 +2188,14 @@ pub(crate) fn resolve_revision(
     revision: &BStr,
 ) -> Result<(ObjectId, Option<gix::refs::FullName>)> {
     let spec = repo.rev_parse(revision)?;
-    let first_reference = spec.first_reference().map(|reference| reference.name.clone());
+    let first_reference = spec.first_reference().map(|reference| reference.name().to_owned());
     for reference in [spec.first_reference(), spec.second_reference()].into_iter().flatten() {
         gix::error::ensure!(
-            !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name.as_ref())?,
+            !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name())?,
             message("internal Tix state is not a selectable revision")
         );
         gix::error::ensure!(
-            !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name.as_ref())?,
+            !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name())?,
             "merge replay resources are not selectable revisions"
         );
     }
@@ -2222,6 +2219,7 @@ pub(crate) fn resolve_revision(
 
 impl Authors {
     fn intern_author(&mut self, name: &[u8], email: &[u8]) -> &'static Author {
+        let name = name.trim_end_with(|c| c.is_ascii() && gix::utils::git_is_space(c as u8));
         let name = self.intern_string(name);
         let email = self.intern_string(email);
         self.authors.entry((name, email)).or_insert_with(|| {
@@ -2463,7 +2461,7 @@ mod tests {
         ObjectId::Sha1(bytes)
     }
 
-    fn insert_commit(graph: &mut HistoryGraph, n: u8, parents: &[u8], generation: u32) {
+    fn insert_commit(graph: &mut HistoryGraph, n: u8, parents: &[u8], commit_time: gix::date::SecondsSinceUnixEpoch) {
         let index = graph.intern(id(n)).expect("the small test graph fits in u32");
         let parents: Vec<_> = parents
             .iter()
@@ -2475,8 +2473,9 @@ mod tests {
         graph.commits[index.as_usize()] = GraphCommit {
             id: id(n),
             parents: start..end,
-            commit_time: generation.into(),
-            generation,
+            // Tests set newer timestamps on children to preserve the painting order without a commit-graph.
+            commit_time,
+            generation: Generation::UNCOMPUTED,
             state: NODE_LOADED,
         };
     }
@@ -2491,7 +2490,7 @@ mod tests {
             &hidden_revisions.iter().map(OsString::from).collect::<Vec<_>>(),
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 events.push(event);
                 true
@@ -2523,7 +2522,7 @@ mod tests {
     #[test]
     fn paints_criss_cross_relations_from_cached_parents() {
         let mut graph = HistoryGraph::default();
-        for (n, parents, generation) in [
+        for (n, parents, commit_time) in [
             (1, vec![], 1),
             (2, vec![1], 2),
             (3, vec![1], 2),
@@ -2532,7 +2531,7 @@ mod tests {
             (6, vec![4], 4),
             (7, vec![5], 4),
         ] {
-            insert_commit(&mut graph, n, &parents, generation);
+            insert_commit(&mut graph, n, &parents, commit_time);
         }
 
         assert_eq!(
@@ -2545,8 +2544,8 @@ mod tests {
     #[test]
     fn switches_cached_rev_sets_without_leaking_the_previous_view() {
         let mut graph = HistoryGraph::default();
-        for (n, parents, generation) in [(1, vec![], 1), (2, vec![1], 2), (3, vec![1], 2), (4, vec![2], 3)] {
-            insert_commit(&mut graph, n, &parents, generation);
+        for (n, parents, commit_time) in [(1, vec![], 1), (2, vec![1], 2), (3, vec![1], 2), (4, vec![2], 3)] {
+            insert_commit(&mut graph, n, &parents, commit_time);
         }
 
         graph.switch_view(&[id(4)], &[id(3)]);
@@ -2587,14 +2586,14 @@ mod tests {
     #[test]
     fn marks_visible_views_behind_hidden_branches_at_their_base() {
         let mut graph = HistoryGraph::default();
-        for (n, parents, generation) in [
+        for (n, parents, commit_time) in [
             (1, vec![], 1),
             (2, vec![1], 2),
             (3, vec![1], 2),
             (4, vec![3], 3),
             (5, vec![], 1),
         ] {
-            insert_commit(&mut graph, n, &parents, generation);
+            insert_commit(&mut graph, n, &parents, commit_time);
         }
 
         assert_eq!(
@@ -3998,10 +3997,18 @@ mod tests {
         let mut cancelled = Vec::new();
         let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(Authors::default()));
         let repo = crate::test_repository::open(&fixture)?;
-        load(&repo, &[], &[], false, &authors, &AtomicBool::new(true), |event| {
-            cancelled.push(event);
-            true
-        })?;
+        load(
+            &repo,
+            &[],
+            &[],
+            false,
+            &authors,
+            || true,
+            |event| {
+                cancelled.push(event);
+                true
+            },
+        )?;
         assert!(
             matches!(cancelled.as_slice(), [Event::Decorations(_), Event::Cancelled]),
             "cancellation preserves decorations and stops before commits"

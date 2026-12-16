@@ -3,7 +3,6 @@ use std::{
     ffi::{OsStr, OsString},
     io::Write,
     path::PathBuf,
-    sync::atomic::AtomicBool,
 };
 
 use clap::Parser;
@@ -639,7 +638,7 @@ fn write_history(
         hide,
         false,
         &authors,
-        &AtomicBool::new(false),
+        || false,
         |event| {
             match event {
                 crate::history::Event::Decorations(value) => decorations = value,

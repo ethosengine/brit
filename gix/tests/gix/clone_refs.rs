@@ -1,7 +1,5 @@
 #![cfg(all(feature = "worktree-mutation", feature = "blocking-network-client"))]
 
-use std::sync::atomic::AtomicBool;
-
 use gix_testtools::TestResult;
 
 #[test]
@@ -22,7 +20,7 @@ fn reference_and_head_state_agrees_with_git_clone() -> TestResult {
         let name = &case.name;
         let bare = name.ends_with("-bare");
         let mut prepare = gix::clone::PrepareFetch::new(
-            fixture.join(&case.source),
+            gix::path::into_bstr(fixture.join(&case.source))?,
             tmp.path().join(name),
             if bare {
                 gix::create::Kind::Bare
@@ -75,14 +73,12 @@ fn reference_and_head_state_agrees_with_git_clone() -> TestResult {
                 Ok(remote)
             });
         }
-        let actual = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default());
+        let actual = prepare.fetch_then_checkout(gix::progress::Discard, &|| false);
         let success = case.success;
         match actual {
             Ok((mut checkout, _)) if success => {
                 let repo = if !bare && !name.ends_with("-no-checkout") {
-                    checkout
-                        .main_worktree(gix::progress::Discard, &AtomicBool::default())?
-                        .0
+                    checkout.main_worktree(gix::progress::Discard, &|| false)?.0
                 } else {
                     checkout.persist()
                 };
@@ -171,7 +167,7 @@ fn bare_clone_persists_an_explicit_default_mapping() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     // Git's clone adds this mapping twice and rejects it; gix accepts replacement-only refspecs.
     let (repo, _) = gix::clone::PrepareFetch::new(
-        fixture.join("symbolic"),
+        gix::path::into_bstr(fixture.join("symbolic"))?,
         tmp.path(),
         gix::create::Kind::Bare,
         Default::default(),
@@ -181,7 +177,7 @@ fn bare_clone_persists_an_explicit_default_mapping() -> TestResult {
         remote.replace_refspecs(["+refs/heads/*:refs/heads/*"], gix::remote::Direction::Fetch)?;
         Ok(remote)
     })
-    .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+    .fetch_only(gix::progress::Discard, &|| false)?;
     let config = repo.config_snapshot();
     assert_eq!(
         config.string("remote.origin.fetch"),

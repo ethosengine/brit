@@ -1,9 +1,10 @@
 //! A library for performing object database integrity and connectivity checks
 #![deny(unsafe_code, missing_docs)]
 
-use gix_error::{OptionExt, Result, ResultExt, corruption, message};
+use gix_error::{Result, ResultExt, corruption, message};
 use std::collections::VecDeque;
 
+use gix_error::bail;
 use gix_hash::ObjectId;
 use gix_hashtable::HashSet;
 use gix_object::{
@@ -49,19 +50,20 @@ where
     ///
     /// Walk the trees and blobs referenced by the commit and verify they exist in the ODB.
     /// Any objects previously encountered by this instance will be skipped silently.
-    /// Missing referenced trees or blobs invoke `missing_cb`; a missing commit returns an error.
-    /// Read and decode failures return their original error instead of reporting missing objects.
-    /// After an error the visited cache is cleared, so retrying cannot accept an incomplete scan.
+    /// Referenced trees and blobs absent from the ODB are reported to `missing_cb`.
+    /// Missing commits, unreadable trees, and failed blob existence checks cause an error.
+    ///     - TODO: consider how to handle a missing commit (invoke `missing_cb`, or possibly return a Result?)
     pub fn check_commit(&mut self, oid: &ObjectId) -> Result {
-        let result = self.check_commit_inner(oid);
-        if result.is_err() {
-            self.seen = HashSet::default();
-            self.buf.clear();
-        }
-        result
+        let mut visited_tree_ids = Vec::new();
+        self.check_commit_inner(oid, &mut visited_tree_ids).inspect_err(|_| {
+            self.seen.take(oid);
+            for tree_id in visited_tree_ids.drain(..) {
+                self.seen.take(&tree_id);
+            }
+        })
     }
 
-    fn check_commit_inner(&mut self, oid: &ObjectId) -> Result {
+    fn check_commit_inner(&mut self, oid: &ObjectId, visited_tree_ids: &mut Vec<ObjectId>) -> Result {
         // Attempt to insert the commit ID in the set, and if already present, return immediately
         if !self.seen.insert(*oid) {
             return Ok(());
@@ -82,7 +84,10 @@ where
         let mut tree_ids = VecDeque::from_iter(Some(tree_id));
         while let Some(tree_id) = tree_ids.pop_front() {
             if self.seen.insert(tree_id) {
-                self.check_tree(&tree_id, &mut tree_ids)?;
+                visited_tree_ids.push(tree_id);
+                if !self.check_tree(&tree_id, &mut tree_ids)? {
+                    visited_tree_ids.pop();
+                }
             }
         }
 
@@ -90,19 +95,16 @@ where
     }
 
     /// Blobs are checked right away, trees are stored in `tree_ids` for the parent to iterate them, and only
-    /// if they have not been `seen` yet.
-    fn check_tree(&mut self, oid: &ObjectId, tree_ids: &mut VecDeque<ObjectId>) -> Result {
-        let Some(data) = self.db.try_find(oid, &mut self.buf)? else {
+    /// if they have not been `seen` yet. Return `false` if the tree was missing and its callback completed.
+    fn check_tree(&mut self, oid: &ObjectId, tree_ids: &mut VecDeque<ObjectId>) -> Result<bool> {
+        let Some(tree) = self.db.try_find(oid, &mut self.buf)? else {
             (self.missing_cb)(oid, Kind::Tree);
-            return Ok(());
+            return Ok(false);
         };
-        let tree = data.try_into_tree_iter().ok_or_raise(|| {
-            message!(
-                "Expected object of kind tree but got {actual} at {oid}",
-                actual = data.kind
-            )
-            .validation()
-        })?;
+        if tree.kind != Kind::Tree {
+            bail!(message!("Expected object of kind Tree but got {} at {oid}", tree.kind).validation());
+        }
+        let tree = gix_object::TreeRefIter::from_bytes(tree.data, tree.object_hash);
 
         for entry_ref in tree {
             let entry_ref = entry_ref.or_raise(|| corruption(format!("Could not decode tree {oid}")))?;
@@ -114,7 +116,9 @@ where
                 EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
                     let blob_id = entry_ref.oid.to_owned();
                     if self.seen.insert(blob_id) {
-                        check_blob(&self.db, &blob_id, &mut self.missing_cb)?;
+                        check_blob(&self.db, &blob_id, &mut self.missing_cb).inspect_err(|_| {
+                            self.seen.take(&blob_id);
+                        })?;
                     }
                 }
                 EntryKind::Commit => {
@@ -122,7 +126,7 @@ where
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

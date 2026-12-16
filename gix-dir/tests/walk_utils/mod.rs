@@ -1,8 +1,5 @@
 use gix_error::Result;
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-};
+use std::path::{Path, PathBuf};
 
 use bstr::BStr;
 use gix_dir::{Entry, entry, walk};
@@ -28,16 +25,21 @@ pub fn options_emit_all() -> walk::Options<'static> {
         precompose_unicode: false,
         ignore_case: false,
         recurse_repositories: false,
+        junctions: gix_fs::symlink::Junctions::Reject,
         for_deletion: None,
+        preserve_pathspec_exclusions: false,
+        ignored_for_deletion: Default::default(),
         classify_untracked_bare_repositories: false,
         emit_pruned: true,
         emit_ignored: Some(walk::EmissionMode::Matching),
         emit_tracked: true,
         emit_untracked: walk::EmissionMode::Matching,
         emit_empty_directories: true,
-        emit_collapsed: None,
+        skip_ignored_directory_checks: false,
+        emit_collapsed: false,
         symlinks_to_directories_are_ignored_like_directories: false,
         worktree_relative_worktree_dirs: None,
+        protected_paths: None,
     }
 }
 
@@ -280,13 +282,16 @@ pub fn try_collect_filtered_opts(
     cb: impl FnOnce(&mut dyn walk::Delegate, walk::Context) -> Result<(walk::Outcome, PathBuf)>,
     patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
     delegate: &mut dyn gix_dir::walk::Delegate,
-    Options {
-        fresh_index,
-        git_dir,
-        should_interrupt,
-    }: Options<'_>,
+    Options { fresh_index, git_dir }: Options<'_>,
 ) -> Result<(walk::Outcome, PathBuf)> {
-    let git_dir = worktree_root.join(git_dir.unwrap_or(".git"));
+    let git_dir = match git_dir {
+        Some(git_dir) => worktree_root.join(git_dir),
+        // A file or FIFO fixture needs a sibling Git directory path to reach the walker.
+        None if worktree_root.metadata().is_ok_and(|metadata| !metadata.is_dir()) => {
+            worktree_root.with_extension("git")
+        }
+        None => worktree_root.join(".git"),
+    };
     let mut index = std::fs::read(git_dir.join("index")).ok().map_or_else(
         || gix_index::State::new(gix_testtools::object_hash()),
         |bytes| {
@@ -345,7 +350,7 @@ pub fn try_collect_filtered_opts(
         );
         cwd.push(suffix);
     }
-    let git_dir_realpath = gix_path::realpath_opts(&git_dir, &cwd, gix_path::realpath::MAX_SYMLINKS).unwrap();
+    let git_dir_realpath = gix_path::realpath_opts(&git_dir, &cwd, gix_path::realpath::MAX_SYMLINKS)?;
     let lookup = index.prepare_icase_backing();
     cb(
         delegate,
@@ -359,7 +364,6 @@ pub fn try_collect_filtered_opts(
             excludes: Some(&mut stack),
             objects: &gix_object::find::Never,
             explicit_traversal_root,
-            should_interrupt,
         },
     )
 }
@@ -367,7 +371,6 @@ pub fn try_collect_filtered_opts(
 pub struct Options<'a> {
     pub fresh_index: bool,
     pub git_dir: Option<&'a str>,
-    pub should_interrupt: Option<&'a AtomicBool>,
 }
 
 impl<'a> Options<'a> {
@@ -384,7 +387,6 @@ impl Default for Options<'_> {
         Options {
             fresh_index: true,
             git_dir: None,
-            should_interrupt: None,
         }
     }
 }

@@ -28,7 +28,7 @@ pub fn blame_file(
     let file = gix::path::os_str_into_bstr(file)?;
     let file = repo.normalize_path(file)?;
 
-    let cache: Option<gix::commitgraph::Graph> = repo.commit_graph_if_enabled()?;
+    let mut graph = repo.revision_graph()?;
     let mut resource_cache = repo.diff_resource_cache(
         // TODO(blame): Git uses something akin to `ToGitUnlessBinaryToTextIsPresent` here, but with a specialty: textconv output is converted
         //              to Git, which isn't happening for normal diffing. In theory, this shouldn't be a problem as it's always apples to apples,
@@ -54,7 +54,7 @@ pub fn blame_file(
     let outcome = gix::blame::file_bounded(
         &repo.objects,
         start,
-        cache,
+        &mut graph,
         &mut history_resources,
         file.as_ref(),
         options,

@@ -1,10 +1,12 @@
 use gix_error::TestResult;
-use gix_revision::merge_base;
+use gix_revision::{graph::Generation, merge_base};
 
 use crate::odb_at;
 
 mod ahead_behind_counts;
 mod baseline;
+mod contains;
+mod corrected_dates;
 mod is_ancestor;
 mod octopus;
 
@@ -60,8 +62,8 @@ fn validate() -> TestResult {
     let odb = odb_at(root.join(".git/objects"))?;
     for baseline_path in baseline::expectation_paths(&root)? {
         count += 1;
-        for use_commitgraph in [false, true] {
-            let cache = use_commitgraph
+        for use_commit_graph in [false, true] {
+            let commit_graph = use_commit_graph
                 .then(|| {
                     gix_commitgraph::Graph::from_info_dir(
                         &odb.store_ref().path().join("info"),
@@ -70,7 +72,7 @@ fn validate() -> TestResult {
                 })
                 .transpose()?;
             for expected in baseline::parse_expectations(&baseline_path)? {
-                let mut graph = gix_revision::Graph::new(&odb, cache.as_ref());
+                let mut graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
                 let actual = merge_base(expected.first, &expected.others, &mut graph)?;
                 assert_eq!(
                     actual,
@@ -80,7 +82,7 @@ fn validate() -> TestResult {
                     input = expected.plain_input
                 );
             }
-            let mut graph = gix_revision::Graph::new(&odb, cache.as_ref());
+            let mut graph = graph_with_unrelated_commits(&odb, commit_graph.as_ref());
             for expected in baseline::parse_expectations(&baseline_path)? {
                 let actual = merge_base(expected.first, &expected.others, &mut graph)?;
                 assert_eq!(
@@ -107,8 +109,8 @@ fn exhausted_side_skips_unrelated_history() -> TestResult {
 
     // PL merges the C and L chains. Once C2 is found, the rest of L cannot
     // provide another merge base, even though its queued commits are not stale.
-    for use_commitgraph in [false, true] {
-        let cache = use_commitgraph
+    for use_commit_graph in [false, true] {
+        let commit_graph = use_commit_graph
             .then(|| {
                 gix_commitgraph::Graph::from_info_dir(
                     &odb.store_ref().path().join("info"),
@@ -117,7 +119,7 @@ fn exhausted_side_skips_unrelated_history() -> TestResult {
             })
             .transpose()?;
         for (first_commit_id, other_commit_id) in [(tip_commit_id, base_commit_id), (base_commit_id, tip_commit_id)] {
-            let mut graph = gix_revision::Graph::new(&odb, cache.as_ref());
+            let mut graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
             for others in [
                 &[other_commit_id][..],
                 &[other_commit_id, other_commit_id][..],
@@ -130,7 +132,7 @@ fn exhausted_side_skips_unrelated_history() -> TestResult {
                 );
                 assert_eq!(
                     graph.contains(&unrelated_commit_id),
-                    !use_commitgraph,
+                    !use_commit_graph,
                     "only reliable generation ordering lets the walk skip the unrelated L0 ancestor"
                 );
             }
@@ -149,7 +151,7 @@ fn unreliable_generations_do_not_allow_side_exhaustion() -> TestResult {
     let first_commit_id = tag_commit_id(&root, "G")?;
     let other_commit_id = tag_commit_id(&root, "H")?;
     let base_commit_id = tag_commit_id(&root, "B")?;
-    for generation in [None, Some(0), Some(gix_commitgraph::GENERATION_NUMBER_MAX)] {
+    for generation in [None, Some(Generation::UNCOMPUTED), Some(Generation::MAX)] {
         let mut graph = gix_revision::Graph::new(&odb, None);
         for name in ["A", "B", "C", "D", "E", "F", "G", "H"] {
             graph.get_or_insert_full_commit(tag_commit_id(&root, name)?, |commit| {
@@ -167,6 +169,88 @@ fn unreliable_generations_do_not_allow_side_exhaustion() -> TestResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn redundant_candidates_are_removed_through_any_parent() -> TestResult {
+    for mode in ["equal", "skewed"] {
+        let root = gix_testtools::scripted_fixture_read_only_with_args("make_redundant_merge_base_repo.sh", [mode])?;
+        let odb = odb_at(root.join(".git/objects"))?;
+        let mut graph = graph_with_unrelated_commits(&odb, None);
+        let g_commit_id = tag_commit_id(&root, "G")?;
+        let h_commit_id = tag_commit_id(&root, "H")?;
+        let expected = std::fs::read_to_string(root.join("merge-bases"))?;
+        let expected_commit_id = gix_hash::ObjectId::from_hex(expected.trim().as_bytes())?;
+        for (first_commit_id, other_commit_id) in [(g_commit_id, h_commit_id), (h_commit_id, g_commit_id)] {
+            assert_eq!(
+                merge_base(first_commit_id, &[other_commit_id], &mut graph)?,
+                Some(nonempty::NonEmpty::new(expected_commit_id)),
+                "E is reachable from B and is not a merge base despite {mode} timestamps"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_uncached_bases_skip_shared_history() -> TestResult {
+    let root =
+        gix_testtools::scripted_fixture_read_only_with_args("make_redundant_merge_base_repo.sh", ["criss-cross"])?;
+    let odb = odb_at(root.join(".git/objects"))?;
+    let g_commit_id = tag_commit_id(&root, "G")?;
+    let h_commit_id = tag_commit_id(&root, "H")?;
+    let commit_graph =
+        gix_commitgraph::Graph::from_info_dir(&root.join(".git/objects/info"), gix_testtools::object_hash())?;
+    let expected = std::fs::read_to_string(root.join("merge-bases"))?
+        .lines()
+        .map(|line| gix_hash::ObjectId::from_hex(line.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        expected.len(),
+        2,
+        "the criss-cross history has two independent merge bases"
+    );
+    for (cache, unvisited) in [(None, "SIDE_ROOT"), (Some(&commit_graph), "SIDE")] {
+        let mut graph = gix_revision::Graph::new(&odb, cache);
+        let unvisited_commit_id = tag_commit_id(&root, unvisited)?;
+        for (first_commit_id, other_commit_id) in [(g_commit_id, h_commit_id), (h_commit_id, g_commit_id)] {
+            assert_eq!(
+                merge_base(first_commit_id, &[other_commit_id], &mut graph)?.map(Vec::from),
+                Some(expected.clone()),
+                "both bases are returned in Git's order, including when the graph is reused"
+            );
+            assert!(
+                !graph.contains(&unvisited_commit_id),
+                "the walk stops before visiting {unvisited}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Return a graph to reuse across traversals which already holds many unrelated commits. That way, traversing the small
+/// histories of the fixture changes only a fraction of its commits as is typical for reused graphs, which then reset
+/// only these instead of all commits.
+fn graph_with_unrelated_commits<'find, 'cache>(
+    odb: &'find gix_odb::Handle,
+    cache: Option<&'cache gix_commitgraph::Graph>,
+) -> gix_revision::Graph<'find, 'cache, gix_revision::graph::Commit<merge_base::Flags>> {
+    let mut graph = gix_revision::Graph::new(odb, cache);
+    let mut commit_id = gix_testtools::object_hash().null();
+    for unrelated in 1..=1000_u16 {
+        commit_id.as_mut_slice()[..2].copy_from_slice(&unrelated.to_be_bytes());
+        graph.insert(
+            commit_id,
+            gix_revision::graph::Commit {
+                parents: Default::default(),
+                commit_time: 0,
+                generation: None,
+                corrected_commit_date: None,
+                data: merge_base::Flags::empty(),
+            },
+        );
+    }
+    graph
 }
 
 fn tag_commit_id(root: &std::path::Path, name: &str) -> TestResult<gix_hash::ObjectId> {

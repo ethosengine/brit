@@ -12,7 +12,7 @@
 /// ### About replacements
 ///
 /// Object replacements is an object database feature to substitute one object with another. We assume that this is transparently
-/// implemented by the `find` function that returns objects. Also we assume that the commitgraph as been written with replacements
+/// implemented by the `find` function that returns objects. We also assume that the commit-graph was written with replacements
 /// active to provide a consistent view.
 ///
 /// ### Odb or `find` configuration
@@ -25,17 +25,37 @@
 ///
 /// Additionally, and only if `T` is [`Commit<T>`][graph::Commit], there is *no need for an object cache* as we keep track of
 /// everything related to commit traversal in our own hashmap.
-pub struct Graph<'find, 'cache, T> {
+pub struct Graph<'find, 'commit_graph, T> {
     /// A way to resolve a commit from the object database.
     find: Box<dyn gix_object::find::Source + 'find>,
-    /// A way to speedup commit access, essentially a multi-file commit database.
-    cache: Option<&'cache gix_commitgraph::Graph>,
+    /// The on-disk commit-graph used to accelerate commit access.
+    commit_graph: Option<CommitGraph<'commit_graph>>,
     /// The set of cached commits that we have seen once, along with data associated with them.
     map: graph::IdMap<T>,
+    /// The IDs to revisit during a sparse reset. `None` means the next reset must visit every entry.
+    dirty_ids: Option<Vec<gix_hash::ObjectId>>,
     /// A buffer for writing commit data into.
     buf: gix_object::find::Buffer,
     /// Another buffer we typically use to store parents.
     parent_buf: gix_object::find::Buffer,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "avoid a separate allocation for owned commit-graphs"
+)]
+enum CommitGraph<'commit_graph> {
+    Borrowed(&'commit_graph gix_commitgraph::Graph),
+    Owned(gix_commitgraph::Graph),
+}
+
+impl CommitGraph<'_> {
+    fn as_ref(&self) -> &gix_commitgraph::Graph {
+        match self {
+            Self::Borrowed(graph) => graph,
+            Self::Owned(graph) => graph,
+        }
+    }
 }
 
 ///
@@ -48,3 +68,39 @@ pub mod graph;
 #[derive(Default)]
 pub struct PriorityQueue<K: Ord, T>(std::collections::BinaryHeap<queue::Item<K, T>>);
 mod queue;
+
+#[cfg(test)]
+mod tests {
+    use super::{Graph, graph::Commit};
+
+    #[test]
+    fn full_reset_releases_dirty_id_storage() {
+        let mut graph = Graph::new(gix_object::find::Never, None);
+        let commit_id = gix_hash::Kind::shortest().null();
+        graph.insert(
+            commit_id,
+            Commit {
+                parents: Default::default(),
+                commit_time: 0,
+                generation: None,
+                corrected_commit_date: None,
+                data: (),
+            },
+        );
+        graph.reset_commit_data(drop);
+
+        graph.dirty_ids.as_mut().expect("sparse tracking resumed").reserve(8);
+        assert!(graph.get_mut(&commit_id).is_some(), "the cached commit is present");
+        assert!(
+            graph.dirty_ids.is_none(),
+            "switching to a full reset drops the tracking allocation"
+        );
+
+        graph.reset_commit_data(drop);
+        assert_eq!(
+            graph.dirty_ids.as_ref().map(Vec::capacity),
+            Some(0),
+            "the completed full reset starts tracking again without retaining the old allocation"
+        );
+    }
+}

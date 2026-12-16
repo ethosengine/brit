@@ -129,10 +129,10 @@ fn interior_relative_file_path_without_protocol() -> gix_testtools::TestResult {
 
 #[test]
 fn url_from_relative_path_with_colon_in_name() -> gix_testtools::TestResult {
-    Ok(assert_url_roundtrip(
-        "./weird/directory/na:me",
-        url_alternate(Scheme::File, None, None, None, b"./weird/directory/na:me"),
-    )?)
+    for path in ["./weird/directory/na:me", "./user@[::1]", "[::1]"] {
+        assert_url_roundtrip(path, url_alternate(Scheme::File, None, None, None, path.as_bytes()))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -206,6 +206,28 @@ mod windows {
             "x:/path/to/git",
             url_alternate(Scheme::File, None, None, None, b"x:/path/to/git"),
         )?)
+    }
+
+    #[test]
+    fn drive_paths_with_bracketed_directory_names_stay_local() -> gix_testtools::TestResult {
+        for path in [
+            "C:/repos/team@[archive]/repo.git",
+            r"C:\repos\team@[archive]\repo.git",
+            "C:repos/team@[archive]/repo.git",
+        ] {
+            let bare = url_alternate(Scheme::File, None, None, None, path.as_bytes());
+            assert_url_roundtrip(path, bare.clone())?;
+            let file_url = assert_url(
+                &format!("file://{path}"),
+                url(Scheme::File, None, None, None, path.as_bytes()),
+            )?;
+            assert_eq!(
+                gix_url::Url::from_parts(Scheme::File, None, None, None, None, file_url.path, true)?,
+                bare,
+                "the local transport must be able to reparse the file URL's path"
+            );
+        }
+        Ok(())
     }
 
     #[test]

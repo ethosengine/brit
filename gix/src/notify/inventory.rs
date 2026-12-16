@@ -251,6 +251,10 @@ pub(super) struct Directories {
 }
 
 impl gix_dir::walk::Delegate for Directories {
+    fn should_interrupt(&self) -> bool {
+        false
+    }
+
     fn emit(&mut self, _: gix_dir::EntryRef<'_>, _: Option<gix_dir::entry::Status>) -> gix_dir::walk::Action {
         if self.error.is_some() {
             std::ops::ControlFlow::Break(())
@@ -259,18 +263,10 @@ impl gix_dir::walk::Delegate for Directories {
         }
     }
 
-    fn can_recurse(
-        &mut self,
-        entry: gix_dir::EntryRef<'_>,
-        deletion: Option<gix_dir::walk::ForDeletionMode>,
-        root_is_repo: bool,
-    ) -> bool {
+    fn can_recurse(&mut self, entry: gix_dir::EntryRef<'_>, recurse: bool) -> bool {
         if self.error.is_some() {
             return false;
         }
-        let recurse = entry
-            .status
-            .can_recurse(entry.disk_kind, entry.pathspec_match, deletion, root_is_repo);
         let repository_sentinel = !entry.rela_path.is_empty()
             && entry.disk_kind == Some(gix_dir::entry::Kind::Repository)
             && matches!(
@@ -321,7 +317,8 @@ pub(super) fn worktree_directories_reusing(
         .workdir()
         .ok_or_else(|| message("cannot enumerate a bare worktree").raise())?;
     let caps = repo
-        .filesystem_options()
+        .config
+        .fs_capabilities(None)
         .or_raise(|| message("could not read filesystem options"))?;
     let root = super::absolute_path(root, repo.current_dir(), caps.precompose_unicode)?;
     let root = root.as_path();
@@ -366,13 +363,12 @@ pub(super) fn worktree_directories_reusing(
     let result = gix_dir::walk(
         root,
         gix_dir::walk::Context {
-            should_interrupt: None,
             git_dir_realpath: &git_dir,
             current_dir: repo.current_dir(),
             index,
             ignore_case_index_lookup: lookup.as_ref(),
             pathspec: &mut pathspec,
-            pathspec_attributes: &mut |_, _, _, _| false,
+            pathspec_attributes: &mut |_, _, _, _| Ok(()),
             excludes: Some(&mut excludes.inner),
             objects: &repo.objects,
             explicit_traversal_root: Some(root),
@@ -442,7 +438,7 @@ impl Directories {
         {
             self.read_dir_calls = 0;
         }
-        let ignore_case = repo.filesystem_options()?.ignore_case;
+        let ignore_case = repo.config.fs_capabilities(None)?.ignore_case;
         let mut lookup = None;
         let mut excludes = repo.excludes(
             index,

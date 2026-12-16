@@ -24,7 +24,7 @@ pub(crate) struct StackDelegate<'a, 'find> {
     pub id_mappings: &'a Vec<PathIdMapping>,
     pub objects: &'find dyn gix_object::find::Source,
     pub case: gix_glob::pattern::Case,
-    pub reject_temrinal_symlinks: bool,
+    pub reject_terminal_symlinks: bool,
     pub statistics: &'a mut super::Statistics,
 }
 
@@ -48,15 +48,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
             }
             #[cfg(feature = "attributes")]
             State::AttributesAndIgnoreStack { ignore, attributes } => {
-                attributes.push_directory(
-                    stack.root(),
-                    stack.current(),
-                    &rela_dir,
-                    self.buf,
-                    self.id_mappings,
-                    self.objects,
-                    &mut self.statistics.attributes,
-                )?;
+                // Unlike attributes, ignore state can be rolled back completely by popping it.
                 ignore.push_directory(
                     stack.root(),
                     stack.current(),
@@ -67,6 +59,18 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     self.case,
                     &mut self.statistics.ignore,
                 )?;
+                if let Err(err) = attributes.push_directory(
+                    stack.root(),
+                    stack.current(),
+                    &rela_dir,
+                    self.buf,
+                    self.id_mappings,
+                    self.objects,
+                    &mut self.statistics.attributes,
+                ) {
+                    ignore.pop_directory();
+                    return Err(err);
+                }
             }
             State::IgnoreStack(ignore) => ignore.push_directory(
                 stack.root(),
@@ -99,7 +103,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     self.mode,
                     &mut self.statistics.delegate.num_mkdir_calls,
                     *unlink_on_collision,
-                    self.reject_temrinal_symlinks,
+                    self.reject_terminal_symlinks,
                 )?;
             }
             #[cfg(feature = "attributes")]

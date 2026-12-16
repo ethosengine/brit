@@ -1,12 +1,5 @@
 use gix_error::Result;
-use std::{
-    io::Read,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
-};
+use std::{io::Read, sync::Arc, time::Instant};
 
 use gix_error::{Class, ClassificationMarker, Message, OptionExt, ResultExt, bail, message, retryable};
 
@@ -50,7 +43,7 @@ impl Store {
     pub fn verify_integrity(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
     ) -> Result<integrity::Statistics> {
         self.verify_integrity_with_budget(progress, should_interrupt, None)
     }
@@ -58,7 +51,7 @@ impl Store {
     pub(crate) fn verify_integrity_with_budget(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
         budget: Option<&Arc<Budget>>,
     ) -> Result<integrity::Statistics> {
         let mut buf = gix_object::find::Buffer::default();
@@ -90,7 +83,7 @@ impl Store {
                     &id,
                     &mut buf,
                     &mut budget,
-                    header.is_some_and(|(size, _)| self.alloc_limit_bytes.is_some_and(|limit| size > limit as u64)),
+                    header.is_some_and(|(size, _)| self.max_decode_workspace_bytes.is_some_and(|limit| size > limit)),
                     should_interrupt,
                 )
                 .or_raise(|| {
@@ -123,7 +116,7 @@ impl Store {
         buffer: &'a mut gix_object::find::Buffer,
         budget: &mut Option<Arc<Budget>>,
         mapped: bool,
-        interrupt: &AtomicBool,
+        interrupt: &dyn Fn() -> bool,
     ) -> Result<Option<gix_object::Data<'a>>> {
         if !mapped {
             return self.try_find(id, buffer.owned());
@@ -135,7 +128,7 @@ impl Store {
         let file = std::fs::File::open(self.object_path(id)).or_error()?;
         let (kind, size, reader) = super::stream::reader(file)?;
         let mut spool = budget.as_ref().expect("budget initialized").spool().or_error()?;
-        let copied = stream::copy(&mut reader.take(size.saturating_add(1)), &mut spool, interrupt).or_error()?;
+        let copied = stream::copy_with(&mut reader.take(size.saturating_add(1)), &mut spool, interrupt).or_error()?;
         if copied != size {
             bail!(
                 gix_error::corruption("Loose object size mismatch")
@@ -150,7 +143,7 @@ impl Store {
         )))
     }
 
-    fn verify_blob(&self, id: &gix_hash::oid, interrupt: &AtomicBool) -> Result<()> {
+    fn verify_blob(&self, id: &gix_hash::oid, interrupt: &dyn Fn() -> bool) -> Result<()> {
         let file = std::fs::File::open(self.object_path(id)).or_error()?;
         let (kind, size, mut reader) = super::stream::reader(file)?;
         if kind != gix_object::Kind::Blob {
@@ -185,8 +178,8 @@ impl Store {
     }
 }
 
-fn check_interrupt(interrupt: &AtomicBool) -> Result<()> {
-    if interrupt.load(Ordering::SeqCst) {
+fn check_interrupt(interrupt: &dyn Fn() -> bool) -> Result<()> {
+    if interrupt() {
         bail!(ClassificationMarker::with_source(
             Class::Cancelled,
             std::io::Error::from(std::io::ErrorKind::Interrupted),

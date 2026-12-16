@@ -1,15 +1,16 @@
+use bstr::ByteSlice;
+use gix_error::MetadataValue;
 use gix_testtools::TestResult;
-use std::{collections::BTreeSet, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use gix_dir::{
     EntryRef, entry,
     entry::{Kind::*, PathspecMatch::*, Property::*, Status::*},
     walk,
-    walk::{
-        CollapsedEntriesEmissionMode::{All, OnStatusMismatch},
-        EmissionMode::*,
-        ForDeletionMode,
-    },
+    walk::{EmissionMode::*, ForDeletionMode, IgnoredForDeletion},
 };
 use gix_ignore::Kind::*;
 use pretty_assertions::assert_eq;
@@ -17,7 +18,8 @@ use pretty_assertions::assert_eq;
 use crate::walk_utils::{
     EntryExt, Options, collect, collect_filtered, collect_filtered_with_cwd, entry, entry_dirstat, entry_nokind,
     entry_nomatch, entryps, entryps_dirstat, fixture, fixture_in, options, options_emit_all, try_collect,
-    try_collect_filtered_opts, try_collect_filtered_opts_collect, try_collect_filtered_opts_collect_with_root,
+    try_collect_filtered, try_collect_filtered_opts, try_collect_filtered_opts_collect,
+    try_collect_filtered_opts_collect_with_root,
 };
 
 #[test]
@@ -151,17 +153,23 @@ fn conflict_children_with_different_casing_stay_tracked_like_git() -> TestResult
 fn invalid_directory_names_return_errors_for_entries_and_traversal_roots() -> TestResult {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 
-    let root = gix_testtools::tempfile::tempdir()?;
-    let invalid_directory = root.path().join(OsString::from_wide(&[0xd800]));
-    std::fs::create_dir(&invalid_directory)?;
-    for explicit_root in [None, Some(invalid_directory.as_path())] {
+    let name = OsString::from_wide(&[0xd800]);
+    let (root, ()) = gix_testtools::rust_fixture_read_only("walk-native-traversal-root", 2, |state| {
+        if let gix_testtools::FixtureState::Uninitialized(path) = state {
+            std::fs::create_dir_all(path.join(&name).join("child"))?;
+        }
+        Ok(())
+    })?;
+    let invalid_directory = root.join(name);
+    let requested_root = invalid_directory.join("child");
+    for explicit_root in [None, Some(requested_root.as_path())] {
         let err = try_collect_filtered_opts_collect_with_root(
-            root.path(),
+            &root,
             None,
             explicit_root,
             |keep, mut ctx| {
                 ctx.excludes = None;
-                walk(root.path(), ctx, options(), keep)
+                walk(&root, ctx, options(), keep)
             },
             None::<&str>,
             Default::default(),
@@ -175,6 +183,17 @@ fn invalid_directory_names_return_errors_for_entries_and_traversal_roots() -> Te
             err.downcast_any_ref::<std::str::Utf8Error>().is_some(),
             "the encoding failure remains available to the caller"
         );
+        if explicit_root.is_some() {
+            assert!(
+                err.to_string().starts_with("Could not encode traversal root component"),
+                "the diagnostic distinguishes an invalid starting path from a discovered entry: {err:#}"
+            );
+            assert_eq!(
+                err.metadata().find_map(|values| values.get("path")),
+                Some(&gix_error::MetadataValue::Path(invalid_directory.clone())),
+                "the metadata preserves the native path through the offending component, not its child"
+            );
+        }
     }
     Ok(())
 }
@@ -196,7 +215,7 @@ fn root_is_fifo() {
         )
     })
     .unwrap_err();
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(root).to_string_lossy(), "<root>")]), "roots simply need to be directories to work", @"Worktree root at \"<root>/\" is not a directory");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(root).to_string_lossy(), "<root>")]), "roots simply need to be directories to work", @"Worktree root at \"<root>\" is not a directory");
     assert!(err.is_validation(), "roots simply need to be directories to work");
 }
 
@@ -350,14 +369,13 @@ fn symlink_to_dir_can_be_excluded() -> TestResult {
 
 #[test]
 fn root_may_not_lead_through_symlinks() -> TestResult {
-    let mut error_snapshots = Vec::new();
-    for (name, intermediate) in [
-        ("immediate-breakout-symlink", ""),
-        ("breakout-symlink", "hide"),
-        ("breakout-symlink", "hide/../hide"),
+    for (name, intermediate, normalized_intermediate) in [
+        ("immediate-breakout-symlink", "", ""),
+        ("breakout-symlink", "hide", "hide"),
+        ("breakout-symlink", "hide/../hide", "hide"),
     ] {
         let root = fixture_in("many-symlinks", name);
-        let troot = root.join(intermediate).join("breakout");
+        let troot = root.join(intermediate).join("breakout").join("child");
         let err = try_collect_filtered_opts_collect_with_root(
             &root,
             None,
@@ -366,20 +384,164 @@ fn root_may_not_lead_through_symlinks() -> TestResult {
             None::<&str>,
             Default::default(),
         )
-        .unwrap_err();
-        error_snapshots.push(gix_testtools::redact_debug_snapshot(
-            &(err),
-            &[(&(root).to_string_lossy(), "<root>")],
-        ));
-        assert!(err.is_validation(), "symlinks in the traversal root are invalid");
+        .expect_err("symlinks in the traversal root are invalid");
+        assert!(
+            err.is_validation(),
+            "symlinks in the traversal root are invalid: {err:#}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("path")),
+            Some(&MetadataValue::Path(
+                root.join(normalized_intermediate).join("breakout")
+            )),
+            "the metadata names the normalized symlink component, not the requested descendant"
+        );
     }
-    insta::assert_debug_snapshot!(error_snapshots, "root may not lead through symlinks", @"
-    [
-        A symlink was found at component 0 of traversal root '<root>/breakout' as seen from worktree root '<root>',
-        A symlink was found at component 1 of traversal root '<root>/hide/breakout' as seen from worktree root '<root>',
-        A symlink was found at component 1 of traversal root '<root>/hide/../hide/breakout' as seen from worktree root '<root>',
-    ]
-    ");
+    Ok(())
+}
+
+#[test]
+fn traversal_root_setup_errors_preserve_the_native_path() -> TestResult {
+    let root = fixture("empty");
+    let outside = root.join("../outside");
+    let missing = root.join("missing");
+    for (requested, failed, is_validation) in [
+        (outside.clone(), outside, true),
+        (missing.join("child"), missing, false),
+    ] {
+        let err = try_collect_filtered_opts_collect_with_root(
+            &root,
+            None,
+            Some(&requested),
+            |keep, ctx| walk(&root, ctx, options(), keep),
+            None::<&str>,
+            Default::default(),
+        )
+        .expect_err("an escaping or nonexistent traversal root cannot be walked");
+        assert_eq!(
+            err.is_validation(),
+            is_validation,
+            "only the escaping path fails validation: {err:#}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("path")),
+            Some(&MetadataValue::Path(failed)),
+            "the metadata names the rejected root or the component whose metadata could not be read"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn deletion_preflight_errors_preserve_the_native_path() -> TestResult {
+    let root = fixture("empty");
+    let invalid = fixture("just-a-file").join("child");
+    for (worktree, git_dir, cwd, operation) in [
+        (invalid.as_path(), root.as_path(), root.as_path(), "worktree"),
+        (&root, &invalid, &root, "Git directory"),
+        (&root, &root, &invalid, "current directory"),
+    ] {
+        let err = try_collect(&root, None, |keep, ctx| {
+            walk(
+                worktree,
+                walk::Context {
+                    git_dir_realpath: git_dir,
+                    current_dir: cwd,
+                    index: ctx.index,
+                    ignore_case_index_lookup: None,
+                    pathspec: ctx.pathspec,
+                    pathspec_attributes: &mut |_, _, _, _| unreachable!("preflight does not read attributes"),
+                    excludes: None,
+                    objects: ctx.objects,
+                    explicit_traversal_root: None,
+                },
+                walk::Options {
+                    for_deletion: Some(ForDeletionMode::default()),
+                    ..options()
+                },
+                keep,
+            )
+        })
+        .expect_err("deletion cannot proceed when canonicalizing the path fails with ENOTDIR");
+        assert_eq!(
+            err.downcast_any_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotADirectory),
+            "resolving the {operation} retains the OS error: {err:#}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("path")),
+            Some(&MetadataValue::from(invalid.as_path())),
+            "resolving the {operation} reports the path passed to canonicalize"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn walks_honor_the_selected_junction_mode_even_for_deletion() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("windows_junction_walk.sh")?.join("worktree");
+    let junction = root.join("junction");
+    let nested = junction.join("nested");
+    let baseline = std::fs::read_to_string(root.join(".git/status.baseline"))?;
+    let expected: Vec<_> = baseline.lines().collect();
+    assert_eq!(
+        expected,
+        ["?? junction/nested/file"],
+        "Git reports the untracked file under the worktree's junction path"
+    );
+
+    let collect = |traversal_root, pathspec: Option<&str>, opts| {
+        try_collect_filtered_opts_collect_with_root(
+            &root,
+            None,
+            traversal_root,
+            |keep, ctx| walk(&root, ctx, opts, keep),
+            pathspec,
+            Default::default(),
+        )
+    };
+    let nested_pathspec = Some("junction/nested/");
+    for for_deletion in [None, Some(ForDeletionMode::default())] {
+        let opts = walk::Options {
+            for_deletion,
+            ..options()
+        };
+        assert_eq!(
+            collect(None, None, opts)?.1,
+            [entry("junction", Untracked, Symlink)],
+            "junctions are leaves by default (for_deletion={for_deletion:?})"
+        );
+        for (traversal_root, pathspec) in [(Some(junction.as_path()), None), (None, nested_pathspec)] {
+            let err =
+                collect(traversal_root, pathspec, opts).expect_err("strict walks reject traversal through a junction");
+            assert!(err.is_validation(), "the traversal root fails validation: {err:?}");
+        }
+
+        let follow = walk::Options {
+            junctions: gix_fs::symlink::Junctions::Allow,
+            ..opts
+        };
+        for (traversal_root, pathspec, expected_root) in [
+            (None, None, root.as_path()),
+            (Some(junction.as_path()), None, junction.as_path()),
+            (None, nested_pathspec, nested.as_path()),
+        ] {
+            let ((_, actual_root), entries) = collect(traversal_root, pathspec, follow)?;
+            assert_eq!(actual_root, expected_root, "the walk starts at the selected root");
+            let mut actual = Vec::new();
+            for (entry, _) in entries {
+                assert_eq!(entry.status, Untracked, "the junction child is untracked");
+                assert_eq!(entry.disk_kind, Some(File), "the junction child is a regular file");
+                actual.push(format!("?? {}", entry.rela_path));
+            }
+            assert_eq!(
+                actual, expected,
+                "the walk preserves Git's worktree-relative path (root={expected_root:?}, for_deletion={for_deletion:?})"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -411,6 +573,37 @@ fn root_may_be_a_symlink_if_it_is_the_worktree() -> TestResult {
             entry("src2", Ignored(Expendable), Symlink), /* marked as src2/ in .gitignore */
         ],
         "it traversed the directory normally - without this capability, symlinked repos can't be traversed"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn deletion_uses_the_observed_type_of_a_cached_directory() -> TestResult {
+    let root = fixture_in("many-symlinks", "cached-directory-symlink");
+    let ((out, _root), entries) = try_collect_filtered(
+        &root,
+        Some(&root),
+        |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    for_deletion: Some(ForDeletionMode::default()),
+                    ..options()
+                },
+                keep,
+            )
+        },
+        ["cached"],
+    )?;
+    assert_eq!(out.read_dir_calls, 1, "cleanup only visits the worktree root");
+    assert_eq!(
+        entries,
+        [entry("cached", Untracked, Symlink)
+            .with_index_kind(Directory)
+            .with_match(Verbatim)],
+        "cleanup classifies the symlink as a leaf even with an up-to-date index entry below it"
     );
     Ok(())
 }
@@ -484,17 +677,32 @@ fn submodule_replaced_with_symlink_without_assume_unchanged_stays_tracked() -> T
 
 #[test]
 fn should_interrupt_works_even_in_empty_directories() {
+    struct Interrupt(AtomicBool);
+
+    impl walk::Delegate for Interrupt {
+        fn should_interrupt(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn can_recurse(&mut self, _: EntryRef<'_>, default: bool) -> bool {
+            default
+        }
+
+        fn emit(&mut self, _: EntryRef<'_>, _: Option<entry::Status>) -> walk::Action {
+            panic!("a cancelled walk must not emit entries")
+        }
+    }
+
     let root = fixture("empty");
-    let should_interrupt = AtomicBool::new(true);
-    let err = try_collect_filtered_opts_collect(
+    let err = try_collect_filtered_opts(
         &root,
         None,
-        |keep, ctx| walk(&root, ctx, gix_dir::walk::Options { ..options() }, keep),
+        None,
+        None,
+        |delegate, ctx| walk(&root, ctx, options(), delegate),
         None::<&str>,
-        Options {
-            should_interrupt: Some(&should_interrupt),
-            ..Default::default()
-        },
+        &mut Interrupt(AtomicBool::new(true)),
+        Options::default(),
     )
     .expect_err("the interrupt flag stops walking even an empty directory");
     insta::assert_debug_snapshot!(err, "should interrupt works even in empty directories", @"Interrupted");
@@ -503,6 +711,132 @@ fn should_interrupt_works_even_in_empty_directories() {
         !err.is_retryable() && !err.can_retry(),
         "cancellation stops rather than retries"
     );
+}
+
+#[test]
+fn delegate_can_interrupt_a_walk_before_or_during_emission() {
+    struct Interrupt {
+        recurse: bool,
+        interrupted: std::cell::Cell<bool>,
+    }
+
+    impl walk::Delegate for Interrupt {
+        fn should_interrupt(&self) -> bool {
+            self.interrupted.replace(true)
+        }
+
+        fn can_recurse(&mut self, _: EntryRef<'_>, _: bool) -> bool {
+            self.recurse
+        }
+
+        fn emit(&mut self, _: EntryRef<'_>, _: Option<entry::Status>) -> walk::Action {
+            panic!("a cancelled walk must stop before emitting an entry")
+        }
+    }
+
+    let root = fixture("submodule");
+    for recurse in [true, false] {
+        let err = try_collect_filtered_opts(
+            &root,
+            None,
+            None,
+            None,
+            |delegate, ctx| walk(&root, ctx, options(), delegate),
+            None::<&str>,
+            &mut Interrupt {
+                recurse,
+                interrupted: (!recurse).into(),
+            },
+            Options::default(),
+        )
+        .expect_err("the delegate can cancel before an entry is emitted, even without recursion");
+        assert!(
+            err.is_cancelled(),
+            "the delegate requested cancellation (recurse={recurse})"
+        );
+    }
+
+    struct InterruptAfterFirst(usize);
+
+    impl walk::Delegate for InterruptAfterFirst {
+        fn should_interrupt(&self) -> bool {
+            self.0 != 0
+        }
+
+        fn can_recurse(&mut self, _: EntryRef<'_>, default: bool) -> bool {
+            default
+        }
+
+        fn emit(&mut self, _: EntryRef<'_>, _: Option<entry::Status>) -> walk::Action {
+            self.0 += 1;
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    let root = fixture("only-untracked");
+    for emit_untracked in [Matching, CollapseDirectory] {
+        let mut delegate = InterruptAfterFirst(0);
+        let result = try_collect_filtered_opts(
+            &root,
+            None,
+            None,
+            None,
+            |delegate, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_untracked,
+                        ..options()
+                    },
+                    delegate,
+                )
+            },
+            ["a", "b"],
+            &mut delegate,
+            Options::default(),
+        );
+        assert_eq!(
+            delegate.0, 1,
+            "the delegate interrupts after the first entry ({emit_untracked:?})"
+        );
+        let err = result.expect_err("interruption during emission cancels the walk");
+        assert!(err.is_cancelled(), "the delegate requested cancellation");
+    }
+
+    struct InterruptOnTrackedDirectory(bool);
+
+    impl walk::Delegate for InterruptOnTrackedDirectory {
+        fn should_interrupt(&self) -> bool {
+            self.0
+        }
+
+        fn can_recurse(&mut self, entry: EntryRef<'_>, _: bool) -> bool {
+            if entry.rela_path.as_ref() == "a/b" {
+                assert_eq!(entry.status, Tracked, "the last child is filtered as tracked");
+                self.0 = true;
+            }
+            !self.0
+        }
+
+        fn emit(&mut self, _: EntryRef<'_>, _: Option<entry::Status>) -> walk::Action {
+            panic!("the tracked child is filtered")
+        }
+    }
+
+    let root = fixture("uninitialized-submodules-with-files");
+    let err = try_collect_filtered_opts(
+        &root,
+        None,
+        Some(&root.join("a")),
+        None,
+        |delegate, ctx| walk(&root, ctx, options(), delegate),
+        None::<&str>,
+        &mut InterruptOnTrackedDirectory(false),
+        Options::default(),
+    )
+    .expect_err("cancellation is reported even when the last child is filtered");
+    assert!(err.is_cancelled(), "the delegate requested cancellation");
 }
 
 #[test]
@@ -656,6 +990,615 @@ fn complex_empty() -> TestResult {
 }
 
 #[test]
+fn ignored_entries_dont_make_a_collapsed_directory_of_empty_ones_untracked() -> TestResult {
+    let root = fixture("ignored-and-empty");
+    let (_, entries) = collect(&root, None, |keep, ctx| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_empty_directories: false,
+                emit_untracked: CollapseDirectory,
+                ..options()
+            },
+            keep,
+        )
+    });
+    assert_eq!(
+        entries,
+        &[entry("with-file", Untracked, Directory)],
+        "directories holding only ignored entries and empty directories have no untracked file, \
+         and are skipped like a tree of only empty directories"
+    );
+
+    let (_, entries) = collect(&root, None, |keep, ctx| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_empty_directories: true,
+                emit_untracked: CollapseDirectory,
+                ..options()
+            },
+            keep,
+        )
+    });
+    assert_eq!(
+        entries,
+        &[
+            entry("dir-and-empty", Untracked, Directory).with_property(EmptyDirectory),
+            entry("file-and-empty", Untracked, Directory).with_property(EmptyDirectory),
+            entry("nested", Untracked, Directory).with_property(EmptyDirectory),
+            entry("with-file", Untracked, Directory),
+        ],
+        "they collapse as empty directories, and the one with an untracked file as before"
+    );
+
+    let pathspec_root = fixture("ignored-and-empty-pathspec");
+    for (root, mode, baseline, pathspec, emit_collapsed) in [
+        (&root, None, "no", None, false),
+        (&root, Some(Matching), "matching", None, false),
+        (&root, Some(Matching), "matching", None, true),
+        (&root, Some(CollapseDirectory), "traditional", None, false),
+        (
+            &pathspec_root,
+            Some(CollapseDirectory),
+            "traditional-d",
+            Some("d"),
+            false,
+        ),
+        (&pathspec_root, Some(CollapseDirectory), "traditional", None, false),
+        (
+            &pathspec_root,
+            Some(CollapseDirectory),
+            "traditional-exclude-file",
+            Some(":(exclude)with-content/cache/leaf/file"),
+            false,
+        ),
+    ] {
+        let (_, mut entries) = try_collect_filtered(
+            root,
+            None,
+            |keep, ctx| {
+                walk(
+                    root,
+                    ctx,
+                    walk::Options {
+                        emit_ignored: mode,
+                        emit_untracked: CollapseDirectory,
+                        emit_collapsed,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            pathspec,
+        )?;
+        if emit_collapsed {
+            // Status skips entries already represented by a visible directory summary.
+            entries.retain(|(_, dir_status)| dir_status.is_none());
+        }
+        let git_status = std::fs::read_to_string(root.join(format!(".git/baseline-status-{baseline}")))?;
+        let mut expected: Vec<_> = git_status.lines().collect();
+        expected.sort_unstable();
+        assert_eq!(
+            untracked_and_ignored_status_lines(&entries),
+            expected,
+            "paths match Git status baseline {baseline} (pathspec: {pathspec:?}, emit_collapsed: {emit_collapsed:?})"
+        );
+    }
+
+    for (emit_untracked, skip_ignored_directory_checks, expected) in [
+        (
+            CollapseDirectory,
+            true,
+            &["!! cache/", "!! d/", "!! only-ignored/", "!! with-content/"][..],
+        ),
+        (Matching, false, &["!! with-content/"][..]),
+        (
+            Matching,
+            true,
+            &[
+                "!! cache/",
+                "!! d/cache/",
+                "!! d/nested/cache/",
+                "!! only-ignored/",
+                "!! with-content/",
+            ][..],
+        ),
+    ] {
+        let ((out, _), entries) = try_collect(&pathspec_root, None, |keep, ctx| {
+            walk(
+                &pathspec_root,
+                ctx,
+                walk::Options {
+                    emit_ignored: Some(CollapseDirectory),
+                    emit_untracked,
+                    skip_ignored_directory_checks,
+                    ..options()
+                },
+                keep,
+            )
+        })?;
+        if skip_ignored_directory_checks {
+            assert_eq!(out.read_dir_calls, 7, "skip mode opens only unignored directories");
+        }
+        assert_eq!(
+            untracked_and_ignored_status_lines(&entries),
+            expected,
+            "collapsed ignored output (untracked: {emit_untracked:?}, skip checks: {skip_ignored_directory_checks})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ignored_nested_repository_counts_as_content_for_collapse() -> TestResult {
+    let root = fixture("ignored-repository-and-empty");
+    let run_walk = |keep: &mut dyn walk::Delegate, ctx: walk::Context<'_>| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_ignored: Some(CollapseDirectory),
+                emit_untracked: CollapseDirectory,
+                emit_collapsed: true,
+                ..options()
+            },
+            keep,
+        )
+    };
+    let (_, entries) = try_collect_filtered(&root, None, run_walk, Some("d"))?;
+
+    let (standalone, collapsed): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(_, status)| status.is_none());
+    let git_status = std::fs::read_to_string(root.join(".git/baseline-status-traditional"))?;
+    assert_eq!(
+        untracked_and_ignored_status_lines(&standalone),
+        git_status.lines().collect::<Vec<_>>(),
+        "the ignored repository makes its parent appear in collapsed status, as in Git"
+    );
+    assert_eq!(
+        collapsed,
+        [entryps_dirstat(
+            "d/cache",
+            Ignored(Expendable),
+            Repository,
+            Prefix,
+            Ignored(Expendable)
+        )],
+        "the repository is a single collapsed entry carrying its ignored parent's status"
+    );
+
+    let (_, mut entries) = try_collect_filtered(&root, None, run_walk, Some(":(exclude)opaque/cache/repo/.git"))?;
+    entries.retain(|(_, status)| status.is_none());
+    let git_status = std::fs::read_to_string(root.join(".git/baseline-status-traditional-exclude-metadata"))?;
+    assert_eq!(
+        untracked_and_ignored_status_lines(&entries),
+        git_status.lines().collect::<Vec<_>>(),
+        "excluding repository metadata leaves the repository eligible to prove the ignored subtree has content"
+    );
+    Ok(())
+}
+
+#[test]
+fn tracked_directory_with_missing_file_keeps_ignored_children_visible() -> TestResult {
+    let root = fixture("tracked-with-ignored-and-empty");
+    let baseline = std::fs::read_to_string(root.join(".git/baseline-status-traditional"))?;
+    let expected: Vec<_> = baseline
+        .lines()
+        .filter(|line| line.starts_with("!! ") || line.starts_with("?? "))
+        .collect();
+
+    for emit_collapsed in [false, true] {
+        let (_, entries) = try_collect_filtered_opts_collect(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_ignored: Some(CollapseDirectory),
+                        emit_untracked: CollapseDirectory,
+                        emit_collapsed,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            None::<&str>,
+            Options {
+                fresh_index: false,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            untracked_and_ignored_status_lines(&entries),
+            expected,
+            "the ignored file is reported directly as in Git (emit_collapsed: {emit_collapsed:?})"
+        );
+    }
+    Ok(())
+}
+
+fn untracked_and_ignored_status_lines(entries: &[(gix_dir::Entry, Option<entry::Status>)]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(entries.len());
+    for (entry, dir_status) in entries {
+        assert_eq!(
+            *dir_status, None,
+            "status displays entries outside a collapsed directory"
+        );
+        let status = match entry.status {
+            Ignored(_) => "!!",
+            Untracked => "??",
+            status => unreachable!("unexpected status {status:?}"),
+        };
+        let slash = if entry.disk_kind == Some(Directory) { "/" } else { "" };
+        lines.push(format!("{status} {}{slash}", entry.rela_path));
+    }
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn deletion_never_offers_a_directory_skipped_by_the_delegate() -> TestResult {
+    struct SkipSubtree {
+        directory: &'static str,
+        emitted: Vec<gix_testtools::bstr::BString>,
+    }
+
+    impl walk::Delegate for SkipSubtree {
+        fn should_interrupt(&self) -> bool {
+            false
+        }
+
+        fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
+            default && entry.rela_path.as_ref() != self.directory
+        }
+
+        fn emit(&mut self, entry: EntryRef<'_>, _: Option<entry::Status>) -> walk::Action {
+            self.emitted.push(entry.rela_path.into_owned());
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    let root = gix_testtools::scripted_fixture_read_only("collapse-pathspec.sh")?;
+    let nested = root.join("part/nested");
+    let part_patterns = &["part/", ":(exclude)part/nested/deeper.txt"];
+    let symlinked_root = fixture_in("many-symlinks", "worktree-root-is-symlink");
+    let src = symlinked_root.join("src");
+    for (root, start, directory, patterns, expected) in [
+        (
+            &root,
+            Some(root.as_path()),
+            "part/nested",
+            &part_patterns[..],
+            &["part/keep.txt"][..],
+        ),
+        (&root, Some(nested.as_path()), "part/nested", part_patterns, &[][..]),
+        (&root, None, "tree", &["tree/nested/"], &[][..]),
+        (&symlinked_root, Some(src.as_path()), "", &["src/"], &[][..]),
+        (&symlinked_root, Some(symlinked_root.as_path()), "", &["src/"], &[][..]),
+        (
+            &symlinked_root,
+            Some(src.as_path()),
+            "elsewhere",
+            &["src/"],
+            &["src"][..],
+        ),
+    ] {
+        let mut delegate = SkipSubtree {
+            directory,
+            emitted: Vec::new(),
+        };
+        try_collect_filtered_opts(
+            root,
+            None,
+            start,
+            None,
+            |delegate, ctx| {
+                walk(
+                    root,
+                    ctx,
+                    walk::Options {
+                        emit_untracked: CollapseDirectory,
+                        for_deletion: Some(ForDeletionMode::default()),
+                        ..options()
+                    },
+                    delegate,
+                )
+            },
+            patterns.iter().copied(),
+            &mut delegate,
+            Options::default(),
+        )?;
+        assert_eq!(
+            delegate.emitted,
+            expected
+                .iter()
+                .map(|path| gix_testtools::bstr::BString::from(*path))
+                .collect::<Vec<_>>(),
+            "cleanup honors the veto of {directory:?} from {start:?} with {patterns:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn collapse_respects_pathspec_directory_selection() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("collapse-pathspec.sh")?;
+    for (case, specs) in [
+        ("exclude-tracked-name", &["tracked/candidate", ":(exclude,glob)*/"][..]),
+        (
+            "exclude-tracked-subtree",
+            &["tracked/candidate", ":(exclude)tracked/"][..],
+        ),
+        ("hidden-empty-subtree", &[":(glob)open/*"][..]),
+        ("exact-first", &["part/keep.txt", "part/"][..]),
+        ("directory-first", &["part/", "part/keep.txt"][..]),
+        ("bare-exact-first", &["part/keep.txt", "part"][..]),
+        ("bare-directory-first", &["part", "part/keep.txt"][..]),
+        ("bare-with-glob", &["part/*.txt", "part"][..]),
+        ("directory-only", &["*/"][..]),
+        ("glob-directory-only", &[":(glob)part/*/"][..]),
+        ("directory-glob-flat", &[":(glob)singl[e]/"][..]),
+        ("directory-glob-unmatched-subtree", &[":(glob)build-o*/"][..]),
+        ("directory-glob-unmatched-empty", &[":(glob)empt[y]/"][..]),
+        ("directory-glob-union", &[":(glob)part/*", ":(glob)part*/"][..]),
+        ("directory-glob-nested-union", &[":(glob)part/*/", ":(glob)part*/"][..]),
+        (
+            "directory-glob-covered-content",
+            &[":(glob)part*/", ":(glob)part/nested/*.txt"][..],
+        ),
+        ("directory-glob-blocked", &["build*/"][..]),
+        ("directory-glob-file", &["build*/", "build-blocked/output"][..]),
+        ("exclude-leading", &["part/nested/deeper.txt", ":(exclude,glob)*/"][..]),
+        (
+            "exclude-inherited",
+            &[":(glob)part/*/", ":(exclude)part/nested/deeper.txt"][..],
+        ),
+        ("exclude-directories", &[":(exclude,glob)*/"][..]),
+        ("selected-ancestor", &[":(glob)part/*", ":(glob)part/nested/*.txt"][..]),
+        ("extension", &["*.log"][..]),
+        ("directory", &["tree/"][..]),
+        ("recursive", &[":(glob)tree/**"][..]),
+        ("exclude-empty", &["tree/empty/", ":(exclude)tree/empty"][..]),
+        ("nonrecursive", &[":(glob)part*", ":(glob)part/keep*"][..]),
+        ("exclude-name", &[":(exclude,glob)*"][..]),
+        ("exclude-directory-only", &[":(exclude,glob)single/*/"][..]),
+        ("immediate", &[":(glob)part/*"][..]),
+    ] {
+        for (command, prefix, for_deletion) in [
+            ("status", "??", None),
+            ("clean", "Would remove", Some(ForDeletionMode::default())),
+        ] {
+            let (_, entries) = try_collect_filtered(
+                &root,
+                None,
+                |keep, ctx| {
+                    walk(
+                        &root,
+                        ctx,
+                        walk::Options {
+                            emit_untracked: CollapseDirectory,
+                            emit_empty_directories: for_deletion.is_some(),
+                            for_deletion,
+                            ..options()
+                        },
+                        keep,
+                    )
+                },
+                specs.iter().copied(),
+            )?;
+            let actual: Vec<_> = untracked_and_ignored_status_lines(&entries)
+                .into_iter()
+                .map(|line| line.replacen("??", prefix, 1))
+                .collect();
+            if let Some(expected) = match (command, case) {
+                ("status", "bare-exact-first" | "bare-directory-first" | "bare-with-glob") => Some(&["?? part/"][..]),
+                ("clean", "bare-exact-first" | "bare-directory-first" | "bare-with-glob") => {
+                    Some(&["Would remove part/"][..])
+                }
+                ("clean", "immediate") => Some(&["Would remove part/keep.txt"][..]),
+                ("clean", "hidden-empty-subtree") => Some(&["Would remove open/root.txt"][..]),
+                ("clean", "exclude-inherited") => Some(&[][..]),
+                ("clean", "directory-glob-union") => Some(&["Would remove part/keep.txt"][..]),
+                _ => None,
+            } {
+                assert_eq!(actual, expected, "{command} honors the full scope of {specs:?}");
+            } else {
+                let baseline = std::fs::read_to_string(root.join(format!(".git/{command}-{case}")))?;
+                let mut expected: Vec<_> = baseline.lines().collect();
+                expected.sort_unstable();
+                assert_eq!(
+                    actual, expected,
+                    "directory selection matches Git {command} for {specs:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn emitting_pruned_entries_does_not_change_directory_summaries() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("collapse-pathspec.sh")?;
+    for emit_pruned in [false, true] {
+        let (_, entries) = try_collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_untracked: CollapseDirectory,
+                        emit_pruned,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            ["part", ":(exclude)part/keep.txt"],
+        )?;
+        let selected: Vec<_> = entries
+            .into_iter()
+            .filter(|(entry, _)| !entry.status.is_pruned() && entry.pathspec_match.is_some_and(|m| m != Excluded))
+            .collect();
+        assert_eq!(
+            untracked_and_ignored_status_lines(&selected),
+            ["?? part/"],
+            "diagnostic entries leave the status summary intact (emit_pruned={emit_pruned})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deletion_summaries_preserve_ignored_children() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("collapse-deletion.sh")?;
+    for (ignored_for_deletion, patterns, expected) in [
+        (
+            IgnoredForDeletion::None,
+            &["build/"][..],
+            std::fs::read_to_string(root.join(".git/clean"))?,
+        ),
+        (
+            IgnoredForDeletion::Expendable,
+            &["build/"][..],
+            std::fs::read_to_string(root.join(".git/clean-ignored"))?,
+        ),
+        (
+            IgnoredForDeletion::Expendable,
+            &[":(exclude)build/sub/cache/keep", ":(exclude)hidden/keep"][..],
+            "Would remove build/output
+Would remove build/sub/cache/remove
+Would remove build/sub/keep
+"
+            .to_owned(),
+        ),
+    ] {
+        let (_, mut entries) = try_collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_untracked: CollapseDirectory,
+                        emit_ignored: Some(CollapseDirectory),
+                        emit_empty_directories: true,
+                        for_deletion: Some(ForDeletionMode::default()),
+                        ignored_for_deletion,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            patterns.iter().copied(),
+        )?;
+        entries.retain(|(entry, _)| {
+            entry.disk_kind != Some(Repository)
+                && (entry.status == Untracked
+                    || (entry.status == Ignored(Expendable) && ignored_for_deletion == IgnoredForDeletion::Expendable))
+        });
+        let mut actual: Vec<_> = untracked_and_ignored_status_lines(&entries)
+            .into_iter()
+            .map(|line| format!("Would remove {}", &line[3..]))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            expected.lines().collect::<Vec<_>>(),
+            "cleanup preserves protected paths for {patterns:?} (ignored_for_deletion={ignored_for_deletion:?})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deletion_protects_explicit_paths_from_collapsed_and_opaque_candidates() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("collapse-deletion.sh")?;
+    for (pattern, protected, expected) in [
+        ("build/", "BUILD/OUTPUT", &["build/sub"][..]),
+        ("hidden/", "HIDDEN/KEEP", &[][..]),
+    ] {
+        let paths = BTreeSet::from([protected.into()]);
+        let (_, entries) = try_collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        ignore_case: true,
+                        emit_untracked: CollapseDirectory,
+                        emit_ignored: Some(CollapseDirectory),
+                        for_deletion: Some(ForDeletionMode::OpaqueIgnoredDirectories),
+                        ignored_for_deletion: IgnoredForDeletion::All,
+                        protected_paths: Some(&paths),
+                        ..options_emit_all()
+                    },
+                    keep,
+                )
+            },
+            [pattern],
+        )?;
+        let candidates: Vec<_> = entries
+            .iter()
+            .filter(|(entry, _)| {
+                matches!(entry.status, Untracked | Ignored(_)) && entry.pathspec_match.is_some_and(|m| m != Excluded)
+            })
+            .map(|(entry, _)| entry.rela_path.as_bstr())
+            .collect();
+        assert_eq!(
+            candidates, expected,
+            "protected paths and opaque ancestors survive {pattern}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deletion_precomposes_protected_paths_component_by_component() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("precompose-deletion.sh")?;
+    let paths = BTreeSet::from(["📹/café/índex".into()]);
+    let (_, entries) = try_collect_filtered(
+        &root,
+        None,
+        |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    precompose_unicode: true,
+                    emit_ignored: Some(CollapseDirectory),
+                    for_deletion: Some(ForDeletionMode::OpaqueIgnoredDirectories),
+                    ignored_for_deletion: IgnoredForDeletion::All,
+                    protected_paths: Some(&paths),
+                    ..options_emit_all()
+                },
+                keep,
+            )
+        },
+        ["📹/"],
+    )?;
+    let candidates: Vec<_> = entries
+        .iter()
+        .filter(|(entry, _)| matches!(entry.status, Untracked | Ignored(_)))
+        .map(|(entry, _)| entry.rela_path.as_bstr())
+        .collect();
+    assert_eq!(
+        candidates,
+        ["📹/café/remove"],
+        "only the unprotected sibling is offered for deletion"
+    );
+    Ok(())
+}
+
+#[test]
 fn ignored_with_prefix_pathspec_collapses_just_like_untracked() -> TestResult {
     let root = fixture("untracked-and-ignored-for-collapse");
     let ((out, _root), entries) = collect_filtered(
@@ -701,6 +1644,7 @@ fn ignored_with_prefix_pathspec_collapses_just_like_untracked() -> TestResult {
                 ctx,
                 walk::Options {
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     emit_untracked: CollapseDirectory,
                     emit_ignored: Some(CollapseDirectory),
                     ..options()
@@ -732,40 +1676,43 @@ fn ignored_with_prefix_pathspec_collapses_just_like_untracked() -> TestResult {
 }
 
 #[test]
-fn ignored_collapse_of_empty_directories_is_not_classified_as_empty_directory() -> TestResult {
+fn ignored_collapse_respects_empty_directory_emission() -> TestResult {
     let root = fixture("ignored-with-only-empty-dirs");
-    let ((out, _root), entries) = collect_filtered(
-        &root,
-        None,
-        |keep, ctx| {
-            walk(
-                &root,
-                ctx,
-                walk::Options {
-                    emit_ignored: Some(CollapseDirectory),
-                    emit_empty_directories: false,
-                    ..options()
-                },
-                keep,
-            )
-        },
-        ["target"],
-    );
-
-    assert_eq!(
-        out,
-        walk::Outcome {
-            read_dir_calls: 5,
-            read_dir_errors: 0,
-            returned_entries: entries.len(),
-            seen_entries: 6,
-        }
-    );
-    assert_eq!(
-        entries,
-        [entryps("target", Ignored(Expendable), Directory, Prefix)],
-        "collapsed ignored directories must remain observable even when they contain only empty directories"
-    );
+    for (emit_empty_directories, expected) in [
+        (false, vec![]),
+        (true, vec![entryps("target", Ignored(Expendable), Directory, Prefix)]),
+    ] {
+        let ((out, _), entries) = try_collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_ignored: Some(CollapseDirectory),
+                        emit_empty_directories,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            ["target"],
+        )?;
+        assert_eq!(
+            out,
+            walk::Outcome {
+                read_dir_calls: 5,
+                read_dir_errors: 0,
+                returned_entries: entries.len(),
+                seen_entries: 6,
+            }
+        );
+        assert_eq!(
+            entries, expected,
+            "collapsed ignored trees honor emit_empty_directories={emit_empty_directories}"
+        );
+    }
     Ok(())
 }
 
@@ -782,6 +1729,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
                 ctx,
                 walk::Options {
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     emit_ignored: Some(CollapseDirectory),
                     ..options()
                 },
@@ -817,6 +1765,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
                 ctx,
                 walk::Options {
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     emit_ignored: Some(CollapseDirectory),
                     ..options()
                 },
@@ -852,6 +1801,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
                 ctx,
                 walk::Options {
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     emit_ignored: Some(CollapseDirectory),
                     emit_pruned: false,
                     ..options()
@@ -868,7 +1818,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
             read_dir_calls: 8,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 26
+            seen_entries: 24
         }
     );
     assert_eq!(
@@ -933,6 +1883,7 @@ fn ignored_with_cwd_handling() -> TestResult {
                 ctx,
                 walk::Options {
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     emit_ignored: Some(CollapseDirectory),
                     emit_empty_directories: true,
                     ..options()
@@ -1444,7 +2395,7 @@ fn only_untracked_explicit_pathspec_selection() -> TestResult {
 }
 
 #[test]
-fn expendable_and_precious() {
+fn expendable_and_precious() -> TestResult {
     let root = fixture("expendable-and-precious");
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| walk(&root, ctx, options_emit_all(), keep));
     assert_eq!(
@@ -1496,11 +2447,12 @@ fn expendable_and_precious() {
     assert_eq!(
         out,
         walk::Outcome {
-            read_dir_calls: 6,
+            read_dir_calls: 6 + 2,
             read_dir_errors: 0,
             returned_entries: entries.len(),
             seen_entries: 18 + 2,
-        }
+        },
+        "collapsed ignored output also checks the skipped all-expendable and all-precious directories"
     );
 
     assert_eq!(
@@ -1557,6 +2509,30 @@ fn expendable_and_precious() {
         ],
         "even with collapsing, once there is a tracked file in the directory, we show the untracked file directly"
     );
+
+    let root = fixture("expendable-and-precious-with-empty");
+    let (_, entries) = try_collect(&root, None, |keep, ctx| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_ignored: Some(CollapseDirectory),
+                emit_untracked: CollapseDirectory,
+                ..options()
+            },
+            keep,
+        )
+    })?;
+    assert_eq!(
+        entries,
+        [
+            entry("a/b/file.o", Ignored(Expendable), File),
+            entry("a/b/file.precious", Ignored(Precious), File),
+            entry("a/other.o", Ignored(Expendable), File),
+        ],
+        "both ignore kinds in b prevent a from collapsing into an expendable directory"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1656,6 +2632,7 @@ fn untracked_and_ignored_pathspec_guidance() -> TestResult {
                     walk::Options {
                         emit_ignored: Some(CollapseDirectory),
                         for_deletion,
+                        ignored_for_deletion: IgnoredForDeletion::Expendable,
                         ..options()
                     },
                     keep,
@@ -1753,6 +2730,7 @@ fn untracked_and_ignored_for_deletion_positive_wildcard_spec() -> TestResult {
                     emit_untracked: CollapseDirectory,
                     emit_pruned: true,
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -1766,7 +2744,7 @@ fn untracked_and_ignored_for_deletion_positive_wildcard_spec() -> TestResult {
             read_dir_calls: 8,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 27,
+            seen_entries: 25,
         },
     );
     assert_eq!(
@@ -1785,7 +2763,9 @@ fn untracked_and_ignored_for_deletion_positive_wildcard_spec() -> TestResult {
             entryps("d/d/generated", Ignored(Expendable), Directory, WildcardMatch),
             entryps("d/generated", Ignored(Expendable), Directory, WildcardMatch),
             entryps("generated", Ignored(Expendable), Directory, WildcardMatch),
-            entry_nomatch("objs", Ignored(Expendable), Directory),
+            entry_nomatch("objs/a.o", Ignored(Expendable), File),
+            entry_nomatch("objs/b.o", Ignored(Expendable), File),
+            entry_nomatch("objs/sub/other.o", Ignored(Expendable), File),
         ],
         "'generated' folders are included, and collapsing is done where possible"
     );
@@ -1807,6 +2787,7 @@ fn untracked_and_ignored_for_deletion_nonmatching_wildcard_spec() -> TestResult 
                     emit_untracked: CollapseDirectory,
                     emit_pruned: true,
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -1820,7 +2801,7 @@ fn untracked_and_ignored_for_deletion_nonmatching_wildcard_spec() -> TestResult 
             read_dir_calls: 8,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 28,
+            seen_entries: 22,
         },
     );
     assert_eq!(
@@ -1833,13 +2814,18 @@ fn untracked_and_ignored_for_deletion_nonmatching_wildcard_spec() -> TestResult 
             entry_nomatch("c.o", Ignored(Expendable), File),
             entry_nomatch("d/a.o", Ignored(Expendable), File),
             entry_nomatch("d/b.o", Ignored(Expendable), File),
-            entry_nomatch("d/d", Ignored(Expendable), Directory),
             entry_nomatch("d/d/a", Pruned, File),
-            entry_nomatch("d/generated", Ignored(Expendable), Directory),
-            entry_nomatch("generated", Ignored(Expendable), Directory),
-            entry_nomatch("objs", Ignored(Expendable), Directory),
+            entry_nomatch("d/d/a.o", Ignored(Expendable), File),
+            entry_nomatch("d/d/b.o", Ignored(Expendable), File),
+            entry_nomatch("d/d/generated/b", Ignored(Expendable), File),
+            entry_nomatch("d/generated/b", Ignored(Expendable), File),
+            entry_nomatch("generated/a", Ignored(Expendable), File),
+            entry_nomatch("generated/a.o", Ignored(Expendable), File),
+            entry_nomatch("objs/a.o", Ignored(Expendable), File),
+            entry_nomatch("objs/b.o", Ignored(Expendable), File),
+            entry_nomatch("objs/sub/other.o", Ignored(Expendable), File),
         ],
-        "'generated' folders are included, and collapsing is done where possible"
+        "an unmatched pathspec leaves the individual pruned paths visible"
     );
     Ok(())
 }
@@ -1932,13 +2918,10 @@ fn nested_ignored_dirs_for_deletion_nonmatching_wildcard_spec() -> TestResult {
         [
             entry_nokind(".git", Pruned).with_property(DotGit),
             entry_nomatch(".gitignore", Pruned, File),
-            entry_nomatch("bare/HEAD", Pruned, File),
-            entry_nomatch("bare/info/exclude", Pruned, File),
-            entry_nomatch("bare/objects", Untracked, Directory),
-            entry_nomatch("bare/refs", Untracked, Directory),
+            entry_nomatch("bare", Pruned, Repository),
             entry_nomatch("dir", Ignored(Expendable), Directory),
         ],
-        "it's possible to observe pruned entries like before"
+        "pruned entries are visible while ignored directories outside the deletion scope stay opaque"
     );
     Ok(())
 }
@@ -1985,7 +2968,7 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
          the next time we run."
     );
 
-    let ((out, _root), entries) = collect_filtered(
+    let (_, entries) = collect_filtered(
         &root,
         None,
         |keep, ctx| {
@@ -1997,6 +2980,7 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
                     emit_untracked: CollapseDirectory,
                     emit_pruned: true,
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -2005,39 +2989,13 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
         Some("*ignored*"),
     );
     assert_eq!(
-        out,
-        walk::Outcome {
-            read_dir_calls: 9,
-            read_dir_errors: 0,
-            returned_entries: entries.len(),
-            seen_entries: 19,
-        },
-    );
-
-    assert_eq!(
         entries,
         [
             entry_nokind(".git", Pruned).with_property(DotGit).no_match(),
-            entry_nokind("ignored/d/.git", Ignored(Expendable) ).with_property(DotGit).with_match(WildcardMatch),
-            entryps("ignored/d/.gitignore", Ignored(Expendable), File, WildcardMatch),
-            entryps("ignored/d/a.o", Ignored(Expendable), File, WildcardMatch),
-            entryps(
-                "ignored/d/all-expendable",
-                Ignored(Expendable),
-                Directory,
-                WildcardMatch
-            ),
-            entryps("ignored/d/all-precious", Ignored(Precious), Directory, WildcardMatch),
-            entryps("ignored/d/mixed", Ignored(Expendable), Directory, WildcardMatch),
-            entryps("ignored/d/precious", Ignored(Expendable), File, WildcardMatch),
-            entryps("other", Ignored(Expendable), Directory, WildcardMatch),
+            entryps("ignored/d", Pruned, Repository, WildcardMatch),
+            entryps("other/ignored", Ignored(Expendable), Directory, WildcardMatch),
         ],
-        "with pathspec, we match what's inside and expect to have all the lowest-level paths that have 'ignored' in them.\
-         It seems strange that 'precious' isn't precious, while 'all-precious' is. However, the ignore-search is special
-         as it goes backward through directories (using directory-declarations), and aborts if it matched. Thus it finds
-         that '$/all-precious/' matched, but in the other cases it matches 'ignored/'.
-        'other' gets folded and inherits, just like before.
-        Also, look how the ignore-state overrides the prune-default for DotGit kinds, to have more finegrained classification."
+        "precious descendants protect the repository even when the wildcard selects it for ignored cleanup"
     );
 
     let ((out, _root), entries) = collect_filtered(
@@ -2051,7 +3009,7 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     emit_pruned: true,
-                    for_deletion: None,
+                    recurse_repositories: true,
                     ..options()
                 },
                 keep,
@@ -2065,7 +3023,7 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
             read_dir_calls: 9,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 19,
+            seen_entries: 17,
         },
     );
 
@@ -2085,11 +3043,12 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
                 WildcardMatch
             ),
             entryps("ignored/d/all-precious", Ignored(Precious), Directory, WildcardMatch),
-            entryps("ignored/d/mixed", Ignored(Expendable), Directory, WildcardMatch),
-            entryps("ignored/d/precious", Ignored(Expendable), File, WildcardMatch),
-            entryps("other", Ignored(Expendable), Directory, WildcardMatch),
+            entryps("ignored/d/mixed/b.o", Ignored(Expendable), File, WildcardMatch),
+            entryps("ignored/d/mixed/precious", Ignored(Precious), File, WildcardMatch),
+            entryps("ignored/d/precious", Ignored(Precious), File, WildcardMatch),
+            entryps("other/ignored", Ignored(Expendable), Directory, WildcardMatch),
         ],
-        "The same as above, but without delete mode, we don't upgrade the status of ignored dot-git entries"
+        "reporting preserves more specific precious rules below an ignored directory"
     );
     Ok(())
 }
@@ -2203,6 +3162,14 @@ fn untracked_and_ignored() -> TestResult {
         [entry(".gitignore", Untracked, File), entry("d/d", Untracked, Directory)],
         "aggregation kicks in here"
     );
+    let baseline = std::fs::read_to_string(root.join(".git/baseline-status-no"))?;
+    let mut expected: Vec<_> = baseline.lines().collect();
+    expected.sort_unstable();
+    assert_eq!(
+        untracked_and_ignored_status_lines(&entries),
+        expected,
+        "collapsed untracked paths match git status when ignored entries are hidden"
+    );
 
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
         walk(
@@ -2218,12 +3185,12 @@ fn untracked_and_ignored() -> TestResult {
     assert_eq!(
         out,
         walk::Outcome {
-            read_dir_calls: 5,
+            read_dir_calls: 5 + 3,
             read_dir_errors: 0,
             returned_entries: entries.len(),
             seen_entries: 21 + 2,
         },
-        "some untracked ones are hidden by default, folded directories"
+        "collapsed ignored output checks skipped directories even when untracked files are matched individually"
     );
     assert_eq!(
         entries,
@@ -2252,7 +3219,7 @@ fn untracked_and_ignored() -> TestResult {
             walk::Options {
                 emit_ignored: Some(CollapseDirectory),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(OnStatusMismatch),
+                emit_collapsed: true,
                 ..options()
             },
             keep,
@@ -2261,12 +3228,12 @@ fn untracked_and_ignored() -> TestResult {
     assert_eq!(
         out,
         walk::Outcome {
-            read_dir_calls: 5,
+            read_dir_calls: 5 + 3,
             read_dir_errors: 0,
             returned_entries: entries.len(),
             seen_entries: 21 + 3,
         },
-        "some untracked ones are hidden by default, and folded directories"
+        "each skipped generated directory gets a content check before collapse"
     );
     assert_eq!(
         entries,
@@ -2278,17 +3245,19 @@ fn untracked_and_ignored() -> TestResult {
             entry("d/a.o", Ignored(Expendable), File),
             entry("d/b.o", Ignored(Expendable), File),
             entry("d/d", Untracked, Directory),
+            entry_dirstat("d/d/a", Untracked, File, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Always, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Always, Untracked),
             entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Always, Untracked),
             entry("d/generated", Ignored(Expendable), Directory),
             entry("generated", Ignored(Expendable), Directory),
             entry("objs", Ignored(Expendable), Directory),
+            entry_dirstat("objs/a.o", Ignored(Expendable), File, Ignored(Expendable)),
+            entry_dirstat("objs/b.o", Ignored(Expendable), File, Ignored(Expendable)),
+            entry_dirstat("objs/sub", Ignored(Expendable), Directory, Ignored(Expendable)),
+            entry_dirstat("objs/sub/other.o", Ignored(Expendable), File, Ignored(Expendable)),
         ],
-        "ignored ones are aggregated, and we get the same effect as with `git status --ignored` - collapsing of untracked happens\
-        and we still list the ignored files that were inside.\
-        Also note the entries that would be dropped in case of `git clean` are marked with `entry_dirstat`, which would display what's\
-        done differently."
+        "both kinds of directories collapse, and emitted children identify the status of their directory summary"
     );
     Ok(())
 }
@@ -2344,7 +3313,7 @@ fn untracked_and_ignored_collapse_handling_mixed() -> TestResult {
                         emit_ignored: Some(CollapseDirectory),
                         emit_untracked: CollapseDirectory,
                         for_deletion: None,
-                        emit_collapsed: Some(OnStatusMismatch),
+                        emit_collapsed: true,
                         ..options()
                     },
                     keep,
@@ -2367,6 +3336,7 @@ fn untracked_and_ignored_collapse_handling_mixed() -> TestResult {
             entries,
             [
                 entryps("d/d", Untracked, Directory, pathspec_match),
+                entryps_dirstat("d/d/a", Untracked, File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/a.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/b.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat(
@@ -2376,8 +3346,15 @@ fn untracked_and_ignored_collapse_handling_mixed() -> TestResult {
                     pathspec_match,
                     Untracked
                 ),
+                entryps_dirstat(
+                    "d/d/generated/b",
+                    Ignored(Expendable),
+                    File,
+                    pathspec_match,
+                    Ignored(Expendable)
+                ),
             ],
-            "with wildcard matches, it's OK to collapse though"
+            "{spec}: a directory-wide match allows collapse while retaining each child's parent status"
         );
     }
     Ok(())
@@ -2397,7 +3374,7 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: None,
-                    emit_collapsed: Some(OnStatusMismatch),
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -2420,9 +3397,17 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
         entries,
         [
             entryps("d/d", Untracked, Directory, Prefix),
+            entryps_dirstat("d/d/a", Untracked, File, Prefix, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Prefix, Untracked),
+            entryps_dirstat(
+                "d/d/generated/b",
+                Ignored(Expendable),
+                File,
+                Prefix,
+                Ignored(Expendable)
+            ),
         ],
         "as it's not the top-level anymore (which is 'd', not 'd/d'), we will collapse"
     );
@@ -2439,7 +3424,7 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
                         emit_ignored: Some(CollapseDirectory),
                         emit_untracked: CollapseDirectory,
                         for_deletion: None,
-                        emit_collapsed: Some(OnStatusMismatch),
+                        emit_collapsed: true,
                         ..options()
                     },
                     keep,
@@ -2461,6 +3446,7 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
             entries,
             [
                 entryps("d/d", Untracked, Directory, pathspec_match),
+                entryps_dirstat("d/d/a", Untracked, File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/a.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/b.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat(
@@ -2470,8 +3456,15 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
                     pathspec_match,
                     Untracked
                 ),
+                entryps_dirstat(
+                    "d/d/generated/b",
+                    Ignored(Expendable),
+                    File,
+                    pathspec_match,
+                    Ignored(Expendable)
+                ),
             ],
-            "{spec}: with wildcard matches, it's OK to collapse though"
+            "{spec}: a directory-wide match allows collapse while retaining each child's parent status"
         );
     }
     // TODO: try for deletion, and prefix combinations
@@ -2492,6 +3485,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -2505,7 +3499,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
             read_dir_calls: 8,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 26
+            seen_entries: 22
         },
     );
     assert_eq!(
@@ -2519,12 +3513,11 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
             entryps("d/d/a.o", Ignored(Expendable), File, WildcardMatch),
             entryps("d/d/b.o", Ignored(Expendable), File, WildcardMatch),
             entryps("generated/a.o", Ignored(Expendable), File, WildcardMatch),
-            entryps("objs", Ignored(Expendable), Directory, WildcardMatch),
+            entryps("objs/a.o", Ignored(Expendable), File, WildcardMatch),
+            entryps("objs/b.o", Ignored(Expendable), File, WildcardMatch),
+            entryps("objs/sub/other.o", Ignored(Expendable), File, WildcardMatch),
         ],
-        "when using wildcards like these, we actually want to see only the suffixed items even if they all match, like Git does. \
-        However, we have no way to differentiate `*` from `*.o`, in which case Git decides to delete the directory instead of its \
-        contents, so it's not perfect there either. \
-        Thus we stick to the rule: if everything in the directory is going to be deleted, we delete the whole directory."
+        "a file wildcard leaves directories open even when all their contents match"
     );
 
     let ((out, _root), entries) = collect_filtered(
@@ -2538,7 +3531,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
-                    emit_collapsed: Some(OnStatusMismatch),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -2565,20 +3558,11 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
             entryps("d/a.o", Ignored(Expendable), File, WildcardMatch),
             entryps("d/b.o", Ignored(Expendable), File, WildcardMatch),
             entryps("d/d", Untracked, Directory, WildcardMatch),
-            entryps_dirstat("d/d/a.o", Ignored(Expendable), File, WildcardMatch, Untracked),
-            entryps_dirstat("d/d/b.o", Ignored(Expendable), File, WildcardMatch, Untracked),
-            entryps_dirstat(
-                "d/d/generated",
-                Ignored(Expendable),
-                Directory,
-                WildcardMatch,
-                Untracked
-            ),
             entryps("d/generated", Ignored(Expendable), Directory, WildcardMatch),
             entryps("generated", Ignored(Expendable), Directory, WildcardMatch),
             entryps("objs", Ignored(Expendable), Directory, WildcardMatch),
         ],
-        "In this case, Git is doing exactly the same"
+        "an unrestricted wildcard lets fully selected directories collapse for deletion"
     );
     Ok(())
 }
@@ -2597,6 +3581,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_prefix_wildcards() 
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -2650,7 +3635,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
     assert_eq!(
         entries,
         [entry(".gitignore", Untracked, File), entry("d/d/a", Untracked, File)],
-        "without ignored files, we only see untracked ones, without a chance to collapse. This actually is something Git fails to do."
+        "ordinary cleanup keeps ignored paths outside untracked candidates"
     );
 
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
@@ -2661,7 +3646,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                 emit_ignored: Some(CollapseDirectory),
                 emit_untracked: CollapseDirectory,
                 for_deletion: Some(Default::default()),
-                emit_collapsed: Some(OnStatusMismatch),
+                ignored_for_deletion: IgnoredForDeletion::Expendable,
                 ..options()
             },
             keep,
@@ -2670,10 +3655,10 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
     assert_eq!(
         out,
         walk::Outcome {
-            read_dir_calls: 5,
+            read_dir_calls: 8,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 24,
+            seen_entries: 28,
         },
     );
 
@@ -2687,14 +3672,11 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
             entry("d/a.o", Ignored(Expendable), File),
             entry("d/b.o", Ignored(Expendable), File),
             entry("d/d", Untracked, Directory),
-            entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Always, Untracked),
-            entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Always, Untracked),
-            entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Always, Untracked),
             entry("d/generated", Ignored(Expendable), Directory),
             entry("generated", Ignored(Expendable), Directory),
             entry("objs", Ignored(Expendable), Directory),
         ],
-        "with ignored files, we can collapse untracked and ignored like before"
+        "inspecting ignored directories for deletion still allows the same summaries"
     );
 
     let ((out, _root), entries) = collect_filtered(
@@ -2708,7 +3690,8 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
-                    emit_collapsed: Some(OnStatusMismatch),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -2730,6 +3713,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
         entries,
         [
             entryps("d/d", Untracked, Directory, WildcardMatch),
+            entryps_dirstat("d/d/a", Untracked, File, WildcardMatch, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, WildcardMatch, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, WildcardMatch, Untracked),
             entryps_dirstat(
@@ -2739,9 +3723,15 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                 WildcardMatch,
                 Untracked
             ),
+            entryps_dirstat(
+                "d/d/generated/b",
+                Ignored(Expendable),
+                File,
+                WildcardMatch,
+                Ignored(Expendable)
+            ),
         ],
-        "everything is filtered down to the pathspec, otherwise it's like before. Not how all-matching  'generated' collapses, \
-        but also how 'd/d' collapses as our current working directory the worktree"
+        "the wildcard matches the whole subtree, so both `d/d` and `d/d/generated` collapse"
     );
 
     let real_root = gix_path::realpath(&root)?;
@@ -2757,7 +3747,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
-                    emit_collapsed: Some(OnStatusMismatch),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -2798,6 +3788,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_untracked: CollapseDirectory,
                     emit_tracked: true,
                     for_deletion: Some(Default::default()),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
                     ..options()
                 },
                 keep,
@@ -2811,7 +3802,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
             read_dir_calls: 2,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 5,
+            seen_entries: 4,
         },
     );
 
@@ -2835,7 +3826,8 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
-                    emit_collapsed: Some(OnStatusMismatch),
+                    ignored_for_deletion: IgnoredForDeletion::Expendable,
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -2857,9 +3849,17 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
         entries,
         [
             entryps("d/d", Untracked, Directory, Prefix),
+            entryps_dirstat("d/d/a", Untracked, File, Prefix, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Prefix, Untracked),
+            entryps_dirstat(
+                "d/d/generated/b",
+                Ignored(Expendable),
+                File,
+                Prefix,
+                Ignored(Expendable)
+            ),
         ],
         "Now the whole folder is matched and can collapse, as no CWD is set - the prefix-based root isn't special anymore \
         as it is not easily predictable, and has its own rules."
@@ -2886,7 +3886,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
     assert_eq!(
         out,
         walk::Outcome {
-            read_dir_calls: 2,
+            read_dir_calls: 1,
             read_dir_errors: 0,
             returned_entries: entries.len(),
             seen_entries: 4,
@@ -2896,7 +3896,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
     assert_eq!(
         entries,
         [entryps("d/d/a", Untracked, File, Prefix)],
-        "a prefix match works similarly"
+        "a prefix match still leaves unselected ignored directories opaque"
     );
     Ok(())
 }
@@ -2938,7 +3938,7 @@ fn precious_are_not_expendable() {
             walk::Options {
                 emit_ignored: Some(CollapseDirectory),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(OnStatusMismatch),
+                emit_collapsed: true,
                 ..options()
             },
             keep,
@@ -2962,6 +3962,7 @@ fn precious_are_not_expendable() {
             entry("d/b.o", Ignored(Expendable), File),
             entry("d/d", Untracked, Directory),
             entryps_dirstat("d/d/a.precious", Ignored(Precious), File, Always, Untracked),
+            entry_dirstat("d/d/new", Untracked, File, Untracked),
         ],
         "by default precious files are treated no differently than expendable files, which is fine\
             unless you want to delete `d/d`. Then we shouldn't ever see `d/d` and have to deal with \
@@ -2978,7 +3979,7 @@ fn precious_are_not_expendable() {
                 walk::Options {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
-                    emit_collapsed: Some(OnStatusMismatch),
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -3005,6 +4006,7 @@ fn precious_are_not_expendable() {
             entryps("d/b.o", Ignored(Expendable), File, Prefix),
             entryps("d/d", Untracked, Directory, Prefix),
             entryps_dirstat("d/d/a.precious", Ignored(Precious), File, Prefix, Untracked),
+            entryps_dirstat("d/d/new", Untracked, File, Prefix, Untracked),
         ],
         "should yield the same entries - note how collapsed directories inherit the pathspec"
     );
@@ -3019,7 +4021,7 @@ fn precious_are_not_expendable() {
                     walk::Options {
                         emit_ignored: Some(CollapseDirectory),
                         emit_untracked: CollapseDirectory,
-                        emit_collapsed: Some(OnStatusMismatch),
+                        emit_collapsed: true,
                         ..options()
                     },
                     keep,
@@ -3045,6 +4047,7 @@ fn precious_are_not_expendable() {
                 entryps("d/b.o", Ignored(Expendable), File, expected_match),
                 entryps("d/d", Untracked, Directory, expected_match),
                 entryps_dirstat("d/d/a.precious", Ignored(Precious), File, expected_match, Untracked),
+                entryps_dirstat("d/d/new", Untracked, File, expected_match, Untracked),
             ],
             "'{equivalent_pathspec}' should yield the same entries - note how collapsed directories inherit the pathspec"
         );
@@ -3387,9 +4390,9 @@ fn root_enters_directory_with_dot_git_in_reconfigured_worktree_tracked() -> Test
         "everything is tracked, so it won't try to detect git repositories anyway"
     );
 
-    let troot = root.join("dir-with-dot-git").join("inside");
-    let ((out, _root), entries) = try_collect_filtered_opts_collect(
+    let ((out, _root), entries) = try_collect_filtered_opts_collect_with_root(
         &root,
+        None,
         Some(&troot),
         |keep, ctx| {
             walk(
@@ -3607,6 +4610,38 @@ fn root_that_is_untracked_file_is_returned() -> TestResult {
         [entry("dir/file", Untracked, File)],
         "an untracked file as root just returns that file (even though no iteration is possible)"
     );
+
+    #[derive(Default)]
+    struct CancelOnEmit(bool);
+
+    impl walk::Delegate for CancelOnEmit {
+        fn should_interrupt(&self) -> bool {
+            self.0
+        }
+
+        fn can_recurse(&mut self, _: EntryRef<'_>, default: bool) -> bool {
+            default
+        }
+
+        fn emit(&mut self, entry: EntryRef<'_>, _: Option<entry::Status>) -> walk::Action {
+            assert_eq!(entry.rela_path.as_ref(), "dir/file", "the walk emits its file root");
+            self.0 = true;
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    let err = try_collect_filtered_opts(
+        &root,
+        None,
+        Some(&troot),
+        None,
+        |delegate, ctx| walk(&root, ctx, options(), delegate),
+        None::<&str>,
+        &mut CancelOnEmit::default(),
+        Default::default(),
+    )
+    .expect_err("the walk reports cancellation requested while emitting its file root");
+    assert!(err.is_cancelled(), "the delegate requested cancellation");
     Ok(())
 }
 
@@ -3614,7 +4649,7 @@ fn root_that_is_untracked_file_is_returned() -> TestResult {
 fn top_level_root_that_is_a_file() {
     let root = fixture("just-a-file");
     let err = try_collect(&root, None, |keep, ctx| walk(&root, ctx, options(), keep)).unwrap_err();
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(root).to_string_lossy(), "<root>")]), "top level root that is a file", @"Worktree root at \"<root>/\" is not a directory");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(root).to_string_lossy(), "<root>")]), "top level root that is a file", @"Worktree root at \"<root>\" is not a directory");
     assert!(err.is_validation());
 }
 
@@ -3769,6 +4804,14 @@ fn cancel_with_collection_does_not_fail() -> TestResult {
     }
 
     impl gix_dir::walk::Delegate for CancelDelegate {
+        fn should_interrupt(&self) -> bool {
+            false
+        }
+
+        fn can_recurse(&mut self, _: EntryRef<'_>, default: bool) -> bool {
+            default
+        }
+
         fn emit(&mut self, _entry: EntryRef<'_>, _collapsed_directory_status: Option<entry::Status>) -> walk::Action {
             if self.emits_left_until_cancel == 0 {
                 std::ops::ControlFlow::Break(())
@@ -4005,7 +5048,11 @@ fn root_that_is_ignored_is_listed_for_files_and_directories() -> TestResult {
     let root = fixture("ignored-dir");
     for walk_root in ["dir", "dir/file"] {
         let troot = root.join(walk_root);
-        for emission in [Matching, CollapseDirectory] {
+        for (emit_ignored, emit_untracked, read_dir_calls) in [
+            (Matching, Matching, 0),
+            (CollapseDirectory, Matching, 1),
+            (CollapseDirectory, CollapseDirectory, 1),
+        ] {
             let ((out, actual_root), entries) = try_collect_filtered_opts_collect_with_root(
                 &root,
                 None,
@@ -4015,7 +5062,8 @@ fn root_that_is_ignored_is_listed_for_files_and_directories() -> TestResult {
                         &root,
                         ctx,
                         walk::Options {
-                            emit_ignored: Some(emission),
+                            emit_ignored: Some(emit_ignored),
+                            emit_untracked,
                             ..options()
                         },
                         keep,
@@ -4028,7 +5076,7 @@ fn root_that_is_ignored_is_listed_for_files_and_directories() -> TestResult {
             assert_eq!(
                 out,
                 walk::Outcome {
-                    read_dir_calls: 0,
+                    read_dir_calls,
                     read_dir_errors: 0,
                     returned_entries: entries.len(),
                     seen_entries: 1,
@@ -4038,7 +5086,7 @@ fn root_that_is_ignored_is_listed_for_files_and_directories() -> TestResult {
             assert_eq!(
                 entries,
                 [entry("dir", Ignored(Expendable), Directory)],
-                "excluded directories or files that walkdir are listed without further recursion"
+                "the ignored ancestor is listed as a single entry"
             );
         }
     }
@@ -4067,11 +5115,10 @@ fn nested_bare_repos_in_ignored_directories() -> TestResult {
         entries,
         [
             entry(".gitignore", Untracked, File),
-            entry("bare", Untracked, Directory),
+            entry("bare", Untracked, Repository),
             entry("dir", Ignored(Expendable), Directory),
         ],
-        "by default, only the directory is listed and recursion is stopped there, as it matches the ignore directives. \
-        Note the nested bare repository isn't seen, while the bare repository is just collapsed, and not detected as repository"
+        "default deletion finds untracked bare repositories and leaves ignored directories opaque"
     );
 
     let (_out, entries) = collect(&root, None, |keep, ctx| {
@@ -4092,10 +5139,10 @@ fn nested_bare_repos_in_ignored_directories() -> TestResult {
         entries,
         [
             entry(".gitignore", Untracked, File),
-            entry("bare", Untracked, Directory),
+            entry("bare", Untracked, Repository),
             entry("dir", Ignored(Expendable), Directory),
         ],
-        "When looking for non-bare repositories, we won't find bare ones, they just disappear as ignored collapsed directories"
+        "a non-bare scan of ignored directories still recognizes bare repositories in untracked directories"
     );
 
     let (_out, entries) = collect(&root, None, |keep, ctx| {
@@ -4116,11 +5163,78 @@ fn nested_bare_repos_in_ignored_directories() -> TestResult {
         entries,
         [
             entry(".gitignore", Untracked, File),
-            entry("bare", Untracked, Directory),
+            entry("bare", Untracked, Repository),
             entry("dir/file", Ignored(Expendable), File),
             entry("dir/subdir/nested-bare", Ignored(Expendable), Repository),
         ],
-        "Only in this mode we are able to find them, but it's expensive"
+        "an explicit scan also finds bare repositories inside ignored directories without a deletion request"
+    );
+    Ok(())
+}
+
+#[test]
+fn opaque_ignored_directories_only_skip_inspection_when_fully_selected() -> TestResult {
+    let root = fixture("ignored-bare-repository");
+    let cache = root.join("cache");
+    let opaque = walk::Options {
+        emit_ignored: Some(CollapseDirectory),
+        for_deletion: Some(ForDeletionMode::OpaqueIgnoredDirectories),
+        ignored_for_deletion: IgnoredForDeletion::All,
+        ..options()
+    };
+    let collect = |options, patterns: &[&str]| {
+        try_collect_filtered_opts_collect_with_root(
+            &root,
+            None,
+            Some(&cache),
+            |keep, ctx| walk(&root, ctx, options, keep),
+            patterns.iter().copied(),
+            Options::default(),
+        )
+    };
+    let ((out, _), entries) = collect(opaque, &["cache/"])?;
+    assert_eq!(out.read_dir_calls, 0, "an opaque candidate needs no directory reads");
+    assert_eq!(
+        entries,
+        [entryps("cache", Ignored(Expendable), Directory, Prefix)],
+        "a fully selected ignored directory is emitted without detecting its repository kind"
+    );
+
+    for (reason, options) in [
+        (
+            "individual entry emission",
+            walk::Options {
+                emit_ignored: Some(Matching),
+                ..opaque
+            },
+        ),
+        (
+            "collapsed entry diagnostics",
+            walk::Options {
+                emit_collapsed: true,
+                ..opaque
+            },
+        ),
+        (
+            "an ignored directory outside the deletion scope",
+            walk::Options {
+                ignored_for_deletion: IgnoredForDeletion::None,
+                ..opaque
+            },
+        ),
+    ] {
+        let (_, entries) = collect(options, &["cache/"])?;
+        assert_eq!(
+            entries,
+            [entryps("cache", Ignored(Expendable), Repository, Prefix)],
+            "{reason} still detects a bare repository that matches the pathspec"
+        );
+    }
+
+    let (_, entries) = collect(opaque, &["cache/", ":(exclude)cache/keep"])?;
+    assert!(
+        entries.is_empty(),
+        "an excluded descendant protects its enclosing repository: {entries:?}"
     );
     Ok(())
 }
@@ -4433,7 +5547,7 @@ fn untracked_and_ignored_collapse_mix() {
             walk::Options {
                 emit_ignored: Some(Matching),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(OnStatusMismatch),
+                emit_collapsed: false,
                 ..options_emit_all()
             },
             keep,
@@ -4455,10 +5569,9 @@ fn untracked_and_ignored_collapse_mix() {
             entry("ignored", Ignored(Expendable), Directory),
             entry("ignored-inside/d.o", Ignored(Expendable), File),
             entry("mixed", Untracked, Directory),
-            entry_dirstat("mixed/c.o", Ignored(Expendable), File, Untracked),
             entry("untracked", Untracked, Directory),
         ],
-        "untracked collapses separately from ignored, but note that matching directories are still emitted, i.e. ignored/"
+        "with collapsed entry emission disabled, only the summaries and standalone entries are emitted"
     );
 
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
@@ -4468,7 +5581,7 @@ fn untracked_and_ignored_collapse_mix() {
             walk::Options {
                 emit_ignored: Some(Matching),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(All),
+                emit_collapsed: true,
                 ..options_emit_all()
             },
             keep,
@@ -4495,7 +5608,7 @@ fn untracked_and_ignored_collapse_mix() {
             entry("untracked", Untracked, Directory),
             entry_dirstat("untracked/a", Untracked, File, Untracked),
         ],
-        "we can also emit all collapsed entries"
+        "with collapsed entry emission enabled, children carry their parent's status even when their own status matches it"
     );
 }
 
@@ -5105,37 +6218,42 @@ fn in_repo_worktree() -> TestResult {
         "without passing worktree information, they count as untracked repositories, making them vulnerable"
     );
 
-    let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
-        walk(
-            &root,
-            ctx,
-            walk::Options {
-                worktree_relative_worktree_dirs: Some(&BTreeSet::from(["worktree".into(), "dir/worktree".into()])),
-                ..options_emit_all()
-            },
-            keep,
-        )
-    });
-    assert_eq!(
-        out,
-        walk::Outcome {
-            read_dir_calls: 2,
-            read_dir_errors: 0,
-            returned_entries: entries.len(),
-            seen_entries: 4,
-        }
-    );
-    assert_eq!(
-        entries,
-        &[
-            entry_nokind(".git", Pruned).with_property(DotGit).with_match(Always),
-            entry("dir/file", Tracked, File),
-            entry("dir/worktree", Tracked, Repository).no_index_kind(),
-            entry("worktree", Tracked, Repository).no_index_kind(),
-        ],
-        "But when worktree information is passed, it is identified as tracked to look similarly to a submodule.\
-         What gives it away is that the index-kind is None, which is unusual for a tracked file."
-    );
+    for (ignore_case, registered) in [
+        (false, ["worktree", "dir/worktree"]),
+        (true, ["WORKTREE", "DIR/WORKTREE"]),
+    ] {
+        let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    ignore_case,
+                    worktree_relative_worktree_dirs: Some(&BTreeSet::from(registered.map(Into::into))),
+                    ..options_emit_all()
+                },
+                keep,
+            )
+        });
+        assert_eq!(
+            out,
+            walk::Outcome {
+                read_dir_calls: 2,
+                read_dir_errors: 0,
+                returned_entries: entries.len(),
+                seen_entries: 4,
+            }
+        );
+        assert_eq!(
+            entries,
+            &[
+                entry_nokind(".git", Pruned).with_property(DotGit).with_match(Always),
+                entry("dir/file", Tracked, File),
+                entry("dir/worktree", Tracked, Repository).no_index_kind(),
+                entry("worktree", Tracked, Repository).no_index_kind(),
+            ],
+            "registered checkouts are tracked with ignore_case={ignore_case}"
+        );
+    }
     Ok(())
 }
 
@@ -5196,10 +6314,20 @@ fn in_repo_hidden_worktree() -> TestResult {
     );
 
     for ignored_emission_mode in [Matching, CollapseDirectory] {
-        for deletion_mode in [
-            ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories,
-            ForDeletionMode::FindRepositoriesInIgnoredDirectories,
-            ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories,
+        for (deletion_mode, ignored_for_deletion) in [
+            (
+                ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories,
+                IgnoredForDeletion::None,
+            ),
+            (
+                ForDeletionMode::FindRepositoriesInIgnoredDirectories,
+                IgnoredForDeletion::None,
+            ),
+            (
+                ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories,
+                IgnoredForDeletion::None,
+            ),
+            (ForDeletionMode::OpaqueIgnoredDirectories, IgnoredForDeletion::All),
         ] {
             let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
                 walk(
@@ -5208,6 +6336,7 @@ fn in_repo_hidden_worktree() -> TestResult {
                     walk::Options {
                         emit_ignored: Some(ignored_emission_mode),
                         for_deletion: Some(deletion_mode),
+                        ignored_for_deletion,
                         worktree_relative_worktree_dirs: Some(&BTreeSet::from(["hidden/subdir/worktree".into()])),
                         ..options_emit_all()
                     },

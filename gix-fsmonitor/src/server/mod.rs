@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gix_error::{ErrorExt, Result, ResultExt, bail, message};
+use gix_error::{Result, ResultExt, ThreadResultExt, bail, message};
 use gix_notify::{Batch, Budget, Event, Fence, PathKind, SynchronizeError, Watch, Watcher};
 use gix_parallel::OwnShared;
 
@@ -65,6 +65,11 @@ trait EventSource {
     /// the server performs path conversion and invalidation. An empty batch does not certify delivery.
     fn drain(&mut self, budget: Budget) -> Batch;
 
+    /// Check watch coverage before starting a scan that will serve as an incremental baseline.
+    fn verify_coverage(&mut self, _deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        Ok(())
+    }
+
     /// Fence preceding writes using `directory`, which is covered by this same stream, before `deadline`.
     ///
     /// A successful fence must certify publication of the complete native batch containing the marker.
@@ -97,6 +102,11 @@ impl EventSource for Watcher {
 
     fn drain(&mut self, budget: Budget) -> Batch {
         Watcher::drain(self, budget)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        Watcher::verify_coverage(self, deadline)
     }
 
     fn synchronize_at(&mut self, directory: &Path, deadline: Instant) -> std::result::Result<Fence, SynchronizeError> {
@@ -143,10 +153,13 @@ pub struct Options {
     /// The duration must be positive. Completed connections, including status probes, restart the timer;
     /// filesystem events do not. An active exchange finishes before idle shutdown is considered.
     pub idle_timeout: Option<Duration>,
-    /// Maximum wait for a native delivery fence or synchronization cookie. Defaults to one second.
-    /// An incomplete fence requires a full scan.
+    /// Time budget for a delivery fence, synchronization cookie, or watch coverage check.
+    /// Defaults to one second. An incomplete fence requires a full scan and invalidates earlier tokens.
+    /// Queries without a retained token skip the delivery fence. On Linux a reusable baseline
+    /// requires a successful coverage check.
     pub fence_timeout: Duration,
-    /// Delay before retrying failed watch registration or synchronization. Defaults to five seconds.
+    /// Delay before retrying failed watch registration or repairing coverage after synchronization
+    /// fails. Defaults to five seconds. A query with a fresh token can retry a timed-out or busy fence.
     pub retry_interval: Duration,
     /// Maximum polling interval for synchronization cookies. Defaults to 20 milliseconds.
     /// IPC clients, source notifications, and shutdown requests wake the server directly.
@@ -233,9 +246,7 @@ impl Handle {
 
     fn join(&mut self) -> Result<()> {
         match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| message("filesystem monitor thread panicked").raise())?,
+            Some(worker) => worker.join().or_panic_error("filesystem monitor thread"),
             None => Ok(()),
         }
     }
@@ -273,41 +284,18 @@ fn spawn_with_source<S: EventSource + 'static>(
     options: Options,
     make_source: impl FnOnce(&Context) -> Result<S> + Send + 'static,
 ) -> Result<Handle> {
-    options.validate()?;
-    let endpoint = context.endpoint.clone();
-    let shutdown = OwnShared::new(AtomicBool::new(false));
-    let stop = OwnShared::clone(&shutdown);
-    let wake =
-        OwnShared::new(transport::Wake::new().or_raise(|| message("creating the filesystem monitor wake signal"))?);
-    let worker_wake = OwnShared::clone(&wake);
     let (ready, receive) = mpsc::sync_channel(1);
-    let worker = std::thread::Builder::new()
-        .name("gix-fsmonitor".into())
-        .spawn(gix_trace::in_thread(move || {
-            let context = context.normalize()?;
-            context.check_worktree(options.allow_remote)?;
-            let listener = transport::Listener::bind(&context.endpoint)
-                .or_raise(|| message("acquiring the native IPC endpoint"))?;
-            let mut source = make_source(&context)?;
-            let thread = std::thread::current();
-            let source_wake = OwnShared::clone(&worker_wake);
-            source.set_waker(Box::new(move || {
-                thread.unpark();
-                source_wake.wake();
-            }));
-            let monitor = Monitor::new(Layout::from_context(context), source, options)?;
+    let mut handle = start_worker(
+        context,
+        options,
+        make_source,
+        move |endpoint| {
             ready
-                .send(monitor.layout.endpoint.clone())
-                .or_raise(|| message("reporting filesystem monitor readiness"))?;
-            run(listener, monitor, &stop, options, &worker_wake)
-        }))
-        .or_raise(|| message("starting the filesystem monitor thread"))?;
-    let mut handle = Handle {
-        endpoint,
-        shutdown,
-        wake,
-        worker: Some(worker),
-    };
+                .send(endpoint)
+                .or_raise(|| message("reporting filesystem monitor readiness"))
+        },
+        || {},
+    )?;
     match receive.recv() {
         Ok(endpoint) => handle.endpoint = endpoint,
         Err(_) => {
@@ -316,6 +304,57 @@ fn spawn_with_source<S: EventSource + 'static>(
         }
     }
     Ok(handle)
+}
+
+fn start_worker<S: EventSource + 'static>(
+    context: Context,
+    options: Options,
+    make_source: impl FnOnce(&Context) -> Result<S> + Send + 'static,
+    ready: impl FnOnce(PathBuf) -> Result + Send + 'static,
+    finished: impl FnOnce() + Send + 'static,
+) -> Result<Handle> {
+    options.validate()?;
+    let endpoint = context.endpoint.clone();
+    let shutdown = OwnShared::new(AtomicBool::new(false));
+    let stop = OwnShared::clone(&shutdown);
+    let wake =
+        OwnShared::new(transport::Wake::new().or_raise(|| message("creating the filesystem monitor wake signal"))?);
+    let worker_wake = OwnShared::clone(&wake);
+    let worker = std::thread::Builder::new()
+        .name("gix-fsmonitor".into())
+        .spawn(gix_trace::in_thread(move || {
+            let result = (|| {
+                let context = context.normalize()?;
+                context.check_worktree(options.allow_remote)?;
+                let listener = transport::Listener::bind(&context.endpoint)
+                    .or_raise(|| message("acquiring the native IPC endpoint"))?;
+                let mut source = make_source(&context)?;
+                let thread = std::thread::current();
+                let source_wake = OwnShared::clone(&worker_wake);
+                source.set_waker(Box::new(move || {
+                    thread.unpark();
+                    source_wake.wake();
+                }));
+                let monitor = Monitor::new(Layout::from_context(context), source, options)?;
+                ready(monitor.layout.endpoint.clone())?;
+                run(
+                    listener,
+                    monitor,
+                    || stop.load(Ordering::Relaxed),
+                    options,
+                    &worker_wake,
+                )
+            })();
+            finished();
+            result
+        }))
+        .or_raise(|| message("starting the filesystem monitor thread"))?;
+    Ok(Handle {
+        endpoint,
+        shutdown,
+        wake,
+        worker: Some(worker),
+    })
 }
 
 #[derive(Clone)]
@@ -546,12 +585,12 @@ mod state;
 fn run<S: EventSource>(
     mut listener: transport::Listener,
     mut monitor: Monitor<S>,
-    shutdown: &AtomicBool,
+    mut should_stop: impl FnMut() -> bool,
     options: Options,
     wake: &transport::Wake,
 ) -> Result<()> {
     let mut last_activity = Instant::now();
-    while !shutdown.load(Ordering::Relaxed) {
+    while !should_stop() {
         let more = monitor.maintenance(Instant::now());
         if monitor.root_lost || !listener.owns_endpoint() {
             bail!(message(
@@ -601,7 +640,11 @@ fn run<S: EventSource>(
         if request == b"flush" {
             monitor.journal.reset();
         }
-        let response = monitor.response(&request, Instant::now());
+        #[cfg(windows)]
+        let exchange_deadline = Some(stream.deadline());
+        #[cfg(unix)]
+        let exchange_deadline = None;
+        let response = monitor.response(&request, Instant::now(), exchange_deadline);
         if protocol::write_message(&mut stream, &response).is_ok() {
             let _ = stream.finish();
         }

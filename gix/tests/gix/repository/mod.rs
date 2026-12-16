@@ -11,7 +11,11 @@ mod attributes;
 #[cfg(feature = "blame")]
 mod blame;
 mod branch;
+#[cfg(feature = "dirwalk")]
+mod clean;
 pub(crate) mod config;
+#[cfg(feature = "worktree-mutation")]
+mod discard;
 #[cfg(feature = "excludes")]
 mod excludes;
 #[cfg(feature = "attributes")]
@@ -242,9 +246,35 @@ mod index {
 #[cfg(feature = "dirwalk")]
 mod dirwalk {
     use gix_testtools::TestResult;
-    use std::sync::atomic::AtomicBool;
+    #[cfg(feature = "parallel")]
+    use std::sync::{Arc, atomic::AtomicBool};
 
     use gix_dir::{entry::Kind::*, walk::EmissionMode};
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn dropping_dirwalk_leaves_its_caller_flag_clear() -> TestResult {
+        use std::sync::atomic::Ordering;
+
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            {
+                let interrupt = Arc::clone(&interrupt);
+                move || interrupt.load(Ordering::Relaxed)
+            },
+            repo.dirwalk_options()?,
+        )?;
+        assert!(iter.next().transpose()?.is_some(), "the walk yields an untracked entry");
+        drop(iter);
+        assert!(
+            !interrupt.load(Ordering::Relaxed),
+            "dropping the iterator does not request caller cancellation"
+        );
+        Ok(())
+    }
 
     #[test]
     fn basics() -> TestResult {
@@ -252,13 +282,7 @@ mod dirwalk {
         let untracked_only = repo.dirwalk_options()?.emit_untracked(EmissionMode::CollapseDirectory);
         let mut collect = gix::dir::walk::delegate::Collect::default();
         let index = repo.index()?;
-        repo.dirwalk(
-            &index,
-            None::<&str>,
-            &AtomicBool::default(),
-            untracked_only,
-            &mut collect,
-        )?;
+        repo.dirwalk(&index, None::<&str>, untracked_only, &mut collect)?;
         // `some/` (a tree of only empty directories) is skipped now that empty trees collapse
         // to an empty directory and aren't emitted by default, matching Git which treats it as clean (#2490).
         let expected = [
@@ -281,12 +305,7 @@ mod dirwalk {
             expected,
             "note how bare repos are just directories by default"
         );
-        let mut iter = repo.dirwalk_iter(
-            index,
-            None::<&str>,
-            gix::interrupt::OwnedOrStaticAtomicBool::default(),
-            untracked_only,
-        )?;
+        let mut iter = repo.dirwalk_iter(index, None::<&str>, || false, untracked_only)?;
         let mut actual: Vec<_> = iter
             .by_ref()
             .map(std::result::Result::unwrap)
@@ -307,6 +326,64 @@ mod dirwalk {
         );
         Ok(())
     }
+
+    #[test]
+    fn dirwalk_iter_does_not_collapse_a_file_glob_match() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let walk = repo.dirwalk_options()?.emit_untracked(EmissionMode::CollapseDirectory);
+        let mut iter = repo.dirwalk_iter(repo.index()?, ["*empty-file"], || false, walk)?;
+        let item = iter.next().transpose()?.expect("the file glob matches one file");
+        assert_eq!(
+            item.entry.rela_path, "some-with-file/very/deeply/nested/subdir/empty-file",
+            "the emitted directory name would not match a pathspec for the file inside it"
+        );
+        assert!(iter.next().transpose()?.is_none(), "there is only one matching file");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn dirwalk_iter_reports_a_worker_panic() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            || panic!("interrupt predicate failed"),
+            repo.dirwalk_options()?,
+        )?;
+        let Err(err) = iter.next().expect("the iterator yields a terminal error") else {
+            panic!("the walk must not emit entries after a worker panic");
+        };
+        assert_eq!(
+            err.to_string(),
+            "Directory walk worker panicked: interrupt predicate failed",
+            "the error identifies the worker and preserves the panic message"
+        );
+        assert!(iter.next().is_none(), "the error is yielded only once");
+        assert!(iter.into_outcome().is_none(), "a failed walk has no outcome");
+        Ok(())
+    }
+
+    #[test]
+    fn dirwalk_iter_reports_caller_cancellation() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let cancelled = std::cell::Cell::new(true);
+        #[cfg(feature = "parallel")]
+        let should_interrupt = move || cancelled.get();
+        #[cfg(not(feature = "parallel"))]
+        let should_interrupt = || cancelled.get();
+        let err = repo
+            .dirwalk_iter(repo.index()?, None::<&str>, should_interrupt, repo.dirwalk_options()?)
+            .and_then(|mut iter| {
+                iter.try_for_each(|entry| {
+                    entry?;
+                    panic!("a pre-cancelled walk must not emit entries");
+                })
+            })
+            .expect_err("the iterator reports the caller's cancellation");
+        assert!(err.is_cancelled(), "the iterator returns a cancellation error");
+        Ok(())
+    }
 }
 
 #[test]
@@ -315,10 +392,20 @@ fn size_in_memory() {
     // The selected index path adds one `PathBuf` to the repository.
     // Network-client features add protocol permission caching to `Repository::config`,
     // which grows the type by one more cached cell.
-    let limit = 1500;
+    // The ODB handle's sharing policy brings the Windows workspace layout to 1504 bytes.
+    // Also allow for the related-repository callback and the refresh policy in both the ODB handle and config cache.
+    // Brit retains the index override and allocation ceiling. Linux x86-64 measured 1592 bytes with SHA-256 and a network client.
+    let limit = if cfg!(all(
+        feature = "sha256",
+        any(feature = "blocking-network-client", feature = "async-network-client")
+    )) {
+        1592
+    } else {
+        1584
+    };
     assert!(
         actual_size <= limit,
-        "size of Repository shouldn't change without us noticing, it's meant to be cloned: should have been below {limit:?}, was {actual_size}"
+        "size of Repository shouldn't change without us noticing, it's meant to be cloned: should have been at most {limit:?}, was {actual_size}"
     );
 }
 

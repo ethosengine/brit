@@ -2,6 +2,10 @@ use std::io;
 use std::str::FromStr;
 
 use gix_error::{OptionExt, Result};
+use jiff::{
+    civil::DateTime,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
 
 use crate::Time;
 
@@ -75,7 +79,14 @@ impl FromStr for Time {
     }
 }
 
+fn explicit_clock_offset(datetime: DateTime, zone: &TimeZone) -> Offset {
+    match zone.to_ambiguous_timestamp(datetime).offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset,
+        AmbiguousOffset::Gap { before, .. } | AmbiguousOffset::Fold { before, .. } => before,
+    }
+}
+
+mod absolute;
 pub(crate) mod function;
-mod git;
-mod raw;
 mod relative;
+mod scan;

@@ -4,11 +4,9 @@ use gix_error::{Message, Result, ResultExt, bail, message, not_found};
 
 use crate::{
     FullNameRef, Namespace, Target, file,
-    store_impl::{packed, packed::Edit},
+    store_impl::packed::{self, Edit, decode::Peeled},
     transaction::{Change, RefEdit},
 };
-
-pub(crate) const HEADER_LINE: &[u8] = b"# pack-refs with: peeled fully-peeled sorted \n";
 
 /// Access and instantiation
 impl packed::Transaction {
@@ -160,7 +158,13 @@ impl packed::Transaction {
         edits.sort_by(|l, r| l.inner.name.as_bstr().cmp(r.inner.name.as_bstr()));
         let mut peekable_sorted_edits = edits.iter().peekable();
 
-        out.write_all(HEADER_LINE)
+        // Only new and updated refs are peeled during preparation.
+        let header: &[u8] = match self.buffer.as_ref().map(|buffer| &buffer.peeled) {
+            Some(Peeled::Unspecified) => b"# pack-refs with: sorted \n",
+            Some(Peeled::Partial) => b"# pack-refs with: peeled sorted \n",
+            Some(Peeled::Fully) | None => b"# pack-refs with: peeled fully-peeled sorted \n",
+        };
+        out.write_all(header)
             .or_raise(|| message("Could not write packed refs header"))?;
 
         let mut num_written_lines = 0;
@@ -275,8 +279,9 @@ pub(crate) fn buffer_into_transaction(
     lock_mode: gix_lock::acquire::Fail,
     precompose_unicode: bool,
     namespace: Option<Namespace>,
+    shared_repository_permissions: gix_fs::SharedPermissions,
 ) -> Result<packed::Transaction> {
-    let lock = gix_lock::File::acquire_to_update_resource(&buffer.path, lock_mode, None, 0)?;
+    let lock = gix_lock::File::acquire(&buffer.path, lock_mode, None, shared_repository_permissions, None)?;
     Ok(packed::Transaction {
         buffer: Some(buffer),
         lock: Some(lock),

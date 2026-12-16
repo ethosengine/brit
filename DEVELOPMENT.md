@@ -137,7 +137,7 @@ including feature selection and matching inventories in both formats.
        control of the name to the caller. However, call `.init(…)` to configure the iteration.
      * and when calling `add_child(…)` don't use the parent progress instance for anything else.
 * **interruption of long-running operations**
-  * Use `gix_utils::interrupt::*` to implement cooperative interruption by polling the operation's interrupt flag.
+  * Use `gix_utils::interrupt::*` to implement cooperative interruption by calling the operation's cancellation predicate.
   * The process-global `gix::interrupt::trigger()` flag affects only operations that explicitly poll it. Reset it with
     `gix::interrupt::reset()` only after the affected work has finished, not after an arbitrary delay.
   * **this is a must if…**
@@ -235,6 +235,7 @@ just qa --help                       # list options and available stage selector
 just qa --stage tests,doctests        # union of stages; overlapping selectors run once
 just qa-plan                         # JSON selection, reasons, tasks and job assignments
 just qa-plan --all-platforms          # CI's assignments, including other platforms
+just qa-plan --all-platforms --blocking-only  # only CI jobs whose failure blocks a PR
 just qa-plan --platform windows-x86_64 --mode exhaustive
 ```
 
@@ -264,7 +265,8 @@ unstaged and untracked changes. Fetch your intended base before comparing. Selec
 owning crates and reverse normal/build workspace dependencies, including optional and
 platform-specific dependencies. Their dev consumers are selected too, without propagating
 further through those dev-only edges. Known root prose files and Markdown documents under `etc/plan/`
-select no Rust work; crate documentation is a crate input because it can appear in rustdoc.
+select no Rust packages, as do the GitHub settings for Dependabot, funding, issue templates, and
+zizmor. Crate documentation is a crate input because it can appear in rustdoc.
 Manifests, lockfiles, fuzzers, shared tests, CI/build configuration, unclassified paths and a
 missing base conservatively select exhaustive coverage. The plan explains each fallback.
 An unchanged checkout still checks licenses, dependency policy, advisories, workflow policy,
@@ -364,7 +366,14 @@ All PRs request fast mode. Pushes to `main` or `run-ci/**` request exhaustive mo
 Exhaustive checks on landed commits provide feedback for forward
 fixes when fast selection misses an undeclared dependency. CI cancels obsolete PR runs but
 keeps landed-commit runs. The `Tests pass` gate requires the planner and all required jobs.
-Advisory, package-size and WASM failures remain informational, locally and in CI.
+PRs that only change the GitHub settings listed above still run QA policy and housekeeping. CodeQL
+skips those PRs. Within `.github/`, CIFuzz watches its own workflow file.
+Runs on `main` select only blocking QA jobs and the dependency advisory check. The advisory
+check runs there because its failures usually come from advisories against dependencies
+already locked on `main`, not from the change under test. Dependency advisories, package-size
+and WASM checks remain informational in local QA and the CI runs that select them. As a
+backstop for weeks without other CI runs, the `advisories` workflow also runs the advisory
+check on `main` every Monday, and its failure fails that run.
 
 ### Widening a CI diagnosis
 
@@ -411,10 +420,15 @@ Windows baseline doctests and MSRV builds. `--all-platforms` shows these exact a
 a local run never attempts another host's native checks. Isolated package tests and Windows binary
 checks have their own CI jobs to run concurrently with native tests, retaining their Cargo feature selections.
 
+The hosted runners launch the 32-bit Linux QA command directly in pinned Debian containers. Checkout,
+cache handling and coverage artifact handling run on the host. Docker logs the QA process's output
+and CI reports the container state on failure.
+
 FreeBSD x86-64 runs baseline Cargo tests for packages that opt in with `qa.extra-platforms`.
 Both fast and exhaustive plans restrict this job to opted-in packages; fast plans also require
-them to be affected. `gix-notify` opts in to exercise its `notify` kqueue backend. The job runs
-the shared QA runner inside a FreeBSD VM, with sources copied onto its local filesystem.
+them to be affected. `gix-notify` opts in to exercise its `notify` backend, with both the watcher
+`notify` recommends and kqueue. The job runs the shared QA runner inside a FreeBSD VM, with
+sources copied onto its local filesystem.
 Its result participates in the ordinary `Tests pass` gate.
 
 Linux feature compilation checks and feature tests run in separate jobs, retaining every
@@ -664,9 +678,9 @@ the same binary paths.
 ### Downstream compatibility (CI only)
 
 GitHub Actions separately checks ten major external `gix` consumers from their current default
-branches in twelve package-specific jobs. These jobs are not part of local QA, including exhaustive
-runs. In fast mode they run only when the existing dependency selection includes `gix`;
-exhaustive CI runs select all twelve jobs.
+branches in twelve package-specific jobs. On PRs, these jobs run only when the existing
+dependency selection includes `gix`. Exhaustive CI runs outside `main` select all twelve
+jobs. Local QA omits these jobs.
 This is conservative: changes to any workspace dependency that can affect `gix` select every
 consumer, without downloading and resolving upstream projects in the planner.
 

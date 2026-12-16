@@ -38,7 +38,7 @@ reintegrating into a topic branch, use
 
 - Protect against regression and make implementing features easy
 - Keep it practical - the Rust compiler handles mundane things
-- Use git itself as reference implementation; run same tests against git where feasible. Consider Git's test cases and fixtures where appropriate.
+- Use Git as the reference implementation where feasible. Consider Git's test cases and fixtures.
 - Never use `.unwrap()` in production code, avoid it in tests in favor of `.expect()` or `?`. Use `gix_error::TestResult` for test functions and helpers.
 - Use `.expect("why")` with context explaining why expectations should hold, but only if it's relevant to the test.
 
@@ -208,6 +208,11 @@ Follow "purposeful conventional commits" style:
 - Fixture scripts should document what behavior they exercise and what makes
   the fixture special. Leave clear-text breadcrumbs so future readers can tell
   which details are essential to the test. Use markdown doc-strings when available.
+  Mark fixture scripts with a shebang as executable in Git. On Windows, stage
+  them with `git add --chmod=+x -- <script>`.
+- When a test using a scripted fixture compares against Git, record Git's output
+  or exit status in the fixture script. Rust tests must read that baseline from
+  the fixture.
 - Stabilize fixtures whose generated contents can vary by using the
   `_needs_archive` variants of functions in `gix-testtools`; these always use
   packaged archived fixtures instead of platform-local generated output.
@@ -217,6 +222,12 @@ Follow "purposeful conventional commits" style:
   assertion failed.
 
 ## Architecture Decisions
+
+### API compatibility
+
+Prefer a breaking change when it makes a major-zero crate's API clearer or simpler.
+For example, change an existing signature instead of adding a second entry point solely to preserve the old one.
+Honor supported API commitments and follow the release requirements in [STABILITY.md](STABILITY.md).
 
 ### Temporary stability exemptions
 
@@ -230,7 +241,7 @@ Do not gate an API solely because it exposes a declared exception. A type except
 does not admit other types from the same crate or types exposed by its supported
 fields, methods, bounds, or trait implementations. Gate experimental members with
 `gix_macros::unstable(since = "YYYY-MM-DD")`, using the item's introduction date from Git
-history, even when dependency feature unification makes it public. Keep `reason` optional and
+history, even when a workspace build enables experimental APIs. Keep `reason` optional and
 use it only to explain something beyond the signature or the fact that the API is experimental.
 
 ### Plumbing vs Porcelain
@@ -239,6 +250,13 @@ use it only to explain something beyond the signature or the fact that the API i
 - **Porcelain (gix)**: High-level, convenient, may clone Repository for user convenience
 - Platforms: cheap to create, keep reference to Repository
 - Caches: more expensive, clone `Repository` or free of lifetimes
+
+### Ownership of Behavior
+
+Before fixing behavior at a call site, identify which component owns the rule. When
+matching upstream behavior, check where upstream implements the rule and how its
+callers use it. Implement and test shared rules in the component that owns them,
+even if only one caller needs the change today. Keep caller-specific policy with the caller.
 
 ### Options vs Context
 
@@ -269,6 +287,7 @@ use it only to explain something beyond the signature or the fact that the API i
 - Ubuntu-latest git version is the compatibility target, while maintaining backwards compatibility
 - Every commit must be self-contained and pass CI independently
    - Feel free to run `etc/scripts/ci-check-local.sh --thorough` until it passes as proxy, as running every commit against CI isn't feasible.
+- Put independently useful, testable prerequisite changes in their own commits before the changes that depend on them.
 - Keep breaking changes and all adaptations required to build and test the workspace in the same commit. Do not split them merely to route changelog entries.
 - Every Conventional Commit title must have a _scope_ naming the crate whose changelog should receive the entry, including when the commit touches multiple crates
 

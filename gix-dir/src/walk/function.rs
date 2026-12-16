@@ -5,7 +5,8 @@ use std::{
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{OptionExt, ResultExt, bail};
+use gix_error::{ErrorExt, OptionExt, ResultExt, bail, cancelled, message};
+use gix_fs::symlink::Junctions;
 
 use crate::{
     EntryRef, entry,
@@ -17,21 +18,30 @@ use crate::{
 /// * `worktree_root` - the top-most root of the worktree, which must be a prefix to `root`.
 ///     - If [`Options::precompose_unicode`] is enabled, this path must be precomposed.
 ///     - The starting point of the traversal (traversal root) is calculated from by doing `worktree_root + pathspec.common_prefix()`.
-///     - Note that if the traversal root leading to this directory or it itself is excluded, it will be provided to [`Delegate::emit()`]
-///       without further traversal.
+///     - A skipped traversal root or its ignored ancestor is considered for emission as a single entry.
 ///     - If [`Options::precompose_unicode`] is enabled, all involved paths must be precomposed.
 ///     - Must be contained in `worktree_root`.
 /// * `ctx` - everything needed to classify the paths seen during the traversal.
 /// * `delegate` - an implementation of [`Delegate`] to control details of the traversal and receive its results.
 ///
 /// Returns `(outcome, traversal_root)`, with the `traversal_root` actually being used for the traversal,
-/// useful to transform the paths returned for the user. It's always within the `worktree_root`, or the same,
-/// but is hard to guess due to additional logic affecting it.
+/// useful to transform the paths returned for the user. It starts with `worktree_root`, but it can resolve
+/// outside of it when [`Options::junctions`] allows following junctions.
 ///
 /// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
-/// Other walks skip the unreadable directory, retaining entries already seen and counting failures in
-/// [`Outcome::read_dir_errors`]. Path and error details are available through tracing.
+/// Other walks pass listing and entry access failures to [`Delegate::visit_error`]. If it continues,
+/// the walk retains entries already seen and counts the skipped failure in [`Outcome::read_dir_errors`].
 /// An unreadable directory and its ancestors won't be collapsed, even if no entries could be read.
+/// These errors carry the native entry or directory as `path` metadata, including when a deletion walk
+/// returns the error directly without calling the delegate.
+///
+/// Deletion walks resolve the worktree and the requested starting path for protection checks,
+/// then extend that resolved path using the on-disk names of discovered entries.
+///
+/// Traversal-root normalization failures attach the requested root as `path` metadata. A failed symlink
+/// check, rejected symlink, or encoding failure attaches the native path through the offending component,
+/// which can be shorter than the requested root. Canonicalization failures during a deletion walk attach
+/// the native path passed to [`Path::canonicalize()`].
 ///
 /// ### Performance Notes
 ///
@@ -49,7 +59,7 @@ use crate::{
 /// Thus, the speedup could easily be 2x or more and thus worth investigating in due time.
 pub fn walk(
     worktree_root: &Path,
-    mut ctx: Context<'_>,
+    ctx: Context<'_>,
     options: Options<'_>,
     delegate: &mut dyn Delegate,
 ) -> Result<(Outcome, PathBuf)> {
@@ -60,37 +70,69 @@ pub fn walk(
             candidate.is_dir().then_some(candidate)
         }) {
             Some(root) => root,
-            None => worktree_root.join(ctx.pathspec.prefix_directory()?),
+            None => worktree_root.to_owned(),
         },
     };
     let _span = gix_trace::coarse!("walk", root = ?root, worktree_root = ?worktree_root, options = ?options);
-    let (mut current, worktree_root_relative) = assure_no_symlink_in_root(worktree_root, &root)?;
+    let (current, worktree_root_relative) = assure_no_symlink_in_root(worktree_root, &root, options.junctions)?;
+    let resolved_worktree_root = options
+        .for_deletion
+        .map(|_| {
+            worktree_root
+                .canonicalize()
+                .or_raise(|| message("Could not resolve the worktree").with("path", worktree_root))
+        })
+        .transpose()?;
+    let (protected_git_dir, protected_current_dir) = if let Some(worktree) = resolved_worktree_root.as_deref() {
+        let git_dir = match ctx.git_dir_realpath.canonicalize() {
+            Ok(git_dir) => git_dir.starts_with(worktree).then_some(git_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(
+                    err.and_raise(message("Could not resolve the Git directory").with("path", ctx.git_dir_realpath))
+                );
+            }
+        };
+        let cwd = match ctx.current_dir.canonicalize() {
+            Ok(cwd) => cwd.starts_with(worktree).then_some(cwd),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(
+                    err.and_raise(message("Could not resolve the current directory").with("path", ctx.current_dir))
+                );
+            }
+        };
+        (git_dir, cwd)
+    } else {
+        (None, None)
+    };
+    let mut ctx = classify::Context {
+        walk: ctx,
+        resolved_worktree_root,
+        protected_git_dir,
+        protected_current_dir,
+    };
     let mut out = Outcome::default();
     let mut buf = BString::default();
-    let (root_info, worktree_root_is_repository) = classify::root(
+    let (mut root_info, worktree_root_is_repository, mut classified_path) = classify::root(
         worktree_root,
         &mut buf,
         worktree_root_relative.as_ref(),
         options,
         &mut ctx,
+        delegate,
     )?;
 
     let can_recurse = can_recurse(
         buf.as_bstr(),
-        if root == worktree_root && root_info.disk_kind == Some(entry::Kind::Symlink) && current.is_dir() {
-            classify::Outcome {
-                disk_kind: Some(entry::Kind::Directory),
-                ..root_info
-            }
-        } else {
-            root_info
-        },
+        buf.is_empty().then_some(worktree_root),
+        &mut root_info,
         options.for_deletion,
-        worktree_root_is_repository,
+        worktree_root_is_repository && (options.for_deletion.is_none() || buf.is_empty()),
         delegate,
     );
     if !can_recurse {
-        if buf.is_empty() && !root_info.disk_kind.is_some_and(|kind| kind.is_dir()) {
+        if buf.is_empty() && !worktree_root.is_dir() {
             bail!(
                 "Worktree root at \"{}\" is not a directory".validation(),
                 root.display()
@@ -99,19 +141,40 @@ pub fn walk(
         if options.precompose_unicode {
             buf = gix_path::into_bstr(gix_utils::str::precompose_path(gix_path::from_bstr(buf)?))?.into_owned();
         }
-        let _ = emit_entry(
-            Cow::Borrowed(buf.as_bstr()),
+        if delegate.should_interrupt() {
+            bail!(cancelled("Interrupted"));
+        }
+        if let Some(root_info) = readdir::inspect_opaque_directory(
+            &mut classified_path,
+            &mut buf,
             root_info,
-            None,
             options,
+            &mut ctx,
             &mut out,
             delegate,
-        );
+        )? {
+            let _ = emit_entry(
+                Cow::Borrowed(buf.as_bstr()),
+                root_info,
+                None,
+                options,
+                &mut out,
+                delegate,
+            )?;
+        }
+        if delegate.should_interrupt() {
+            bail!(cancelled("Interrupted"));
+        }
         return Ok((out, root.to_owned()));
     }
 
-    let mut state = readdir::State::new(worktree_root, ctx.current_dir, options.for_deletion.is_some());
-    let may_collapse = root != worktree_root && state.may_collapse(&current);
+    let mut current = if options.for_deletion.is_some() {
+        classified_path
+    } else {
+        current
+    };
+    let mut state = readdir::State::default();
+    let may_collapse = root != worktree_root && !root_info.is_current_dir;
     let (action, _) = readdir::recursive(
         may_collapse,
         &mut current,
@@ -124,8 +187,10 @@ pub fn walk(
         &mut state,
     )?;
     if action.is_continue() {
-        state.emit_remaining(may_collapse, options, &mut out, delegate);
-        assert_eq!(state.on_hold.len(), 0, "BUG: after emission, on hold must be empty");
+        state.emit_remaining(may_collapse, options, &mut out, delegate)?;
+    }
+    if delegate.should_interrupt() {
+        bail!(cancelled("Interrupted"));
     }
     gix_trace::debug!(statistics = ?out);
     Ok((out, root.to_owned()))
@@ -133,30 +198,26 @@ pub fn walk(
 
 /// Note that we only check symlinks on the way from `worktree_root` to `root`,
 /// so `worktree_root` may go through a symlink.
-/// Returns `(worktree_root, normalized_worktree_relative_root)`.
-fn assure_no_symlink_in_root<'root>(worktree_root: &Path, root: &'root Path) -> Result<(PathBuf, Cow<'root, Path>)> {
+/// Returns the traversal root and its normalized worktree-relative path.
+fn assure_no_symlink_in_root<'root>(
+    worktree_root: &Path,
+    root: &'root Path,
+    junctions: Junctions,
+) -> Result<(PathBuf, Cow<'root, Path>)> {
     let mut current = worktree_root.to_owned();
     let worktree_relative = root
         .strip_prefix(worktree_root)
         .expect("BUG: root was created from worktree_root + prefix");
-    let worktree_relative = gix_path::normalize(worktree_relative.into(), Path::new("")).ok_or_raise(|| {
-        validation(format!(
-            "Traversal root '{}' contains relative path components and could not be normalized",
-            root.display()
-        ))
-    })?;
+    let worktree_relative = gix_path::normalize(worktree_relative.into(), Path::new(""))
+        .ok_or_raise(|| validation("Traversal root could not be normalized within the worktree").with("path", root))?;
 
-    for (idx, component) in worktree_relative.components().enumerate() {
+    for component in worktree_relative.components() {
         current.push(component);
-        let meta = current
-            .symlink_metadata()
-            .or_raise(|| gix_error::message!("Could not obtain symlink metadata on \"{}\"", current.display()))?;
-        if meta.is_symlink() {
-            bail!(validation(format!(
-                "A symlink was found at component {idx} of traversal root '{}' as seen from worktree root '{}'",
-                root.display(),
-                worktree_root.display()
-            )));
+        let is_symlink = junctions
+            .is_symlink(&current)
+            .or_raise(|| message("Could not obtain symlink metadata").with("path", current.as_path()))?;
+        if is_symlink {
+            bail!(validation("A symlink was found in the traversal root").with("path", current.as_path()));
         }
     }
     Ok((current, worktree_relative))
@@ -164,20 +225,34 @@ fn assure_no_symlink_in_root<'root>(worktree_root: &Path, root: &'root Path) -> 
 
 pub(super) fn can_recurse(
     rela_path: &BStr,
-    info: classify::Outcome,
+    worktree_root: Option<&Path>,
+    info: &mut classify::Outcome,
     for_deletion: Option<ForDeletionMode>,
     worktree_root_is_repository: bool,
     delegate: &mut dyn Delegate,
 ) -> bool {
-    let is_dir = info.disk_kind.is_some_and(|k| k.is_dir());
-    if !is_dir {
+    if for_deletion.is_some() && info.status.is_pruned() {
         return false;
     }
-    delegate.can_recurse(
-        EntryRef::from_outcome(Cow::Borrowed(rela_path), info),
-        for_deletion,
-        worktree_root_is_repository,
-    )
+    let mut recursion_info = *info;
+    if recursion_info.disk_kind == Some(entry::Kind::Symlink) && worktree_root.is_some_and(Path::is_dir) {
+        recursion_info.disk_kind = Some(entry::Kind::Directory);
+    }
+    if !recursion_info.disk_kind.is_some_and(|kind| kind.is_dir()) {
+        return false;
+    }
+    let default = recursion_info.can_recurse(for_deletion, worktree_root_is_repository);
+    let recurse = delegate.can_recurse(
+        EntryRef::from_outcome(Cow::Borrowed(rela_path), recursion_info),
+        default,
+    );
+    if for_deletion.is_none() {
+        return recurse;
+    }
+    if default && !recurse {
+        info.status = entry::Status::Pruned;
+    }
+    default && recurse
 }
 
 /// Possibly emit an entry to `for_each` in case the provided information makes that possible.
@@ -194,7 +269,7 @@ pub(super) fn emit_entry(
     }: Options<'_>,
     out: &mut Outcome,
     delegate: &mut dyn Delegate,
-) -> Action {
+) -> Result<Action> {
     out.seen_entries += 1;
 
     if (!emit_empty_directories && info.property == Some(entry::Property::EmptyDirectory)
@@ -203,9 +278,12 @@ pub(super) fn emit_entry(
         || !emit_pruned
             && (info.status.is_pruned() || info.pathspec_match.is_none_or(|m| m == entry::PathspecMatch::Excluded))
     {
-        return std::ops::ControlFlow::Continue(());
+        return Ok(std::ops::ControlFlow::Continue(()));
     }
 
+    if delegate.should_interrupt() {
+        bail!(cancelled("Interrupted"));
+    }
     out.returned_entries += 1;
-    delegate.emit(EntryRef::from_outcome(rela_path, info), dir_status)
+    Ok(delegate.emit(EntryRef::from_outcome(rela_path, info), dir_status))
 }

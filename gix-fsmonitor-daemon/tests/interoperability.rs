@@ -191,6 +191,27 @@ fn client_query_endpoint(endpoint: &Path, token: &OsStr) -> TestResult<Vec<u8>> 
     )?)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn first_incremental_reply(
+    mut reply: Vec<u8>,
+    mut query: impl FnMut(&OsStr) -> TestResult<Vec<u8>>,
+) -> TestResult<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        reply = query(token(&reply)?)?;
+        if !reply.ends_with(b"\0/\0") {
+            return Ok(reply);
+        }
+        // FSEvents can report creation of the daemon's cookie directories after startup.
+        assert!(
+            Instant::now() < deadline,
+            "native synchronization must produce an incremental reply after startup: {:?}",
+            gix::bstr::BStr::new(&reply)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn hook_v2_and_native_ipc_preserve_git_status_with_ignored_and_alternate_index_paths() -> TestResult {
     let dir = fixture()?;
@@ -367,18 +388,22 @@ fn self_spawn_preserves_conditional_configuration_through_symlinks() -> gix_test
         baseline.ends_with(b"\0/\0"),
         "an unknown token requests a full baseline"
     );
-    std::fs::write(dir.path().join("a\u{308}"), "conditionally configured path\n")?;
-    let response = successful(
-        command(&alias)
-            .arg("query")
-            .arg(token(&baseline)?)
-            .arg("--repo")
-            .arg(&alias)
-            .output()?,
-    )?;
+    let decomposed = dir.path().join("a\u{308}");
+    let response = first_incremental_reply(baseline, |since| {
+        std::fs::write(&decomposed, "conditionally configured path\n")?;
+        successful(
+            command(&alias)
+                .arg("query")
+                .arg(since)
+                .arg("--repo")
+                .arg(&alias)
+                .output()?,
+        )
+    })?;
     assert!(
         response.split(|byte| *byte == 0).any(|path| path == "ä".as_bytes()),
-        "the self-spawned standalone daemon preserves symlink-sensitive conditional Unicode configuration: {response:?}"
+        "the self-spawned daemon preserves symlink-sensitive conditional Unicode configuration: {:?}",
+        gix::bstr::BStr::new(&response)
     );
     Ok(())
 }
@@ -537,13 +562,10 @@ fn linked_worktree_uses_external_cookie_coverage() -> TestResult {
     let git_dir = primary.path().join(".git/worktrees/linked").canonicalize()?;
     let endpoint = git_dir.join("fsmonitor--daemon.ipc");
     let initial = client_query_endpoint(&endpoint, OsStr::new(""))?;
-    let warmed = client_query_endpoint(&endpoint, token(&initial)?)?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    assert!(
-        !warmed.ends_with(b"\0/\0"),
-        "synchronization also produces incremental replies with an external Git directory"
-    );
-    let mut previous = warmed;
+    let mut previous = first_incremental_reply(initial, |since| client_query_endpoint(&endpoint, since))?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let mut previous = initial;
     for iteration in 0..16 {
         std::fs::write(linked.join("tracked"), format!("linked worktree write {iteration}\n"))?;
         let changed = client_query_endpoint(&endpoint, token(&previous)?)?;
@@ -634,7 +656,7 @@ fn native_queries_normalize_configured_unicode() -> TestResult {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn native_queries_preserve_coverage_through_unicode_and_case_root_aliases() -> TestResult {
+fn native_queries_preserve_coverage_through_unicode_and_case_root_aliases() -> gix_testtools::TestResult {
     let fixture = fixture_named("A\u{308}bc")?;
     gix_testtools::git(fixture.path(), "config core.precomposeUnicode true")?;
     let root = fixture.path();
@@ -643,18 +665,27 @@ fn native_queries_preserve_coverage_through_unicode_and_case_root_aliases() -> T
             continue; // Case-sensitive volumes need not resolve case aliases.
         }
         let _daemon = Daemon::start(&alias)?;
-        let initial = successful(command(&alias).arg("query").output()?)?;
-        let warmed = successful(command(&alias).arg("query").arg(token(&initial)?).output()?)?;
-        assert!(
-            !warmed.ends_with(b"\0/\0"),
-            "root aliases retain useful native synchronization"
-        );
-        std::fs::write(root.join("tracked"), "changed through the physical root\n")?;
-        let changed = successful(command(&alias).arg("query").arg(token(&warmed)?).output()?)?;
-        assert!(
-            changed.split(|byte| *byte == 0).any(|path| path == b"tracked"),
-            "native path spelling must match the daemon's worktree root before stripping its prefix"
-        );
+        let mut since = std::ffi::OsString::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            std::fs::write(root.join("tracked"), "changed through the physical root\n")?;
+            let changed = successful(command(&alias).arg("query").arg(&since).output()?)?;
+            if !changed.ends_with(b"\0/\0") {
+                assert!(
+                    changed.split(|byte| *byte == 0).any(|path| path == b"tracked"),
+                    "the native increment for {alias:?} must report the write relative to the worktree root: {:?}",
+                    gix::bstr::BStr::new(&changed)
+                );
+                break;
+            }
+            // Full responses establish a new baseline after startup or a lost fence.
+            assert!(
+                Instant::now() < deadline,
+                "native synchronization through {alias:?} must recover and produce an incremental reply"
+            );
+            since = token(&changed)?.to_os_string();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(())
 }

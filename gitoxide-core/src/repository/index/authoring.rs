@@ -317,9 +317,13 @@ pub(super) fn restore_index_paths(
     source: Option<&BStr>,
     worktree: bool,
 ) -> Result<()> {
-    let mut lock =
-        gix::lock::File::acquire_to_update_resource(repo.index_path(), gix::lock::acquire::Fail::Immediately, None, 0)
-            .or_error()?;
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        repo.index_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )
+    .or_error()?;
     // Do not consult the repository's cached index: the lock must precede the read.
     let index = read_index(&repo)?;
     let paths = literal_paths(&repo, paths)?;

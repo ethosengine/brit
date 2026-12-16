@@ -75,7 +75,7 @@ where
         mut processor: Processor,
         pack: &data::File<D>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         Options {
             thread_limit,
             check,
@@ -89,6 +89,7 @@ where
         F: Fn() -> C + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
+        let stop_traversal = &AtomicBool::new(false);
         let (verify_result, traversal_result) = parallel::join(
             {
                 let mut pack_progress = progress.add_child_with_id(
@@ -103,19 +104,20 @@ where
                     let res =
                         self.possibly_verify(pack, check, &mut pack_progress, &mut index_progress, should_interrupt);
                     if res.is_err() {
-                        should_interrupt.store(true, Ordering::SeqCst);
+                        stop_traversal.store(true, Ordering::Relaxed);
                     }
                     res
                 }
             },
             || {
+                let should_interrupt = &|| stop_traversal.load(Ordering::Relaxed) || should_interrupt();
                 let index_entries = util::index_entries_sorted_by_offset_ascending(
+                    pack.decode_limits().max_decode_workspace_bytes,
                     self,
                     &mut progress.add_child_with_id(
                         "collecting sorted index".into(),
                         ProgressId::CollectSortedIndexEntries.into(),
                     ),
-                    pack.alloc_limit_bytes,
                 )?;
 
                 let (chunk_size, thread_limit, available_cores) =
@@ -170,7 +172,7 @@ where
                             progress.inc();
                             let Some(stat) = result? else { continue };
                             stats.push(stat);
-                            if should_interrupt.load(Ordering::Relaxed) {
+                            if should_interrupt() {
                                 break;
                             }
                         }

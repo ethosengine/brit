@@ -1,9 +1,8 @@
-use std::sync::atomic::AtomicBool;
-
-use crate::status::{OwnedOrStaticAtomicBool, Platform, Submodule, UntrackedFiles, index_worktree, tree_index};
+use crate::status::{Platform, Submodule, UntrackedFiles, index_worktree, tree_index};
 
 /// Builder
-impl<Progress> Platform<'_, Progress>
+#[cfg_attr(feature = "parallel", expect(clippy::elidable_lifetime_names))]
+impl<'repo, Progress> Platform<'repo, Progress>
 where
     Progress: gix_utils::progress::Progress,
 {
@@ -11,6 +10,7 @@ where
     /// The directory walk is used to find untracked files or ignored files.
     ///
     /// `cb` will be able to run builder-methods on the passed dirwalk options.
+    /// See [`index_worktree::Options::dirwalk_options`] for how deletion mode is used.
     pub fn dirwalk_options(mut self, cb: impl FnOnce(crate::dirwalk::Options) -> crate::dirwalk::Options) -> Self {
         if let Some(opts) = self.index_worktree_options.dirwalk_options.take() {
             self.index_worktree_options.dirwalk_options = Some(cb(opts));
@@ -41,23 +41,19 @@ where
         self.dirwalk_options(|cb| cb.emit_untracked(mode))
     }
 
-    /// Set the interrupt flag to `should_interrupt`, which typically is an application-wide flag
-    /// that is ultimately controlled by user interrupts.
+    /// Set the predicate that requests cancellation by returning `true`.
     ///
-    /// If it is `true`, the iteration will stop immediately.
-    pub fn should_interrupt_shared(mut self, should_interrupt: &'static AtomicBool) -> Self {
-        self.should_interrupt = Some(OwnedOrStaticAtomicBool::Shared(should_interrupt));
-        self
-    }
-
-    /// Set the interrupt flag to `should_interrupt`, as controlled by the caller.
-    ///
-    /// If it is `true`, the iteration will stop immediately.
-    pub fn should_interrupt_owned(mut self, should_interrupt: std::sync::Arc<AtomicBool>) -> Self {
-        self.should_interrupt = Some(OwnedOrStaticAtomicBool::Owned {
-            flag: should_interrupt,
-            private: false,
-        });
+    /// Keep returning `true` until the scan stops. See [`Iter`](super::Iter) for details.
+    pub fn should_interrupt(
+        mut self,
+        #[cfg(feature = "parallel")] should_interrupt: impl Fn() -> bool + Send + Sync + 'static,
+        #[cfg(not(feature = "parallel"))] should_interrupt: impl Fn() -> bool + Sync + 'repo,
+    ) -> Self {
+        #[cfg(feature = "parallel")]
+        let should_interrupt = std::sync::Arc::new(should_interrupt);
+        #[cfg(not(feature = "parallel"))]
+        let should_interrupt = Box::new(should_interrupt);
+        self.should_interrupt = Some(should_interrupt);
         self
     }
 

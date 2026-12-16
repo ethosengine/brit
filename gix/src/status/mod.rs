@@ -1,6 +1,11 @@
 pub use gix_status as plumbing;
 
-use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault, util::OwnedOrStaticAtomicBool};
+use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault};
+
+#[cfg(feature = "parallel")]
+type Interrupt<'repo> = std::sync::Arc<dyn Fn() -> bool + Send + Sync + 'static>;
+#[cfg(not(feature = "parallel"))]
+type Interrupt<'repo> = Box<dyn Fn() -> bool + Sync + 'repo>;
 
 /// A structure to hold options configuring the status request, which can then be turned into an iterator.
 pub struct Platform<'repo, Progress>
@@ -14,15 +19,15 @@ where
     submodules: Submodule,
     index_worktree_options: index_worktree::Options,
     tree_index_renames: tree_index::TrackRenames,
-    should_interrupt: Option<OwnedOrStaticAtomicBool>,
+    should_interrupt: Option<Interrupt<'repo>>,
 }
 
 /// How to obtain a submodule's status.
 #[derive(Copy, Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub enum Submodule {
-    /// Use the `diff.submoduleIgnore` configuration to determine, or if not set,
-    /// use the submodule's own ['ignore' value](crate::Submodule::ignore) to determine
-    /// which submodules participate in the status query, and to which extent.
+    /// Use an eligible `diff.ignoreSubmodules` setting or fall back to the submodule's own
+    /// [`ignore` value](crate::Submodule::ignore) to determine which submodules participate
+    /// in the status query and to what extent.
     AsConfigured {
         /// If `true`, default `false`, the computation will stop once the first in a ladder operations
         /// ordered from cheap to expensive shows that the submodule is dirty.
@@ -132,7 +137,8 @@ pub mod is_dirty {
         /// * the working tree was changed in comparison to the index
         /// * submodules are taken in consideration, along with their `ignore` and `isActive` configuration
         ///
-        /// Note that *untracked files* do *not* affect this flag.
+        /// Untracked files do not affect this flag. If no change can be established and a tracked
+        /// entry could not be checked, return its error.
         // TODO(performance): this could be its very own implementation with parallelism and the special:
         //                    stop once there is a change flag, but without using the iterator for
         //                    optimal resource usage.
@@ -141,14 +147,13 @@ pub mod is_dirty {
                 let head_tree_id = self.head_tree_id_or_empty()?;
                 let mut index_is_dirty = false;
 
-                // The default pathspec would limit the comparison to the prefix of the current working directory.
+                // Check the whole repository even when called from a subdirectory.
                 let mut pathspec = self
                     .pathspec(
-                        false, /* this forces the status from the root, ignoring the prefix/CWD */
                         None::<&str>,
-                        false,
                         &gix_index::State::new(self.object_hash()),
                         gix_worktree::stack::state::attributes::Source::IdMapping,
+                        Default::default(),
                     )
                     .expect("Impossible for this to fail without patterns");
                 // Run this first as there is a high likelihood to find something, and it's very fast.
@@ -166,18 +171,23 @@ pub mod is_dirty {
                     return Ok(true);
                 }
             }
-            let is_dirty = self
+            let iter = self
                 .status(gix_utils::progress::Discard)?
                 .index_worktree_rewrites(None)
                 .index_worktree_submodules(crate::status::Submodule::AsConfigured { check_dirty: true })
                 .index_worktree_options_mut(|opts| {
                     opts.dirwalk_options = None;
                 })
-                .into_index_worktree_iter(Vec::new())?
-                .take_while(std::result::Result::is_ok)
-                .next()
-                .is_some();
-            Ok(is_dirty)
+                .into_index_worktree_iter(Vec::new())?;
+            let mut incomplete = None;
+            for item in iter {
+                match item {
+                    Ok(_) => return Ok(true),
+                    Err(err) if err.error().is::<gix_status::EntryError>() => incomplete = Some(err),
+                    Err(err) => return Err(err),
+                }
+            }
+            incomplete.map_or(Ok(false), Err)
         }
     }
 }

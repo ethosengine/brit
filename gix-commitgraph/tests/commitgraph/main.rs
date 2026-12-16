@@ -2,22 +2,23 @@ use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasher,
     io::{BufRead, Cursor},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use gix_commitgraph::{Graph, Parent, Position as GraphPosition};
+use gix_commitgraph::{Graph, Position as GraphPosition};
 use gix_error::{ErrorExt, Message, Result, ResultExt, TestResult};
 use gix_testtools::scripted_fixture_read_only;
 
 mod access;
+mod generation;
 
 #[test]
 fn missing_path_is_not_found() -> gix_testtools::TestResult {
     let dir = gix_testtools::tempfile::tempdir()?;
-    let err = gix_commitgraph::at(dir.path().join("missing"), gix_testtools::object_hash(), None)
+    let err = gix_commitgraph::at(dir.path().join("missing"), gix_testtools::object_hash())
         .err()
         .expect("a missing path cannot contain a commit-graph");
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(dir.path()).to_string_lossy(), "<tmp>")]), "callers can distinguish a missing optional cache from other failures", @"
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(dir.path()).to_string_lossy(), "<tmp>")]), "callers can distinguish a missing optional commit-graph from other failures", @"
     Could not access commit-graph path at \"<tmp>/missing\"
 
     Caused by:
@@ -25,7 +26,7 @@ fn missing_path_is_not_found() -> gix_testtools::TestResult {
     ");
     assert!(
         err.is_not_found(),
-        "callers can distinguish a missing optional cache from other failures"
+        "callers can distinguish a missing optional commit-graph from other failures"
     );
     Ok(())
 }
@@ -117,14 +118,18 @@ pub fn graph_and_expected_named(
     let repo_dir = scripted_fixture_read_only(script_path)
         .expect("script succeeds all the time")
         .join(name);
-    let expected = inspect_refs(&repo_dir, refs);
+    graph_and_expected_at(&repo_dir, refs)
+}
+
+fn graph_and_expected_at(repo_dir: &Path, refs: &[&'static str]) -> (Graph, HashMap<String, RefInfo>) {
+    let expected = inspect_refs(repo_dir, refs);
     let cg = Graph::from_info_dir(
         &repo_dir.join(".git").join("objects").join("info"),
         gix_testtools::object_hash(),
     )
     .expect("graph present and valid");
     assert!(
-        cg.generation_numbers_available(),
+        cg.generation_order().topological().allows_cutoffs(),
         "Git computes generations in every layer of these fixtures"
     );
     let object_hash = cg.object_hash();
@@ -136,6 +141,12 @@ pub fn graph_and_expected_named(
     );
 
     (cg, expected)
+}
+
+fn fixture_with_corrected_dates(script: &str) -> TestResult<Option<PathBuf>> {
+    // Git 2.36 replaced GDAT and GDOV with GDA2 and GDO2.
+    gix_testtools::scripted_fixture_read_only_with_git_version(script, |version| version >= (2, 36, 0))
+        .map_err(Into::into)
 }
 
 pub struct RefInfo {
@@ -353,39 +364,6 @@ fn extra_edge_indices_cannot_overflow_or_run_past_the_chunk() -> TestResult {
 }
 
 #[test]
-fn parent_buffer_allocations_respect_the_limit() -> TestResult {
-    let repo = gix_testtools::scripted_fixture_writable("octopus_merges.sh")?;
-    let info = repo.path().join(".git/objects/info");
-    let data = std::fs::read(info.join("commit-graph"))?;
-    let parent_bytes = (chunk_range(&data, *b"EDGE")?.len() / 4 + 1) * 2 * std::mem::size_of::<Result<Parent>>();
-    for path in [&info, &info.join("commit-graph")] {
-        let err = Graph::at(path, gix_testtools::object_hash(), Some(1))
-            .err()
-            .expect("a tiny limit rejects EDGE-derived parent buffers");
-        assert!(
-            err.classify().any(|classification| classification.class()
-                == gix_error::Class::ResourceExhaustion(gix_error::ResourceExhaustionKind::AllocationLimit)),
-            "excessive parent data is a resource limit failure"
-        );
-        assert!(
-            Graph::at(path, gix_testtools::object_hash(), Some(parent_bytes - 1)).is_err(),
-            "a capacity estimate just above the limit is rejected"
-        );
-        assert!(
-            gix_commitgraph::at(path, gix_testtools::object_hash(), Some(1)).is_err(),
-            "the crate-level constructor forwards the allocation limit"
-        );
-        for limit in [None, Some(parent_bytes)] {
-            let graph = Graph::at(path, gix_testtools::object_hash(), limit)?;
-            graph.verify_integrity(|_| Ok::<_, Message>(()))?;
-            gix_commitgraph::at(path, gix_testtools::object_hash(), limit)?
-                .verify_integrity(|_| Ok::<_, Message>(()))?;
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn split_parents_cannot_point_into_later_files() -> TestResult {
     let data = fixture_commit_graph_bytes("single_commit.sh")?;
     let file = mapped_file(&data, "commit-graph")?;
@@ -486,13 +464,11 @@ fn graph_constructors_require_the_desired_hash_kind() -> TestResult {
     std::fs::write(graphs.join("commit-graph-chain"), format!("{hash}\n"))?;
 
     for path in [&info, &info.join("commit-graph"), &graphs, &graph_path] {
-        let graph = Graph::at(path, object_hash, None)?;
+        let graph = Graph::at(path, object_hash)?;
         assert_eq!(graph.object_hash(), object_hash, "the requested hash kind is accepted");
         for err in [
-            Graph::at(path, other_kind, None)
-                .err()
-                .expect("the hash kind does not match"),
-            gix_commitgraph::at(path, other_kind, None)
+            Graph::at(path, other_kind).err().expect("the hash kind does not match"),
+            gix_commitgraph::at(path, other_kind)
                 .err()
                 .expect("the crate-level constructor forwards the hash kind"),
         ] {
@@ -609,7 +585,7 @@ fn initialization_io_errors_keep_their_sources() -> TestResult {
     let missing = dir.path().join("missing");
     for err in [
         gix_commitgraph::File::at(&missing).expect_err("the graph file does not exist"),
-        Graph::at(&missing, gix_testtools::object_hash(), None)
+        Graph::at(&missing, gix_testtools::object_hash())
             .err()
             .expect("the graph path does not exist"),
         Graph::from_commit_graphs_dir(dir.path(), gix_testtools::object_hash())
@@ -658,6 +634,16 @@ fn empty_graph_inputs_differ_from_empty_stored_chains() -> TestResult {
         "Commit-graph must contain at least one file",
         "the constructor diagnostic remains the cause"
     );
+    Ok(())
+}
+
+#[test]
+fn file_verification_reports_generation_bounds() -> TestResult {
+    let data = fixture_commit_graph_bytes("single_parent.sh")?;
+    let file = mapped_file(&data, "commit-graph")?;
+    let stats = file.traverse(|_| Ok(()))?;
+    assert_eq!(stats.min_generation.get(), 1, "the root has generation 1");
+    assert_eq!(stats.max_generation.get(), 2, "the tip has generation 2");
     Ok(())
 }
 
@@ -719,6 +705,32 @@ fn verification_errors_classify_data_not_uncomputed_generations() -> TestResult 
             "verification reaches the intended check rather than a checksum mismatch: {err}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn verification_rejects_corrected_dates_that_disagree_with_parents() -> TestResult {
+    let Some(repo) = fixture_with_corrected_dates("single_parent.sh")? else {
+        return Ok(());
+    };
+    let mut data = std::fs::read(repo.join(".git/objects/info/commit-graph"))?;
+    let file = mapped_file(&data, "commit-graph")?;
+    let child = file
+        .iter_commits()
+        .find(|commit| commit.generation().get() == 2)
+        .expect("the fixture has one child");
+    let offset = chunk_range(&data, *b"GDA2")?.start + child.position().0 as usize * 4;
+    let date_offset = u32::from_be_bytes(data[offset..offset + 4].try_into()?);
+    // Keep the date valid and strictly above its parent's, but break the recurrence by one.
+    data[offset..offset + 4].copy_from_slice(&(date_offset + 1).to_be_bytes());
+    update_checksum(&mut data)?;
+    let file = mapped_file(&data, "commit-graph")?;
+    file.verify_checksum()?;
+    let graph = Graph::new(vec![file])?;
+    let err = graph
+        .verify_integrity(|_| Ok::<_, Message>(()))
+        .expect_err("a monotonic date is not necessarily the correct date");
+    assert!(err.is_corrupted(), "an incorrect stored v2 date is corruption: {err}");
     Ok(())
 }
 
@@ -876,8 +888,8 @@ fn processor_errors_keep_their_classes_and_sources() -> TestResult {
 }
 
 fn fixture_commit_graph_bytes(script: &str) -> TestResult<Vec<u8>> {
-    let repo = gix_testtools::scripted_fixture_writable(script)?;
-    Ok(std::fs::read(repo.path().join(".git/objects/info/commit-graph"))?)
+    let repo = scripted_fixture_read_only(script)?;
+    Ok(std::fs::read(repo.join(".git/objects/info/commit-graph"))?)
 }
 
 fn mapped_file(data: &[u8], name: &str) -> Result<gix_commitgraph::File> {

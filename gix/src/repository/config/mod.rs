@@ -191,6 +191,10 @@ impl crate::Repository {
     /// of the [`Repository`](crate::Repository). Use [`reload()`](Self::reload()) to discard them and
     /// refresh the snapshot from disk.
     ///
+    /// The decode workspace and pack entry size limits are fixed when the object database is opened.
+    /// To change them, update the on-disk configuration and call [`reload()`](Self::reload()), or use
+    /// [`reload_with()`](Self::reload_with()) with [`Options::config_overrides()`](crate::open::Options::config_overrides()).
+    ///
     /// Values used to locate repository files are fixed when the repository is opened and aren't reapplied by
     /// committing changes here. This includes `core.worktree` and `gitoxide.core.indexFile`; `GIT_DIR` likewise
     /// cannot retarget an existing repository. Reload after changing persisted configuration or open another
@@ -203,11 +207,16 @@ impl crate::Repository {
         }
     }
 
-    /// Return filesystem options as retrieved from the repository configuration.
+    /// Return filesystem options from the repository configuration, with defaults for unset values.
     ///
-    /// Note that these values have not been [probed](gix_fs::Capabilities::probe()).
+    /// If the repository has a worktree but no usable `core.symlinks` value, this method probes symlink support
+    /// when the Git directory isn't fully trusted or a custom configuration section filter is in use.
+    /// The probe attempts to create and remove a temporary symlink at the worktree root.
+    ///
+    /// If the probe is skipped or cannot inspect or remove the symlink, use the platform default for symlink
+    /// support. If it cannot create the symlink, report that symlinks are not supported.
     pub fn filesystem_options(&self) -> Result<gix_fs::Capabilities> {
-        self.config.fs_capabilities()
+        self.config.fs_capabilities(Some(self))
     }
 
     /// Return filesystem options on how to perform stat-checks, typically in relation to the index.
@@ -253,13 +262,13 @@ impl crate::Repository {
         };
 
         let config = &self.config.resolved;
-        let mut trusted = self.filter_config_section();
+        let trusted = self.filter_config_section();
         let mut fallback_active = false;
         let ssh_command = config
-            .string_filter(Core::SSH_COMMAND, &mut trusted)
+            .string_filter(Core::SSH_COMMAND, trusted)
             .or_else(|| {
                 fallback_active = true;
-                config.string_filter(gitoxide::Ssh::COMMAND_WITHOUT_SHELL_FALLBACK, &mut trusted)
+                config.string_filter(gitoxide::Ssh::COMMAND_WITHOUT_SHELL_FALLBACK, trusted)
             })
             .map(|cmd| gix_path::from_bstr(cmd).map(|cmd| cmd.into_owned().into()))
             .transpose()?;
@@ -267,7 +276,7 @@ impl crate::Repository {
             disallow_shell: fallback_active,
             command: ssh_command,
             kind: config
-                .string_filter("ssh.variant", &mut trusted)
+                .string_filter("ssh.variant", trusted)
                 .and_then(|variant| Ssh::VARIANT.try_into_variant(variant).transpose())
                 .transpose()
                 .with_leniency(self.options.lenient_config)?,
@@ -283,12 +292,8 @@ impl crate::Repository {
         use crate::config::{cache::util::ApplyLeniency, tree::gitoxide};
 
         let pathspec_boolean = |key: &'static config::tree::keys::Boolean| {
-            key.enrich_error(
-                self.config
-                    .resolved
-                    .boolean_filter(key, &mut self.filter_config_section()),
-            )
-            .with_leniency(self.config.lenient_config)
+            key.enrich_error(self.config.resolved.boolean_filter(key, self.filter_config_section()))
+                .with_leniency(self.config.lenient_config)
         };
 
         Ok(gix_command::Context {
@@ -335,6 +340,26 @@ mod remote;
 mod transport;
 
 impl crate::Repository {
+    /// Replace the configuration section filter and return the updated repository handle.
+    ///
+    /// Configuration caches are refreshed without reopening the repository, loading additional config files or
+    /// includes, or changing the repository's trust level.
+    ///
+    /// The filter replaces, rather than augments, the existing one.
+    ///
+    /// # Security
+    ///
+    /// Before admitting sections that the default filter would reject, see the security warning in
+    /// [`Options::with_enforced_trust()`](crate::open::Options::with_enforced_trust()).
+    #[doc(alias = "trust override")]
+    pub fn with_config_section_filter(mut self, filter: fn(&gix_config::file::Metadata) -> bool) -> Result<Self> {
+        self.options.filter_config_section = Some(filter);
+        self.config.filter_config_section = filter;
+        let config = self.config.resolved.clone();
+        self.reread_values_and_clear_caches_replacing_config(config)?;
+        Ok(self)
+    }
+
     pub(crate) fn filter_config_section(&self) -> fn(&gix_config::file::Metadata) -> bool {
         self.options
             .filter_config_section

@@ -1376,7 +1376,7 @@ exec /bin/sleep 30
                 fs::metadata(env!("CARGO_BIN_EXE_brit"))?.len(),
                 gix::hash::Kind::Sha256,
                 &mut gix::progress::Discard,
-                &std::sync::atomic::AtomicBool::new(false),
+                || false,
             )?
             .to_string();
             format!("exe.{}", &digest[..12])

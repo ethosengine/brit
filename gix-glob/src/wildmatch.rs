@@ -6,7 +6,14 @@ bitflags! {
     pub struct Mode: u8 {
         /// Let globs like `*` and `?` not match the slash `/` literal, which is useful when matching paths.
         const NO_MATCH_SLASH_LITERAL = 1 << 0;
-        /// Match case insensitively for ascii characters only.
+        /// Fold ASCII case using Git's `wildmatch` rules.
+        ///
+        /// Git lowercases the input and unescaped literals outside brackets, but reads bracket
+        /// members and escaped literals as written. As a result, `[O]` matches neither `o` nor `O`,
+        /// while `[o]` matches both. This quirk is preserved for Git compatibility.
+        ///
+        /// Ranges keep their endpoints as written but also try the uppercase form of an input
+        /// letter, so `[O-O]` matches both `o` and `O`.
         const IGNORE_CASE = 1 << 1;
     }
 }
@@ -52,20 +59,21 @@ pub(crate) mod function {
     /// Setting this limit to something reasonable means less compute time spent on unnecessarily complex patterns, or malicious ones.
     const RECURSION_LIMIT: usize = 64;
 
-    fn match_recursive(pattern: &BStr, text: &BStr, mode: Mode, depth: usize) -> Result {
+    fn match_recursive(
+        pattern: &BStr,
+        text: &BStr,
+        mode: Mode,
+        depth: usize,
+        literal_suffix_len: &mut Option<usize>,
+    ) -> Result {
         if depth == RECURSION_LIMIT {
             return RecursionLimitReached;
         }
         use self::Result::*;
-        let possibly_lowercase = |c: &u8| {
-            if mode.contains(Mode::IGNORE_CASE) {
-                c.to_ascii_lowercase()
-            } else {
-                *c
-            }
-        };
-        let mut p = pattern.iter().map(possibly_lowercase).enumerate().peekable();
-        let mut t = text.iter().map(possibly_lowercase).enumerate();
+        let ignore_case = mode.contains(Mode::IGNORE_CASE);
+        let fold_case = |c: u8| if ignore_case { c.to_ascii_lowercase() } else { c };
+        let mut p = pattern.iter().copied().enumerate().peekable();
+        let mut t = text.iter().copied().map(fold_case).enumerate();
 
         while let Some((mut p_idx, mut p_ch)) = p.next() {
             let (mut t_idx, mut t_ch) = match t.next() {
@@ -110,16 +118,26 @@ pub(crate) mod function {
                                         c == SLASH || (c == BACKSLASH && p.peek().map(|t| t.1) == Some(SLASH))
                                     })
                                 {
-                                    if next.map_or(NoMatch, |(idx, _)| {
-                                        match_recursive(
-                                            pattern[idx + 1..].as_bstr(),
-                                            text[t_idx..].as_bstr(),
-                                            mode,
-                                            depth + 1,
-                                        )
-                                    }) == Match
-                                    {
-                                        return Match;
+                                    if let Some((idx, _)) = next {
+                                        let rest = pattern[idx + 1..].as_bstr();
+                                        let mut text = text[t_idx..].as_bstr();
+                                        // Without a slash, `rest` has to match the last path component,
+                                        // while `**/` matches everything in front of it.
+                                        let is_last_component = !rest.contains(&SLASH);
+                                        let rest_matches_slash =
+                                            rest.starts_with(b"**") && rest.iter().all(|&b| b == STAR);
+                                        if is_last_component && !rest_matches_slash {
+                                            text = text.rfind_byte(SLASH).map_or(text, |pos| text[pos + 1..].as_bstr());
+                                        }
+                                        match match_recursive(rest, text, mode, depth + 1, literal_suffix_len) {
+                                            // `rest` may still match once `**/` matches directories.
+                                            NoMatch | AbortToStarStar if !is_last_component => {}
+                                            NoMatch | AbortToStarStar => return AbortAll,
+                                            // It's a match, the recursion limit, or `rest` can't match anywhere in
+                                            // `text`. Git tries again in the latter case, which takes exponentially
+                                            // longer with each `**/` in a pattern that doesn't match in the end.
+                                            res => return res,
+                                        }
                                     }
                                     match_slash = true;
                                 } else {
@@ -145,7 +163,7 @@ pub(crate) mod function {
                                 }
                                 Some((next_p_idx, next_p_ch)) => {
                                     p_idx = next_p_idx;
-                                    p_ch = next_p_ch;
+                                    p_ch = fold_case(next_p_ch);
                                     if !match_slash && p_ch == SLASH {
                                         match text[t_idx..].find_byte(SLASH) {
                                             Some(distance_to_slash) => {
@@ -177,6 +195,40 @@ pub(crate) mod function {
                         }
                     }
 
+                    let rest = &pattern[p_idx..];
+                    // All recursive pattern slices share the same end. Find the literal suffix once.
+                    if !crate::parse::GLOB_CHARACTERS.contains(&p_ch)
+                        && rest.len()
+                            <= *literal_suffix_len.get_or_insert_with(|| {
+                                pattern
+                                    .iter()
+                                    .rev()
+                                    .position(|b| crate::parse::GLOB_CHARACTERS.contains(b))
+                                    .unwrap_or(pattern.len())
+                            })
+                    {
+                        // The literal `rest` must be the end of the text, with `*` matching everything in front of it.
+                        let text = &text[t_idx..];
+                        let Some(star_len) = text.len().checked_sub(rest.len()) else {
+                            return AbortAll;
+                        };
+                        let (star, end) = text.split_at(star_len);
+                        let is_match = if ignore_case {
+                            rest.eq_ignore_ascii_case(end)
+                        } else {
+                            rest == end
+                        };
+                        return if !is_match {
+                            // The text ends the same no matter where matching starts.
+                            AbortAll
+                        } else if !match_slash && star.contains(&SLASH) {
+                            // This `*` can't match the slash, but a `**` in front of it may skip it.
+                            AbortToStarStar
+                        } else {
+                            Match
+                        };
+                    }
+
                     return loop {
                         if !crate::parse::GLOB_CHARACTERS.contains(&p_ch) {
                             loop {
@@ -203,7 +255,13 @@ pub(crate) mod function {
                                 return if match_slash { AbortAll } else { AbortToStarStar };
                             }
                         }
-                        let res = match_recursive(pattern[p_idx..].as_bstr(), text[t_idx..].as_bstr(), mode, depth + 1);
+                        let res = match_recursive(
+                            pattern[p_idx..].as_bstr(),
+                            text[t_idx..].as_bstr(),
+                            mode,
+                            depth + 1,
+                            literal_suffix_len,
+                        );
                         if res != NoMatch {
                             if !match_slash || res != AbortToStarStar {
                                 return res;
@@ -236,19 +294,16 @@ pub(crate) mod function {
                     let mut next = if negated { p.next() } else { Some((p_idx, p_ch)) };
                     let mut prev_p_ch = 0;
                     let mut matched = false;
-                    let mut p_idx_ofs = 0;
                     loop {
-                        let Some((mut p_idx, mut p_ch)) = next else {
+                        let Some((p_idx, mut p_ch)) = next else {
                             return AbortAll;
                         };
-                        p_idx += p_idx_ofs;
                         match p_ch {
                             BACKSLASH => match p.next() {
                                 Some((_, p_ch)) => {
+                                    prev_p_ch = p_ch;
                                     if p_ch == t_ch {
                                         matched = true;
-                                    } else {
-                                        prev_p_ch = p_ch;
                                     }
                                 }
                                 None => return AbortAll,
@@ -264,41 +319,29 @@ pub(crate) mod function {
                                         None => return AbortAll,
                                     };
                                 }
-                                if t_ch <= p_ch && t_ch >= prev_p_ch {
+                                if (prev_p_ch..=p_ch).contains(&t_ch) {
                                     matched = true;
-                                } else if mode.contains(Mode::IGNORE_CASE) && t_ch.is_ascii_lowercase() {
-                                    let t_ch_upper = t_ch.to_ascii_uppercase();
-                                    if (t_ch_upper <= p_ch.to_ascii_uppercase()
-                                        && t_ch_upper >= prev_p_ch.to_ascii_uppercase())
-                                        || (t_ch_upper <= prev_p_ch.to_ascii_uppercase()
-                                            && t_ch_upper >= p_ch.to_ascii_uppercase())
-                                    {
-                                        matched = true;
-                                    }
+                                } else if ignore_case && t_ch.is_ascii_lowercase() {
+                                    matched |= (prev_p_ch..=p_ch).contains(&t_ch.to_ascii_uppercase());
                                 }
                                 prev_p_ch = 0;
                             }
                             BRACKET_OPEN if matches!(p.peek(), Some((_, COLON))) => {
-                                p.next();
-                                while p.next_if(|t| t.1 != BRACKET_CLOSE).is_some() {}
-                                let closing_bracket_idx = match p.next() {
-                                    Some((idx, _)) => idx,
-                                    None => return AbortAll,
+                                let class_start = p_idx + 2;
+                                let Some(closing_bracket_idx) = pattern[class_start..]
+                                    .find_byte(BRACKET_CLOSE)
+                                    .map(|pos| class_start + pos)
+                                else {
+                                    return AbortAll;
                                 };
-                                const BRACKET__COLON__BRACKET: usize = 3;
-                                if closing_bracket_idx.saturating_sub(p_idx) < BRACKET__COLON__BRACKET
-                                    || pattern[closing_bracket_idx - 1] != COLON
-                                {
+                                if closing_bracket_idx == class_start || pattern[closing_bracket_idx - 1] != COLON {
+                                    // Without `:]`, Git treats `[` and what follows it as ordinary members of the set.
                                     if t_ch == BRACKET_OPEN {
                                         matched = true;
                                     }
-                                    if p_idx > pattern.len() {
-                                        return AbortAll;
-                                    }
-                                    p = pattern[p_idx..].iter().map(possibly_lowercase).enumerate().peekable();
-                                    p_idx_ofs += p_idx;
                                 } else {
-                                    let class = &pattern.as_bytes()[p_idx + 2..closing_bracket_idx - 1];
+                                    while p.next_if(|(idx, _)| *idx <= closing_bracket_idx).is_some() {}
+                                    let class = &pattern.as_bytes()[class_start..closing_bracket_idx - 1];
                                     match class {
                                         b"alnum" => {
                                             if t_ch.is_ascii_alphanumeric() {
@@ -352,9 +395,7 @@ pub(crate) mod function {
                                             }
                                         }
                                         b"upper" => {
-                                            if t_ch.is_ascii_uppercase()
-                                                || mode.contains(Mode::IGNORE_CASE) && t_ch.is_ascii_lowercase()
-                                            {
+                                            if t_ch.is_ascii_uppercase() || ignore_case && t_ch.is_ascii_lowercase() {
                                                 matched = true;
                                             }
                                         }
@@ -386,7 +427,7 @@ pub(crate) mod function {
                     continue;
                 }
                 non_glob_ch => {
-                    if non_glob_ch != t_ch {
+                    if fold_case(non_glob_ch) != t_ch {
                         return NoMatch;
                     } else {
                         continue;
@@ -401,7 +442,7 @@ pub(crate) mod function {
     ///
     /// `mode` can be used to adjust the way the matching is performed.
     pub fn wildmatch(pattern: &BStr, value: &BStr, mode: Mode) -> bool {
-        let res = match_recursive(pattern, value, mode, 0);
+        let res = match_recursive(pattern, value, mode, 0, &mut None);
         if res == Result::RecursionLimitReached {
             gix_trace::error!("Recursion limit of {} reached for pattern '{pattern}'", RECURSION_LIMIT);
         }

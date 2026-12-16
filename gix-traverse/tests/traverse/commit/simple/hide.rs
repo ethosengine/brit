@@ -1,6 +1,9 @@
 use super::*;
 use crate::Result;
-use crate::util::{CountingFind, commit_graph, fixture, odb_at, rev_list_baseline, unseen_generation_fixture};
+use crate::util::{
+    CORRECTED_DATE_GRAPHS, CountingFind, assert_commit_graph_metadata, commit_graph, corrected_dates_fixture, fixture,
+    odb_at, rev_list_baseline, unseen_generation_fixture,
+};
 use std::{cell::Cell, rc::Rc};
 
 fn assert_simple_repo_graph(repo_dir: &std::path::Path) -> Result {
@@ -35,7 +38,7 @@ fn disjoint_hidden_and_interesting() -> gix_testtools::TestResult {
     let hidden = [hex_to_id("b5665181bf4c338ab16b10da0524d81b96aff209")]; // a3
     let baseline = rev_list_baseline(&repo_dir, "rev-list")?;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both([tip], &odb, sorting, Parents::All, hidden)?;
         assert_eq!(
             result, baseline,
@@ -55,7 +58,7 @@ fn all_hidden() -> gix_testtools::TestResult {
     // The start positions are also declared hidden, so nothing should be visible.
     let hidden = tips;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both(tips, &odb, sorting, Parents::All, hidden)?;
         assert!(result.is_empty(), "sorting = {sorting:?}");
     }
@@ -72,7 +75,7 @@ fn some_hidden_and_all_hidden() -> gix_testtools::TestResult {
     let tip_c2 = hex_to_id("ad33ff2d0c4fc77d56b5fbff6f86f332fe792d83");
     let hidden_c5 = hex_to_id("0edb95c0c0d9933d88f532ec08fcd405d0eee882");
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both([tip_c2], &odb, sorting, Parents::All, [hidden_c5])?;
         assert!(
             result.is_empty(),
@@ -91,7 +94,7 @@ fn some_hidden_and_all_hidden() -> gix_testtools::TestResult {
         hex_to_id("0edb95c0c0d9933d88f532ec08fcd405d0eee882"), // c5
     ];
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both([tip_merge], &odb, sorting, Parents::All, hidden_branches)?;
         assert_eq!(result, expected, "sorting = {sorting:?}");
     }
@@ -130,7 +133,7 @@ fn skewed_dates_do_not_expose_hidden_ancestors() -> gix_testtools::TestResult {
         ),
     ] {
         let baseline = rev_list_baseline(&repo_dir, baseline_name)?;
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for parents in [Parents::All, Parents::First] {
                 assert_eq!(
                     traverse_both(visible.clone(), &odb, sorting, parents, hidden.clone())?,
@@ -159,7 +162,7 @@ fn skewed_hidden_boundaries_match_git() -> gix_testtools::TestResult {
         let baseline = rev_list_baseline(&repo_dir, "rev-list")?;
         let visible = visible.into_iter().map(|name| commits[name]).collect::<Vec<_>>();
         let hidden = hidden.into_iter().map(|name| commits[name]).collect::<Vec<_>>();
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for parents in [Parents::All, Parents::First] {
                 assert_eq!(
                     traverse_both(visible.clone(), &odb, sorting, parents, hidden.clone())?,
@@ -168,6 +171,53 @@ fn skewed_hidden_boundaries_match_git() -> gix_testtools::TestResult {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn corrected_dates_avoid_expanding_older_hidden_history() -> gix_testtools::TestResult {
+    let dir = corrected_dates_fixture()?;
+    let odb = odb_at(dir.join(".git/objects"))?;
+    let commits = parse_commit_names(&dir)?;
+    let baseline = rev_list_baseline(&dir, "rev-list-past-without-future-m19")?;
+    let visible = [commits["past"]];
+    let hidden = [commits["future"], commits["m19"]];
+    for (name, uses_corrected_dates) in CORRECTED_DATE_GRAPHS {
+        let graph = gix_commitgraph::Graph::from_info_dir(&dir.join(name), gix_testtools::object_hash())?;
+        assert_eq!(
+            graph.generation_order().uses_corrected_commit_dates(),
+            uses_corrected_dates,
+            "{name}: only graphs with v2 data in every layer can use corrected dates"
+        );
+        let mut metadata = Default::default();
+        let actual = Simple::new(visible, &odb)
+            .with_commit_graph(Some(&graph))
+            .hide_with_cache(hidden.to_vec(), &mut metadata)?
+            .collect::<gix_error::Result<Vec<_>>>()?;
+        assert_eq!(
+            actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+            baseline,
+            "{name}: the visible set matches Git"
+        );
+        for info in &actual {
+            assert!(
+                metadata.contains_key(&info.id),
+                "{name}: the visible tip was cached during painting"
+            );
+            assert_commit_graph_metadata(info, Some(&graph), name)?;
+            assert_eq!(
+                info.corrected_commit_date()
+                    .map(gix_commitgraph::CorrectedCommitDate::get),
+                uses_corrected_dates.then_some(4_000_000_001),
+                "{name}: the cached tip's corrected date is one second after its parent, or absent in v1 order"
+            );
+        }
+        assert_eq!(
+            metadata.contains_key(&commits["m18"]),
+            !uses_corrected_dates,
+            "{name}: only v1 depth order expands m19 before past reaches its hidden parent"
+        );
     }
     Ok(())
 }
@@ -199,7 +249,7 @@ fn hidden_tip_with_longer_path_to_shared_ancestor() -> gix_testtools::TestResult
 
     let baseline = rev_list_baseline(&repo_path, "rev-list")?;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse([tip_a], &odb, sorting, Parents::All, [hidden_h])?;
         assert_eq!(
             result, baseline,
@@ -237,7 +287,7 @@ fn interesting_tip_with_longer_path_to_shared_ancestor() -> gix_testtools::TestR
 
     let baseline = rev_list_baseline(&repo_path, "rev-list")?;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse([tip_a], &odb, sorting, Parents::All, [hidden_h])?;
         assert_eq!(
             result, baseline,
@@ -259,7 +309,6 @@ fn without_commit_graph_still_hides_single_visible_tip_correctly() -> gix_testto
     let result: Vec<_> = Simple::new([tip_c2], &odb)
         .sorting(Sorting::BreadthFirst)?
         .parents(Parents::All)
-        .commit_graph(None)
         .hide([hidden_c5])?
         .map(|res| res.map(|info| info.id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -289,7 +338,6 @@ fn commit_graph_reduces_odb_lookups_when_hidden_tips_cover_visible_tips() -> gix
     )
     .sorting(Sorting::BreadthFirst)?
     .parents(Parents::All)
-    .commit_graph(None)
     .hide([hidden_c5])?
     .map(|res| res.map(|info| info.id))
     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -303,7 +351,7 @@ fn commit_graph_reduces_odb_lookups_when_hidden_tips_cover_visible_tips() -> gix
     )
     .sorting(Sorting::BreadthFirst)?
     .parents(Parents::All)
-    .commit_graph(commit_graph(odb.store_ref()))
+    .with_commit_graph(commit_graph(odb.store_ref()))
     .hide([hidden_c5])?
     .map(|res| res.map(|info| info.id))
     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -332,19 +380,20 @@ fn hide_and_commit_graph_call_order_do_not_matter() -> gix_testtools::TestResult
         hex_to_id("48e8dac19508f4238f06c8de2b10301ce64a641c"),
         hex_to_id("66a309480201c4157b0eae86da69f2d606aadbe7"),
     ];
+    let graph = commit_graph(odb.store_ref());
 
     let hide_then_graph: Vec<_> = Simple::new([tip_merge], &odb)
         .sorting(Sorting::BreadthFirst)?
         .parents(Parents::All)
         .hide(hidden_branches)?
-        .commit_graph(commit_graph(odb.store_ref()))
+        .with_commit_graph(graph.as_ref())
         .map(|res| res.map(|info| info.id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let graph_then_hide: Vec<_> = Simple::new([tip_merge], &odb)
         .sorting(Sorting::BreadthFirst)?
         .parents(Parents::All)
-        .commit_graph(commit_graph(odb.store_ref()))
+        .with_commit_graph(graph)
         .hide(hidden_branches)?
         .map(|res| res.map(|info| info.id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -366,7 +415,6 @@ fn short_visible_range_does_not_walk_shared_history_without_commit_graph() -> gi
             lookups: Rc::clone(&lookups),
         },
     )
-    .commit_graph(None)
     .hide([commits["shared-63"]])?
     .map(|item| item.map(|info| info.id))
     .collect::<gix_error::Result<Vec<_>>>()?;
@@ -388,7 +436,7 @@ fn merged_visible_range_stops_near_hidden_boundaries() -> gix_testtools::TestRes
             let baseline_name = format!("{baseline_prefix}{suffix}");
             let mut baseline = rev_list_baseline(&repo_dir, &baseline_name)?;
             baseline.sort();
-            for sorting in all_sortings() {
+            for sorting in sorting_variants() {
                 for graph in [None, commit_graph(odb.store_ref())] {
                     let lookups = Rc::new(Cell::new(0));
                     let mut actual = Simple::new(
@@ -400,7 +448,7 @@ fn merged_visible_range_stops_near_hidden_boundaries() -> gix_testtools::TestRes
                     )
                     .sorting(sorting)?
                     .parents(parents)
-                    .commit_graph(graph)
+                    .with_commit_graph(graph)
                     .hide([commits["hidden"]])?
                     .map(|item| item.map(|info| info.id))
                     .collect::<gix_error::Result<Vec<_>>>()?;
@@ -459,7 +507,7 @@ fn assert_hidden_ranges_match_git(repo_name: &str, ranges: &[(&[&str], &[&str], 
             let baseline_name = format!("rev-list-{baseline_prefix}{mode}");
             let mut baseline = rev_list_baseline(&repo_dir, &baseline_name)?;
             baseline.sort();
-            for sorting in all_sortings() {
+            for sorting in sorting_variants() {
                 let mut actual = traverse_both(
                     tip_commit_ids.clone(),
                     &odb,
@@ -533,17 +581,21 @@ fn uncomputed_generations_in_the_commit_graph_match_git() -> gix_testtools::Test
         .commit_by_id(commits["hidden"])
         .expect("the commit-graph contains the hidden tip")
         .generation();
-    assert_eq!(hidden_generation, 0, "the hidden tip has a legacy generation");
+    assert_eq!(
+        hidden_generation,
+        gix_commitgraph::Generation::UNCOMPUTED,
+        "the hidden tip has a legacy generation"
+    );
 
     // The legacy generation is seen on the hidden tip itself, or on the parent of one.
     for hidden in ["hidden", "hidden-child"] {
         let baseline = rev_list_baseline(&repo_dir, &format!("rev-list-{hidden}"))?;
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for graph in [None, Some(load_graph()?)] {
                 let with_graph = graph.is_some();
                 let actual = Simple::new([commits["visible"]], &odb)
                     .sorting(sorting)?
-                    .commit_graph(graph)
+                    .with_commit_graph(graph)
                     .hide([commits[hidden], commits["other"]])?
                     .map(|item| item.map(|info| info.id))
                     .collect::<gix_error::Result<Vec<_>>>()?;
@@ -572,15 +624,24 @@ fn unseen_uncomputed_generation_in_a_split_graph_matches_git() -> gix_testtools:
         || gix_commitgraph::Graph::from_info_dir(&repo_dir.join(".git/objects/info"), gix_testtools::object_hash());
     let graph = load_graph()?;
     assert!(
-        !graph.generation_numbers_available(),
+        !graph.generation_order().topological().allows_cutoffs(),
         "an uncomputed intermediate layer prevents generation-ordered stopping"
     );
+    let root_generation = graph
+        .commit_by_id(commits["A"])
+        .expect("A is in the graph")
+        .generation();
+    assert_eq!(root_generation.get(), 1, "A retains its computed generation");
     assert_eq!(
         graph
             .iter_commits()
             .map(|commit| (commit.id().to_owned(), commit.generation()))
             .collect::<Vec<_>>(),
-        [(commits["A"], 1), (commits["Z"], 0), (commits["H"], 1)],
+        [
+            (commits["A"], root_generation),
+            (commits["Z"], gix_commitgraph::Generation::UNCOMPUTED),
+            (commits["H"], root_generation),
+        ],
         "only the unseen middle layer has uncomputed generations"
     );
     assert!(
@@ -596,12 +657,12 @@ fn unseen_uncomputed_generation_in_a_split_graph_matches_git() -> gix_testtools:
     );
 
     for with_graph in [false, true] {
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for (parents, mode) in [(Parents::All, "all"), (Parents::First, "first")] {
                 let actual = Simple::new([commits["A"]], &odb)
                     .sorting(sorting)?
                     .parents(parents)
-                    .commit_graph(if with_graph { Some(load_graph()?) } else { None })
+                    .with_commit_graph(if with_graph { Some(load_graph()?) } else { None })
                     .hide([commits["H"]])?
                     .map(|item| item.map(|info| info.id))
                     .collect::<gix_error::Result<Vec<_>>>()?;

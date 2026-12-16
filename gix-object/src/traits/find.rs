@@ -1,15 +1,11 @@
 use gix_error::Result;
 /// Check if an object is present in an object store.
 pub trait Exists {
-    /// Returns `true` if the object exists in the database.
-    fn exists(&self, id: &gix_hash::oid) -> bool;
-
-    /// Check presence while retaining lookup failures when the store supports them.
-    ///
-    /// The default preserves existing boolean-only stores; implementations with fallible
-    /// metadata access should override this method rather than report an error as absence.
+    /// Returns `Ok(true)` if the object exists in the database, or an error if the lookup fails.
+    fn exists(&self, id: &gix_hash::oid) -> Result<bool>;
+    /// Check existence, retaining lookup failures.
     fn try_exists(&self, id: &gix_hash::oid) -> Result<bool> {
-        Ok(self.exists(id))
+        self.exists(id)
     }
 }
 
@@ -52,7 +48,7 @@ mod _impls {
     where
         T: crate::Exists,
     {
-        fn exists(&self, id: &oid) -> bool {
+        fn exists(&self, id: &oid) -> Result<bool> {
             (*self).exists(id)
         }
         fn try_exists(&self, id: &oid) -> Result<bool> {
@@ -96,7 +92,7 @@ mod _impls {
     where
         T: crate::Exists,
     {
-        fn exists(&self, id: &oid) -> bool {
+        fn exists(&self, id: &oid) -> Result<bool> {
             self.deref().exists(id)
         }
         fn try_exists(&self, id: &oid) -> Result<bool> {
@@ -108,7 +104,7 @@ mod _impls {
     where
         T: crate::Exists,
     {
-        fn exists(&self, id: &oid) -> bool {
+        fn exists(&self, id: &oid) -> Result<bool> {
             self.deref().exists(id)
         }
         fn try_exists(&self, id: &oid) -> Result<bool> {
@@ -156,7 +152,7 @@ mod _impls {
     where
         T: crate::Exists,
     {
-        fn exists(&self, id: &oid) -> bool {
+        fn exists(&self, id: &oid) -> Result<bool> {
             self.deref().exists(id)
         }
         fn try_exists(&self, id: &oid) -> Result<bool> {

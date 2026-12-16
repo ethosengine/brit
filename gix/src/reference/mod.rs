@@ -21,7 +21,7 @@ pub use edits::{delete, set_target_id};
 impl<'repo> Reference<'repo> {
     /// Returns the attached id we point to, or `None` if this is a symbolic ref.
     pub fn try_id(&self) -> Option<Id<'repo>> {
-        match self.inner.target {
+        match self.inner().target {
             gix_ref::Target::Symbolic(_) => None,
             gix_ref::Target::Object(oid) => oid.to_owned().attach(self.repo).into(),
         }
@@ -47,23 +47,54 @@ impl<'repo> Reference<'repo> {
     /// # Ok(()) }
     /// ```
     pub fn target(&self) -> gix_ref::TargetRef<'_> {
-        self.inner.target.to_ref()
+        self.inner().target.to_ref()
     }
 
     /// Return the reference's full name.
     pub fn name(&self) -> &gix_ref::FullNameRef {
-        self.inner.name.as_ref()
+        self.inner().name.as_ref()
     }
 
-    /// Turn this instances into a stand-alone reference.
-    pub fn detach(self) -> gix_ref::Reference {
-        self.inner
+    /// Borrow the underlying reference.
+    pub fn inner(&self) -> &gix_ref::Reference {
+        self.inner.as_ref().expect("the reference is attached")
+    }
+
+    /// Mutably borrow the underlying reference.
+    pub fn inner_mut(&mut self) -> &mut gix_ref::Reference {
+        self.inner.as_mut().expect("the reference is attached")
+    }
+
+    /// Turn this instance into a stand-alone reference, retaining its name storage.
+    pub fn detach(mut self) -> gix_ref::Reference {
+        self.inner.take().expect("the reference is attached")
+    }
+}
+
+impl Drop for Reference<'_> {
+    fn drop(&mut self) {
+        if let Some(reference) = self.inner.take() {
+            if let gix_ref::Target::Symbolic(name) = reference.target {
+                self.repo.reuse_ref_name(name, self.symbolic_target_from_freelist);
+            }
+            self.repo.reuse_ref_name(reference.name, self.name_from_freelist);
+        }
     }
 }
 
 impl<'repo> Reference<'repo> {
+    /// Return the owning repository.
+    pub fn repo(&self) -> &'repo crate::Repository {
+        self.repo
+    }
+
     pub(crate) fn from_ref(reference: gix_ref::Reference, repo: &'repo crate::Repository) -> Self {
-        Reference { inner: reference, repo }
+        Reference {
+            inner: Some(reference),
+            name_from_freelist: false,
+            symbolic_target_from_freelist: false,
+            repo,
+        }
     }
 }
 
@@ -127,7 +158,8 @@ impl<'repo> Reference<'repo> {
     /// Note that this method mutates `self` in place if it does not already point to a
     /// non-symbolic object.
     pub fn peel_to_id_packed(&mut self, packed: Option<&gix_ref::packed::Buffer>) -> Result<Id<'repo>> {
-        let oid = peel_reference(&mut self.inner, self.repo, packed)?;
+        let repo = self.repo;
+        let oid = peel_reference(self.inner_mut(), repo, packed)?;
         Ok(Id::from_id(oid, self.repo))
     }
 
@@ -199,10 +231,7 @@ impl<'repo> Reference<'repo> {
         kind: gix_object::Kind,
         packed: Option<&gix_ref::packed::Buffer>,
     ) -> Result<Object<'repo>> {
-        let target = self
-            .inner
-            .follow_to_object_packed(&self.repo.refs, packed)?
-            .attach(self.repo);
+        let target = self.follow_to_object_packed(packed)?;
         target.object()?.peel_to_kind(kind)
     }
 
@@ -220,10 +249,11 @@ impl<'repo> Reference<'repo> {
     /// look up `packed` each time, but can reuse it instead.
     #[doc(alias = "resolve", alias = "git2")]
     pub fn follow_to_object_packed(&mut self, packed: Option<&gix_ref::packed::Buffer>) -> Result<Id<'repo>> {
+        let repo = self.repo;
         Ok(self
-            .inner
-            .follow_to_object_packed(&self.repo.refs, packed)?
-            .attach(self.repo))
+            .inner_mut()
+            .follow_to_object_packed(&repo.refs, packed)?
+            .attach(repo))
     }
 
     /// Follow this symbolic reference one level and return the ref it refers to.
@@ -243,16 +273,18 @@ impl<'repo> Reference<'repo> {
     /// # Ok(()) }
     /// ```
     pub fn follow(&self) -> Option<Result<Reference<'repo>>> {
-        self.inner.follow(&self.repo.refs).map(|res| {
-            res.map(|r| Reference {
-                inner: r,
-                repo: self.repo,
-            })
-        })
+        self.inner()
+            .follow(&self.repo.refs)
+            .map(|res| res.map(|r| Reference::from_ref(r, self.repo)))
     }
 }
 
 mod impls {
+    use std::{
+        cmp::Ordering,
+        hash::{Hash, Hasher},
+    };
+
     use gix_ref::{
         FullName, FullNameRef,
         bstr::{BStr, BString},
@@ -264,10 +296,62 @@ mod impls {
         ($other:ty) => {
             impl PartialEq<$other> for Reference<'_> {
                 fn eq(&self, other: &$other) -> bool {
-                    self.inner.eq(other)
+                    self.inner().eq(other)
                 }
             }
         };
+    }
+
+    impl Clone for Reference<'_> {
+        fn clone(&self) -> Self {
+            Reference::from_ref(self.inner().clone(), self.repo)
+        }
+    }
+
+    impl PartialEq for Reference<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.inner() == other.inner()
+        }
+    }
+
+    impl Eq for Reference<'_> {}
+
+    impl Hash for Reference<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.inner().hash(state);
+        }
+    }
+
+    impl PartialOrd for Reference<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Reference<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.inner().cmp(other.inner())
+        }
+    }
+
+    impl_partial_eq!(gix_ref::Reference);
+
+    impl PartialEq<Reference<'_>> for gix_ref::Reference {
+        fn eq(&self, other: &Reference<'_>) -> bool {
+            self == other.inner()
+        }
+    }
+
+    impl PartialOrd<gix_ref::Reference> for Reference<'_> {
+        fn partial_cmp(&self, other: &gix_ref::Reference) -> Option<Ordering> {
+            self.inner().partial_cmp(other)
+        }
+    }
+
+    impl PartialOrd<Reference<'_>> for gix_ref::Reference {
+        fn partial_cmp(&self, other: &Reference<'_>) -> Option<Ordering> {
+            self.partial_cmp(other.inner())
+        }
     }
 
     impl_partial_eq!(str);
@@ -282,7 +366,7 @@ mod impls {
 
     impl std::fmt::Debug for Reference<'_> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            std::fmt::Debug::fmt(&self.inner, f)
+            std::fmt::Debug::fmt(self.inner(), f)
         }
     }
 }
@@ -294,10 +378,19 @@ pub(crate) fn peel_reference(
     repo: &crate::Repository,
     packed: Option<&gix_ref::packed::Buffer>,
 ) -> Result<gix_hash::ObjectId> {
+    peel_with_buffer(reference, repo, packed, &mut repo.empty_reusable_buffer())
+}
+
+fn peel_with_buffer(
+    reference: &mut gix_ref::Reference,
+    repo: &crate::Repository,
+    packed: Option<&gix_ref::packed::Buffer>,
+    reusable: &mut crate::repository::freelist::Buffer<'_>,
+) -> Result<gix_hash::ObjectId> {
     use gix_error::{OptionExt, ResultExt, message};
-    let mut source = None;
-    let mut buffer = gix_object::find::Buffer::default();
-    reference.peel_to_id_packed_with(&repo.refs, packed, &mut |object_id, name| {
+    let source = crate::object::bounded::Source::deferred(repo);
+    let mut buffer = gix_object::find::Buffer::from(std::mem::take(&mut reusable.inner));
+    let result = reference.peel_to_id_packed_with(&repo.refs, packed, &mut |object_id, name| {
         let context = || {
             message("Could not peel reference to an object")
                 .with("object_id", object_id.to_string())
@@ -311,15 +404,7 @@ pub(crate) fn peel_reference(
         if header.kind() != gix_object::Kind::Tag {
             return Ok(None);
         }
-        if source.is_none() {
-            source = Some(crate::object::bounded::Source::new(
-                repo,
-                gix_utils::stream::Budget::new(&std::env::temp_dir()).or_raise(context)?,
-            )?);
-        }
         source
-            .as_ref()
-            .expect("initialized for tag lookup")
             .load(object_id, &mut buffer)
             .or_raise(context)?
             .try_into_tag_iter()
@@ -333,5 +418,7 @@ pub(crate) fn peel_reference(
                 .corrupted()
             })
             .map(Some)
-    })
+    });
+    reusable.inner = buffer.into_owned();
+    result
 }

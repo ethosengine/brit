@@ -1,4 +1,6 @@
-use gix_error::{Result, ResultExt, bail};
+use gix_error::{OptionExt, ResourceExhaustionKind, Result, ResultExt, bail, corruption, message};
+
+use crate::data::{DecodeLimits, Entry};
 
 ///
 pub mod entry;
@@ -6,22 +8,81 @@ pub mod entry;
 pub mod header;
 
 pub(crate) mod bounded;
+/// Convert a declared size to the host's buffer size type without truncation.
+pub(crate) fn decoded_size(size: u64) -> Result<usize> {
+    usize::try_from(size).or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))
+}
 
-/// Check the whole buffer size before growing it, avoiding amortized growth beyond a configured cap.
-pub(crate) fn resize_with_limit(out: &mut Vec<u8>, len: usize, alloc_limit_bytes: Option<usize>) -> Result {
-    if let Some(limit) = alloc_limit_bytes.filter(|limit| len > *limit) {
+impl DecodeLimits {
+    /// Reject a workspace requiring `size` payload bytes if it exceeds [`Self::max_decode_workspace_bytes`].
+    pub fn check_workspace_size(self, size: u64) -> Result<()> {
+        check_size("Decode workspace", size, self.max_decode_workspace_bytes)
+    }
+
+    /// Enforce the inflated entry limit before decoding through a buffer or a stream.
+    pub fn check_entry(self, entry: &Entry) -> Result<()> {
+        check_size("Pack entry", entry.decompressed_size, self.max_entry_bytes)
+    }
+
+    pub(crate) fn entry_size(self, entry: &Entry) -> Result<usize> {
+        self.check_entry(entry)?;
+        decoded_size(entry.decompressed_size)
+    }
+
+    /// Check and return the combined size of the required payload buffers.
+    pub(crate) fn workspace_size(self, sizes: &[usize]) -> Result<usize> {
+        let size = sizes
+            .iter()
+            .try_fold(0usize, |sum, &size| sum.checked_add(size))
+            .ok_or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
+        self.check_workspace_size(size as u64)?;
+        Ok(size)
+    }
+}
+
+fn check_size(what: &str, size: u64, limit: Option<u64>) -> Result<()> {
+    if let Some(limit) = limit
+        && size > limit
+    {
         bail!(
-            gix_error::message!("Pack decode requested {len} bytes: configured allocation limit is {limit} bytes")
+            message!("{what} size exceeds the configured limit")
+                .with("size", size)
+                .with("limit", limit)
                 .allocation_limit()
         );
     }
-    let additional = len.saturating_sub(out.len());
-    if alloc_limit_bytes.is_some() {
-        out.try_reserve_exact(additional)
-    } else {
-        out.try_reserve(additional)
+    Ok(())
+}
+
+/// Decode one complete stream into a reusable vector of the exact output size.
+pub(crate) fn decompress_into_vec(
+    input: &[u8],
+    inflate: &mut gix_zlib::Inflate,
+    size: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    try_resize(out, size)?;
+    decompress_into_slice(input, inflate, out)
+}
+
+/// Decode a complete stream that must produce exactly `out.len()` bytes.
+pub(crate) fn decompress_into_slice(input: &[u8], inflate: &mut gix_zlib::Inflate, out: &mut [u8]) -> Result<usize> {
+    inflate.reset();
+    let (status, consumed, written) = inflate
+        .once(input, out)
+        .or_raise(|| message("Failed to decompress pack entry"))?;
+    if status != gix_zlib::Status::StreamEnd || written != out.len() {
+        bail!(corruption(
+            "Pack entry is truncated: pack entry decompressed size does not match entry header",
+        ));
     }
-    .or_raise(|| {
+    Ok(consumed)
+}
+
+/// Reserve fallibly before growing the output buffer.
+pub(crate) fn try_resize(out: &mut Vec<u8>, len: usize) -> Result {
+    let additional = len.saturating_sub(out.len());
+    out.try_reserve_exact(additional).or_raise(|| {
         gix_error::message!("Pack decode could not allocate a {len}-byte buffer (additional {additional} bytes)")
             .allocation_failure()
     })?;

@@ -108,6 +108,13 @@ fn racy_stat_sizes_remain_untrustworthy_after_serializing_a_new_index() -> TestR
     source.dangerously_push_entry(stat, hash.empty_blob(), Flags::UPTODATE, Mode::FILE, "file".into());
     let mut target = without_metadata(&source);
     target.copy_metadata_from(&source)?;
+    let mut rewritten_in_place = source.clone();
+    rewritten_in_place.invalidate_racy_stat();
+    assert_eq!(
+        rewritten_in_place.entries(),
+        target.entries(),
+        "rewriting and reusing cached stats apply the same racy-entry invalidation"
+    );
     assert_eq!(
         target.entries()[0].stat.size,
         0,
@@ -284,10 +291,13 @@ fn adapted_untracked_caches_match_gits_uncached_listing_after_tracking_changes()
     target.copy_metadata_from(&source)?;
     let temporary = gix_testtools::tempfile::TempDir::new()?;
     let mut index = gix_index::File::from_state(target, temporary.path().join("cached-index"));
-    index.write(gix_index::write::Options {
-        extensions: gix_index::write::Extensions::AllUnconditionally,
-        ..Default::default()
-    })?;
+    index.write(
+        gix_index::write::Options {
+            extensions: gix_index::write::Extensions::AllUnconditionally,
+            ..Default::default()
+        },
+        Default::default(),
+    )?;
     let uncached_path = temporary.path().join("uncached-index");
     let mut uncached_bytes = Vec::new();
     index.write_to(

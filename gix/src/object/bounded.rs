@@ -174,8 +174,8 @@ impl<'repo> Source<'repo> {
 }
 
 impl gix_object::Exists for Source<'_> {
-    fn exists(&self, id: &gix_hash::oid) -> bool {
-        gix_object::Exists::exists(&self.repo.objects, id)
+    fn exists(&self, id: &gix_hash::oid) -> Result<bool> {
+        self.try_exists(id)
     }
     fn try_exists(&self, id: &gix_hash::oid) -> Result<bool> {
         gix_utils::stream::check(&crate::interrupt::IS_INTERRUPTED).or_error()?;

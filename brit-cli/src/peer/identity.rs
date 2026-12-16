@@ -632,8 +632,12 @@ fn execute(cmd: Command) -> Result<Value> {
             }
             let path = enrollment_path(&repo);
             fs::create_dir_all(path.parent().unwrap())?;
-            let mut lock =
-                gix::lock::File::acquire_to_update_resource(&path, gix::lock::acquire::Fail::Immediately, None, 0)?;
+            let mut lock = gix::lock::File::acquire_to_update_resource(
+                &path,
+                gix::lock::acquire::Fail::Immediately,
+                None,
+                Default::default(),
+            )?;
             if let Some(old) = enrolled(&repo)? {
                 ensure!(
                     old.node.root == verified.node.root && verified.ancestors.contains(&old.ancestors[0]),

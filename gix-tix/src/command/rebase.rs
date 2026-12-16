@@ -2,7 +2,6 @@ use std::{
     ffi::{OsStr, OsString},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
 };
 
 use gix::{
@@ -180,7 +179,7 @@ fn prepare(repo: &gix::Repository, args: &Todo) -> Result<todo::Prepared> {
         &hide,
         false,
         &authors,
-        &AtomicBool::new(false),
+        || false,
         |event| {
             match event {
                 Event::Decorations(value) => decorations = value,

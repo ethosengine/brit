@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use gix_config::file::Metadata;
+use gix_config::file::SectionFilter;
 #[cfg(any(feature = "blob-diff", feature = "excludes", feature = "attributes"))]
 use gix_error::ResultExt;
 use gix_lock::acquire::Fail;
@@ -135,7 +135,7 @@ impl Cache {
     pub(crate) fn diff_pipeline_options(&self) -> Result<gix_diff::blob::pipeline::Options> {
         Ok(gix_diff::blob::pipeline::Options {
             large_file_threshold_bytes: self.big_file_threshold()?,
-            fs: self.fs_capabilities()?,
+            fs: self.fs_capabilities(None)?,
         })
     }
 
@@ -213,7 +213,7 @@ impl Cache {
         Ok(Commit::GPG_SIGN
             .enrich_error(
                 self.resolved
-                    .boolean_filter(Commit::GPG_SIGN, &mut self.filter_config_section.clone()),
+                    .boolean_filter(Commit::GPG_SIGN, self.filter_config_section),
             )
             .with_lenient_default_value(self.lenient_config, Some(default))?
             .unwrap_or(default))
@@ -227,10 +227,7 @@ impl Cache {
             .enumerate()
         {
             out[idx] = key
-                .try_into_lock_timeout(
-                    self.resolved
-                        .integer_filter(key, &mut self.filter_config_section.clone()),
-                )
+                .try_into_lock_timeout(self.resolved.integer_filter(key, self.filter_config_section))
                 .with_leniency(self.lenient_config)?
                 .unwrap_or_else(|| Fail::AfterDurationWithBackoff(Duration::from_millis(default_ms)));
         }
@@ -252,7 +249,7 @@ impl Cache {
         match trusted_file_path_with_observer(
             &self.resolved,
             Core::EXCLUDES_FILE,
-            &mut self.filter_config_section.clone(),
+            self.filter_config_section,
             self.lenient_config,
             self.environment,
             current_dir,
@@ -283,7 +280,7 @@ impl Cache {
         trusted_file_path(
             &self.resolved,
             key,
-            &mut self.filter_config_section.clone(),
+            self.filter_config_section,
             self.lenient_config,
             self.environment,
         )
@@ -296,12 +293,52 @@ impl Cache {
         res.with_leniency(self.lenient_config)
     }
 
-    pub(crate) fn fs_capabilities(&self) -> Result<gix_fs::Capabilities> {
+    fn boolean(&self, full_key: &str, key: &'static config::tree::keys::Boolean, default: bool) -> Result<bool> {
+        debug_assert_eq!(
+            full_key,
+            key.logical_name(),
+            "BUG: key name and hardcoded name must match"
+        );
+        Ok(self.boolean_with_filter(key, |_| true)?.unwrap_or(default))
+    }
+
+    fn boolean_with_filter(
+        &self,
+        key: &'static config::tree::keys::Boolean,
+        filter: impl SectionFilter,
+    ) -> Result<Option<bool>> {
+        self.apply_leniency(key.enrich_error(self.resolved.boolean_filter(key, filter)))
+    }
+
+    /// Resolve filesystem capabilities from configuration, optionally probing the worktree for symlink support.
+    ///
+    /// Pass `None` even if a repository is available when the caller does not use `symlink` (for example,
+    /// when it only needs case sensitivity or Unicode normalization), or when it must not write to the
+    /// worktree. The probe creates and removes a temporary symlink. A usable `core.symlinks` setting
+    /// still takes precedence when probing is disabled.
+    ///
+    /// If the configuration filter leaves no usable `core.symlinks` value, probe only when `probe_worktree`
+    /// supplies a repository with a worktree and either its Git directory is not fully trusted or a custom
+    /// configuration section filter is set. If the probe is skipped or returns an error, use the platform
+    /// default for symlink support. An unsuccessful attempt to create the temporary symlink reports no support.
+    pub(crate) fn fs_capabilities(&self, probe_worktree: Option<&crate::Repository>) -> Result<gix_fs::Capabilities> {
         Ok(gix_fs::Capabilities {
-            precompose_unicode: boolean(self, "core.precomposeUnicode", &Core::PRECOMPOSE_UNICODE, false)?,
-            ignore_case: boolean(self, "core.ignoreCase", &Core::IGNORE_CASE, false)?,
-            executable_bit: boolean(self, "core.fileMode", &Core::FILE_MODE, true)?,
-            symlink: boolean(self, "core.symlinks", &Core::SYMLINKS, true)?,
+            precompose_unicode: self.boolean("core.precomposeUnicode", &Core::PRECOMPOSE_UNICODE, false)?,
+            ignore_case: self.boolean("core.ignoreCase", &Core::IGNORE_CASE, false)?,
+            executable_bit: self.boolean("core.fileMode", &Core::FILE_MODE, true)?,
+            symlink: self
+                .boolean_with_filter(&Core::SYMLINKS, self.filter_config_section)?
+                .unwrap_or_else(|| {
+                    probe_worktree
+                        .filter(|repo| {
+                            repo.git_dir_trust() != gix_sec::Trust::Full || repo.options.filter_config_section.is_some()
+                        })
+                        .and_then(|repo| {
+                            let dir = repo.workdir()?;
+                            gix_fs::Capabilities::probe_symlink(&repo.current_dir().join(dir)).ok()
+                        })
+                        .unwrap_or_else(|| gix_fs::Capabilities::default().symlink)
+                }),
         })
     }
 
@@ -309,9 +346,9 @@ impl Cache {
     pub(crate) fn stat_options(&self) -> Result<gix_index::entry::stat::Options> {
         use crate::config::tree::gitoxide;
         Ok(gix_index::entry::stat::Options {
-            trust_ctime: boolean(self, "core.trustCTime", &Core::TRUST_C_TIME, true)?,
-            use_nsec: boolean(self, "gitoxide.core.useNsec", &gitoxide::Core::USE_NSEC, false)?,
-            use_stdev: boolean(self, "gitoxide.core.useStdev", &gitoxide::Core::USE_STDEV, false)?,
+            trust_ctime: self.boolean("core.trustCTime", &Core::TRUST_C_TIME, true)?,
+            use_nsec: self.boolean("gitoxide.core.useNsec", &gitoxide::Core::USE_NSEC, false)?,
+            use_stdev: self.boolean("gitoxide.core.useStdev", &gitoxide::Core::USE_STDEV, false)?,
             check_stat: self
                 .apply_leniency(
                     self.resolved
@@ -331,22 +368,22 @@ impl Cache {
             protect_windows: config::tree::gitoxide::Core::PROTECT_WINDOWS
                 .enrich_error(self.resolved.boolean_filter(
                     config::tree::gitoxide::Core::PROTECT_WINDOWS,
-                    &mut self.filter_config_section.clone(),
+                    self.filter_config_section,
                 ))
                 .with_lenient_default_value(self.lenient_config, Some(IS_WINDOWS))?
                 .unwrap_or(IS_WINDOWS),
             protect_hfs: config::tree::Core::PROTECT_HFS
                 .enrich_error(
                     self.resolved
-                        .boolean_filter(config::tree::Core::PROTECT_HFS, &mut self.filter_config_section.clone()),
+                        .boolean_filter(config::tree::Core::PROTECT_HFS, self.filter_config_section),
                 )
                 .with_lenient_default_value(self.lenient_config, Some(IS_MACOS))?
                 .unwrap_or(IS_MACOS),
             protect_ntfs: config::tree::Core::PROTECT_NTFS
-                .enrich_error(self.resolved.boolean_filter(
-                    config::tree::Core::PROTECT_NTFS,
-                    &mut self.filter_config_section.clone(),
-                ))
+                .enrich_error(
+                    self.resolved
+                        .boolean_filter(config::tree::Core::PROTECT_NTFS, self.filter_config_section),
+                )
                 .with_lenient_default_value(self.lenient_config, Some(ALWAYS_ON_FOR_SAFETY))?
                 .unwrap_or(ALWAYS_ON_FOR_SAFETY),
         })
@@ -365,10 +402,10 @@ impl Cache {
         let thread_limit = self.apply_leniency(
             crate::config::tree::Checkout::WORKERS.try_from_workers(
                 self.resolved
-                    .integer_filter("checkout.workers", &mut self.filter_config_section.clone()),
+                    .integer_filter("checkout.workers", self.filter_config_section),
             ),
         )?;
-        let capabilities = self.fs_capabilities()?;
+        let capabilities = repo.filesystem_options()?;
         let filters = {
             let mut filters = gix_filter::Pipeline::new(
                 repo.command_context()?,
@@ -382,8 +419,7 @@ impl Cache {
             }
             filters
         };
-        let filter_process_delay = if boolean(
-            self,
+        let filter_process_delay = if self.boolean(
             "gitoxide.core.filterProcessDelay",
             &gitoxide::Core::FILTER_PROCESS_DELAY,
             true,
@@ -416,12 +452,7 @@ impl Cache {
     #[cfg(feature = "excludes")]
     pub(crate) fn ignore_pattern_parser(&self) -> Result<gix_ignore::search::Ignore> {
         Ok(gix_ignore::search::Ignore {
-            support_precious: boolean(
-                self,
-                "gitoxide.parsePrecious",
-                &config::tree::Gitoxide::PARSE_PRECIOUS,
-                false,
-            )?,
+            support_precious: self.boolean("gitoxide.parsePrecious", &config::tree::Gitoxide::PARSE_PRECIOUS, false)?,
         })
     }
 
@@ -485,7 +516,7 @@ impl Cache {
         let configured_or_user_attributes = match trusted_file_path_with_observer(
             &self.resolved,
             Core::ATTRIBUTES_FILE,
-            &mut self.filter_config_section.clone(),
+            self.filter_config_section,
             self.lenient_config,
             self.environment,
             current_dir,
@@ -535,9 +566,7 @@ impl Cache {
             .find(|key| key.environment_override().expect("set") == name)
             .expect("we must know all possible input variable names");
 
-            let value = self
-                .resolved
-                .string_filter(key, &mut self.filter_config_section.clone())?;
+            let value = self.resolved.string_filter(key, self.filter_config_section)?;
             match gix_path::from_bstr(value) {
                 Ok(value) => Some(value.into_owned().into()),
                 Err(err) => {
@@ -583,10 +612,10 @@ impl Cache {
 pub(crate) fn config_lock_timeout(
     config: &gix_config::File,
     lenient: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Fail> {
     Core::CONFIG_LOCK_TIMEOUT
-        .try_into_lock_timeout(config.integer_filter(Core::CONFIG_LOCK_TIMEOUT, &mut filter_config_section))
+        .try_into_lock_timeout(config.integer_filter(Core::CONFIG_LOCK_TIMEOUT, filter_config_section))
         .with_leniency(lenient)
         .map(|value| value.unwrap_or_else(|| Fail::from(Duration::from_millis(1000))))
 }
@@ -594,17 +623,17 @@ pub(crate) fn config_lock_timeout(
 fn compression(
     config: &gix_config::File,
     lenient: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
     key: &'static config::tree::keys::Compression,
     default: gix_zlib::Compression,
 ) -> Result<gix_zlib::Compression> {
     let level = match key
-        .try_into_compression(config.integer_filter(key, &mut filter_config_section))
+        .try_into_compression(config.integer_filter(key, filter_config_section))
         .with_leniency(lenient)?
     {
         Some(level) => Some(level),
         None => Core::COMPRESSION
-            .try_into_compression(config.integer_filter(Core::COMPRESSION, &mut filter_config_section))
+            .try_into_compression(config.integer_filter(Core::COMPRESSION, filter_config_section))
             .with_leniency(lenient)?,
     };
     Ok(level.unwrap_or(default))
@@ -641,7 +670,7 @@ pub(crate) fn pack_compression(
 pub(crate) fn trusted_file_path(
     config: &gix_config::File,
     key: impl gix_config::AsKey,
-    filter: impl FnMut(&Metadata) -> bool,
+    filter: impl SectionFilter,
     lenient_config: bool,
     environment: crate::open::permissions::Environment,
 ) -> Result<Option<PathBuf>> {
@@ -666,7 +695,7 @@ pub(crate) fn trusted_file_path(
 fn trusted_file_path_with_observer(
     config: &gix_config::File,
     key: impl gix_config::AsKey,
-    filter: impl FnMut(&Metadata) -> bool,
+    filter: impl SectionFilter,
     lenient_config: bool,
     environment: crate::open::permissions::Environment,
     current_dir: Option<&std::path::Path>,
@@ -706,15 +735,4 @@ fn trusted_file_path_with_observer(
 
 pub(crate) fn home_dir(environment: crate::open::permissions::Environment) -> Option<PathBuf> {
     gix_path::env::home_dir().and_then(|path| environment.home.check_opt(path))
-}
-
-fn boolean(me: &Cache, full_key: &str, key: &'static config::tree::keys::Boolean, default: bool) -> Result<bool> {
-    debug_assert_eq!(
-        full_key,
-        key.logical_name(),
-        "BUG: key name and hardcoded name must match"
-    );
-    Ok(me
-        .apply_leniency(key.enrich_error(me.resolved.boolean(full_key)))?
-        .unwrap_or(default))
 }

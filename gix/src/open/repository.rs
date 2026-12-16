@@ -3,17 +3,13 @@ use gix_error::{ErrorExt, ResultExt, bail, message, not_found, validation};
 use gix_object::bstr::ByteSlice;
 use gix_parallel::OwnShared;
 use gix_path::RelativePath;
+use gix_sec::Trust;
 use std::path::Path;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
-    ffi::OsStr,
-    path::PathBuf,
-};
+use std::{borrow::Cow, collections::BTreeMap, ffi::OsStr, path::PathBuf};
 
-use super::Options;
+use super::{Options, RelatedRepositoryKind, RepositoryTrust, related_repository_skipped};
 use crate::{
-    Error, Result, ThreadSafeRepository,
+    Error, Repository, Result, ThreadSafeRepository,
     bstr::BString,
     config,
     config::{
@@ -63,9 +59,10 @@ impl ThreadSafeRepository {
     /// `options` for fine-grained control.
     /// Empty `core.worktree` values include their bytes as `input` [metadata](gix_error::Error::metadata()).
     ///
-    /// Unless trust is set explicitly with [`Options::with_trust()`], its initial level comes from ownership of the
-    /// candidate path (`path` or `path/.git`) before resolving a possible gitfile. Ownership checks of the resolved
-    /// git directory, common directory, and existing worktree can then only lower this level.
+    /// By default, initial trust comes from ownership of the candidate path (`path` or `path/.git`) before resolving
+    /// a possible gitfile. Ownership checks of the resolved Git directory, common directory, and existing worktree
+    /// can lower this level. Use [`Options::with_trust()`] to set the initial level or
+    /// [`Options::with_enforced_trust()`] to set the final level.
     /// Use [`crate::discover()`] if options such as permissions should also be selected according to ownership.
     ///
     /// Opening an absolute Git directory keeps repository paths absolute. The selected index path is always absolute,
@@ -78,10 +75,17 @@ impl ThreadSafeRepository {
     ///
     /// Note that opening a repository for implementing custom hooks is also handle specifically in
     /// [`open_with_environment_overrides()`][Self::open_with_environment_overrides()].
-    pub fn open_opts(path: impl Into<PathBuf>, mut options: Options) -> Result<Self> {
+    pub fn open_opts(path: impl Into<PathBuf>, options: Options) -> Result<Self> {
+        Self::open_opts_inner(path.into(), options, None)
+    }
+
+    pub(crate) fn open_opts_inner(
+        path: PathBuf,
+        mut options: Options,
+        related: Option<(&Repository, RelatedRepositoryKind)>,
+    ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::open()");
         let (path, kind) = {
-            let path = path.into();
             let looks_like_dot_git_dir = path.ends_with(gix_discover::DOT_GIT_DIR);
             let maybe_git_repo_path = if !options.open_path_as_is && !looks_like_dot_git_dir {
                 Some(path.join(gix_discover::DOT_GIT_DIR))
@@ -117,7 +121,7 @@ impl ThreadSafeRepository {
             .expect("we have sanitized path with is_git()")
             .into_repository_and_work_tree_directories();
         if let Some(candidate_trust) = candidate_trust {
-            options.git_dir_trust = Some(gix_discover::repository::trust(
+            options = options.with_trust(gix_discover::repository::trust(
                 &git_dir,
                 worktree_dir.as_deref(),
                 &cwd,
@@ -125,16 +129,23 @@ impl ThreadSafeRepository {
             )?);
         }
         options.current_dir = Some(cwd);
+        if let Some((parent, kind)) = related {
+            options = options
+                .configure_related_open(parent, kind, &git_dir, worktree_dir.as_deref())?
+                .continue_value()
+                .ok_or_else(|| related_repository_skipped(&git_dir))?;
+        }
         ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)
     }
 
     /// Try to open a git repository in `fallback_directory` (can be worktree or `.git` directory) only if there is no override
     /// of the `gitdir` using git environment variables.
     ///
-    /// Use `trust_map` to select options according to the ownership-derived trust level. Initial trust comes from
-    /// the candidate path (`GIT_DIR` if set, otherwise `fallback_directory`) before resolving a possible gitfile.
-    /// Ownership checks of the resolved git directory, common directory, and existing worktree can only lower
-    /// that level, so a trusted target cannot upgrade an untrusted gitfile.
+    /// Call `open_options_by_trust` with the ownership-derived trust level and corresponding opening defaults,
+    /// as in [`Self::discover_opts()`]. Initial trust comes from the candidate path (`GIT_DIR` if set, otherwise
+    /// `fallback_directory`) before resolving a possible gitfile. Ownership checks of the resolved Git directory,
+    /// common directory, and existing worktree can only lower that level, so a trusted target cannot upgrade an
+    /// untrusted gitfile. An explicit trust setting returned by the callback is preserved.
     ///
     /// Note that this will read various `GIT_*` environment variables to check for overrides, and is probably most useful when implementing
     /// custom hooks.
@@ -146,7 +157,17 @@ impl ThreadSafeRepository {
     #[doc(alias = "open_from_env", alias = "git2")]
     pub fn open_with_environment_overrides(
         fallback_directory: impl Into<PathBuf>,
-        trust_map: gix_sec::trust::Mapping<Options>,
+        open_options_by_trust: impl FnOnce(Options, Trust) -> Options,
+    ) -> Result<Self> {
+        Self::open_with_environment_and_options(fallback_directory, None, |trust| {
+            Options::from_trust_callback(trust, open_options_by_trust)
+        })
+    }
+
+    pub(crate) fn open_with_environment_and_options(
+        fallback_directory: impl Into<PathBuf>,
+        assumed_trust: Option<Trust>,
+        open_options: impl FnOnce(Trust) -> Options,
     ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::open_with_environment_overrides()");
         let overrides = EnvironmentOverrides::from_env().or_error()?;
@@ -164,16 +185,21 @@ impl ThreadSafeRepository {
 
         // To be altered later based on `core.precomposeUnicode`.
         let cwd = gix_fs::current_dir(false).or_error()?;
-        let candidate_trust = gix_sec::Trust::from_path_ownership(&path).or_error()?;
+        let candidate_trust = assumed_trust
+            .is_none()
+            .then(|| Trust::from_path_ownership(&path))
+            .transpose()
+            .or_error()?;
         let (git_dir, worktree_dir) = gix_discover::repository::Path::from_dot_git_dir(path.clone(), path_kind, &cwd)
             .expect("we have sanitized path with is_git()")
             .into_repository_and_work_tree_directories();
         let worktree_dir = worktree_dir.or(overrides.worktree_dir);
 
-        let git_dir_trust =
-            gix_discover::repository::trust(&git_dir, worktree_dir.as_deref(), &cwd, (&path, Some(candidate_trust)))?;
-        let mut options = trust_map.into_value_by_level(git_dir_trust);
-        options.git_dir_trust = git_dir_trust.into();
+        let git_dir_trust = match assumed_trust {
+            Some(trust) => trust,
+            None => gix_discover::repository::trust(&git_dir, worktree_dir.as_deref(), &cwd, (&path, candidate_trust))?,
+        };
+        let mut options = open_options(git_dir_trust);
         options.current_dir = Some(cwd);
         ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)
     }
@@ -210,6 +236,8 @@ impl ThreadSafeRepository {
         let retain_inferred_worktree_when_bare = std::mem::take(&mut options.retain_inferred_worktree_when_bare);
         let Options {
             ref mut git_dir_trust,
+            configure_related_repository: _,
+            ref config_overrides_by_trust,
             object_store_slots,
             filter_config_section,
             lossy_config,
@@ -231,6 +259,13 @@ impl ThreadSafeRepository {
             ref mut current_dir,
         } = options;
         let git_dir_trust = git_dir_trust.as_mut().expect("trust must be determined by now");
+        if bail_if_untrusted && matches!(git_dir_trust, RepositoryTrust::Enforced(Trust::Reduced)) {
+            return Err(message!(
+                "Full trust is required to open \"{}\", but reduced trust was enforced",
+                git_dir.display()
+            )
+            .permission_denied_error());
+        }
 
         let mut common_dir = match known_common_dir {
             Some(common_dir) => Some(common_dir),
@@ -253,10 +288,9 @@ impl ThreadSafeRepository {
         let repo_config = config::cache::StageOne::new(
             common_dir.as_deref().unwrap_or(&git_dir),
             git_dir.as_ref(),
-            *git_dir_trust,
+            git_dir_trust.level(),
             lossy_config,
             lenient_config,
-            filter_config_section,
         )
         .or_raise(|| message("Repository configuration could not be loaded"))?;
 
@@ -285,22 +319,30 @@ impl ThreadSafeRepository {
             current_dir_ref.as_path()
         };
 
-        let mut refs = {
+        let (mut refs, is_linked_worktree) = {
             let reflog = repo_config.reflog.unwrap_or(gix_ref::store::WriteReflog::Disable);
             let object_hash = repo_config.object_hash;
             let ref_store_init_opts = gix_ref::store::init::Options {
                 write_reflog: reflog,
                 precompose_unicode: repo_config.precompose_unicode,
-                prohibit_windows_device_names: repo_config.protect_windows,
+                prohibit_windows_device_names: cfg!(windows),
             };
+            // `commondir` (or the equivalent path supplied by a worktree proxy) identifies a private
+            // Git directory backed by a shared store, regardless of how its parent directory is spelled.
             match &common_dir {
-                Some(common_dir) => crate::RefStore::for_linked_worktree_opts(
-                    git_dir.to_owned(),
-                    common_dir.into(),
-                    object_hash,
-                    ref_store_init_opts,
+                Some(common_dir) => (
+                    crate::RefStore::for_linked_worktree_opts(
+                        git_dir.to_owned(),
+                        common_dir.into(),
+                        object_hash,
+                        ref_store_init_opts,
+                    ),
+                    true,
                 ),
-                None => crate::RefStore::at_opts(git_dir.to_owned(), object_hash, ref_store_init_opts),
+                None => (
+                    crate::RefStore::at_opts(git_dir.to_owned(), object_hash, ref_store_init_opts),
+                    false,
+                ),
             }
         };
         let head = refs.find("HEAD").ok();
@@ -308,236 +350,233 @@ impl ThreadSafeRepository {
         let home = gix_path::env::home_dir().and_then(|home| env.home.check_opt(home));
 
         let (use_env_config, follow_config_includes) = (config.env, config.includes);
-        let mut config = config::Cache::from_stage_one(
-            repo_config,
-            common_dir_ref,
-            head.as_ref().and_then(|head| head.target.try_name()),
-            filter_config_section,
-            git_install_dir.as_deref(),
-            home.as_deref(),
-            git_installation_config_path.as_deref(),
-            system_config_path.as_deref(),
-            *env,
-            attributes,
-            config,
-            lenient_config,
-            api_config_overrides,
-            cli_config_overrides,
-            use_repository_local_environment,
-        )
-        .or_raise(|| message("Repository configuration could not be loaded"))?;
-        // Git's precedence is: GIT_WORK_TREE, core.bare, core.worktree, inferred worktree.
-        let configured_worktree = config
-            .resolved
-            .raw_value_with_section_filter(Core::WORKTREE, |section| {
-                is_eligible_worktree_config_section(section, &git_dir, current_dir, &mut filter_config_section)
-            })
-            .ok()
-            .map(|(value, section)| (value, section.meta().source));
-        let worktree_from_environment = configured_worktree
-            .as_ref()
-            .is_some_and(|(_, source)| *source == gix_config::Source::EnvOverride);
-        let may_use_configured_worktree = config.is_bare == Some(false) || worktree_from_environment;
-
-        if let Some((worktree, source)) = configured_worktree.filter(|_| may_use_configured_worktree) {
-            if worktree.is_empty() {
-                return Err(not_found("path is missing").and_raise(
-                    validation("The path at the 'core.worktree' configuration could not be interpolated")
-                        .with_input(worktree),
-                ));
-            }
-            // Git treats core.worktree as a literal path, without tilde or prefix interpolation.
-            let worktree = gix_path::from_bstr(worktree.as_bstr())?.into_owned();
-            let worktree = match source {
-                gix_config::Source::Env
-                | gix_config::Source::Cli
-                | gix_config::Source::Api
-                | gix_config::Source::EnvOverride => worktree,
-                _ => worktree_dir_from_repository_config(&git_dir, worktree, current_dir),
-            };
-            let keep_worktree_relative = worktree_dir.as_deref().is_some_and(Path::is_relative)
-                && git_dir.is_relative()
-                && worktree.is_relative()
-                && !matches!(
-                    source,
-                    gix_config::Source::Env
-                        | gix_config::Source::Cli
-                        | gix_config::Source::Api
-                        | gix_config::Source::EnvOverride
-                );
-            worktree_dir = if worktree_from_environment {
-                Some(gix_path::normalize_saturating(worktree.into(), current_dir)?.into_owned())
-            } else {
-                gix_path::normalize(worktree.into(), current_dir).map(Cow::into_owned)
-            };
-            // Normalization can consume leading `..` through CWD; preserve a relative inferred checkout's namespace.
-            if keep_worktree_relative && let Some(worktree) = worktree_dir.as_mut() {
-                *worktree = gix_path::relativize_with_prefix(worktree, current_dir).into_owned();
-            }
-            #[allow(unused_variables, reason = "Used when tracing is enabled at compile time.")]
-            if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !wtd.is_dir()) {
-                gix_trace::warn!(
-                    "The configured worktree path \"{}\" is not a directory or doesn't exist - `core.worktree` may be misleading",
-                    worktree_path.display()
-                );
-            }
-            if worktree_from_environment {
-                config.is_bare = Some(false);
-            }
-        } else if !config.lenient_config
-            && config.is_bare == Some(false)
-            && config
-                .resolved
-                .boolean_filter(Core::WORKTREE, |section| {
-                    is_eligible_worktree_config_section(section, &git_dir, current_dir, &mut filter_config_section)
-                })
-                .or_raise(|| config::key::error(&Core::WORKTREE, "Invalid configuration value"))?
-                .is_some()
-        {
-            bail!(config::key::error(&Core::WORKTREE, "Invalid configuration value"));
-        }
-
-        // Without an explicit path, a non-bare `.git` directory implies its parent as worktree.
-        if worktree_dir.is_none()
-            && config.is_bare == Some(false)
-            && refs.git_dir().file_name() == Some(OsStr::new(gix_discover::DOT_GIT_DIR))
-        {
-            worktree_dir = Some(git_dir.parent().expect("parent is always available").to_owned());
-        }
-        let is_linked_worktree = refs.git_dir().parent().and_then(Path::file_name) == Some("worktrees".as_ref());
-        if config.is_bare == Some(true) && !is_linked_worktree {
-            // Linked worktrees may inherit core.bare=true from their common repository.
-            // Other checkouts are suppressed unless the caller is opening a submodule checkout.
-            if retain_inferred_worktree_when_bare {
-                // Preserve the submodule checkout before checking its ownership, not after initialization.
-                if let Some(worktree) = worktree_dir.as_ref() {
-                    _ = std::fs::read_dir(worktree).or_error()?;
+        let mut resolved = repo_config
+            .resolve(
+                gix_config::file::includes::conditional::Context {
+                    git_dir: Some(common_dir_ref),
+                    current_dir: Some(current_dir),
+                    branch_name: head.as_ref().and_then(|head| head.target.try_name()),
+                },
+                git_install_dir.as_deref(),
+                home.as_deref(),
+                git_installation_config_path.as_deref(),
+                system_config_path.as_deref(),
+                *env,
+                config,
+                lenient_config,
+                api_config_overrides,
+                cli_config_overrides,
+                use_repository_local_environment,
+            )
+            .or_raise(|| message("Repository configuration could not be loaded"))?;
+        let safe_dirs = match git_dir_trust {
+            RepositoryTrust::Enforced(_) => Vec::new(),
+            RepositoryTrust::Precomputed(_) => {
+                // Like git, only protected configuration may grant trust: system, global, and the invoker's
+                // command scope (`GIT_CONFIG_COUNT` and `-c`), never the repository's own configuration. Git reads the
+                // command scope without a repository, so its conditional includes cannot match here either.
+                let mut safe_dirs: Vec<BString> = resolved
+                    .file
+                    .strings_filter(Safe::DIRECTORY, Safe::directory_filter)
+                    .unwrap_or_default();
+                if use_env_config {
+                    // Follow includes only as far as the configuration load above was permitted to.
+                    let includes = if follow_config_includes {
+                        gix_config::file::includes::Options::follow(
+                            interpolate_context(git_install_dir.as_deref(), home.as_deref()),
+                            Default::default(),
+                        )
+                    } else {
+                        gix_config::file::includes::Options::no_follow()
+                    };
+                    let env = gix_config::File::from_env(gix_config::file::init::Options {
+                        includes,
+                        ..Default::default()
+                    });
+                    safe_dirs.extend(
+                        env.ok()
+                            .flatten()
+                            .and_then(|env| env.strings("safe.directory"))
+                            .unwrap_or_default(),
+                    );
                 }
-            } else {
-                worktree_dir = None;
-            }
-        }
-
-        // TODO: Testing - it's hard to get non-ownership reliably and without root.
-        //       For now tested manually with https://github.com/GitoxideLabs/gitoxide/issues/1912
-        if *git_dir_trust != gix_sec::Trust::Full
-            || worktree_dir
-                .as_deref()
-                .is_some_and(|wd| !gix_sec::identity::is_path_owned_by_current_user(wd).unwrap_or(false))
-        {
-            // Like git, only protected configuration may grant trust: system, global, and the invoker's
-            // command scope (`GIT_CONFIG_COUNT` and `-c`), never the repository's own configuration. Git reads the
-            // command scope without a repository, so its conditional includes cannot match here either.
-            let mut safe_dirs: Vec<BString> = config
-                .resolved
-                .strings_filter(Safe::DIRECTORY, &mut Safe::directory_filter)
-                .unwrap_or_default();
-            if use_env_config {
-                // Follow includes only as far as the configuration load above was permitted to.
-                let includes = if follow_config_includes {
-                    gix_config::file::includes::Options::follow(
-                        interpolate_context(git_install_dir.as_deref(), home.as_deref()),
-                        Default::default(),
-                    )
-                } else {
-                    gix_config::file::includes::Options::no_follow()
-                };
-                let env = gix_config::File::from_env(gix_config::file::init::Options {
-                    includes,
-                    ..Default::default()
-                });
                 safe_dirs.extend(
-                    env.ok()
-                        .flatten()
-                        .and_then(|env| env.strings("safe.directory"))
+                    resolved
+                        .file
+                        .strings_filter(Safe::DIRECTORY, |meta: &gix_config::file::Metadata| {
+                            meta.source == gix_config::Source::Cli
+                        })
                         .unwrap_or_default(),
                 );
+                safe_dirs
             }
-            safe_dirs.extend(
-                config
-                    .resolved
-                    .strings_filter(Safe::DIRECTORY, |meta: &Metadata| {
-                        meta.source == gix_config::Source::Cli
-                    })
-                    .unwrap_or_default(),
-            );
-            let test_dir = worktree_dir.as_deref().unwrap_or(git_dir.as_path());
-            let res = check_safe_directories(
-                test_dir,
+        };
+        let check_safe_directory = |path: &Path| {
+            check_safe_directories(
+                path,
                 git_install_dir.as_deref(),
                 current_dir,
                 home.as_deref(),
                 &safe_dirs,
-            );
-            if res.is_ok() {
-                *git_dir_trust = gix_sec::Trust::Full;
-            } else if bail_if_untrusted {
-                res?;
-            } else {
-                // This is how the worktree-trust can reduce the git-dir trust.
-                *git_dir_trust = gix_sec::Trust::Reduced;
+            )
+        };
+        let is_safe = |path: &Path| !safe_dirs.is_empty() && check_safe_directory(path).is_ok();
+        if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = git_dir_trust
+            && (bail_if_untrusted || !safe_dirs.is_empty())
+        {
+            // Repository configuration can change the checkout after discovery.
+            match check_safe_directory(worktree_dir.as_deref().unwrap_or(&git_dir)) {
+                Ok(()) => *trust = Trust::Full,
+                Err(err) if bail_if_untrusted => return Err(err),
+                Err(_) => {}
             }
-
-            let Ok(mut resolved) = gix_parallel::OwnShared::try_unwrap(config.resolved) else {
-                unreachable!("Shared ownership was just established, with one reference")
-            };
-            let section_ids: Vec<_> = resolved.section_ids().collect();
-            let mut is_valid_by_path = BTreeMap::new();
-            for id in section_ids {
-                let Some(mut section) = resolved.section_mut_by_id(id) else {
-                    continue;
-                };
-                let section_trusted_by_default = Safe::directory_filter(section.meta());
-                if section_trusted_by_default || section.meta().trust == gix_sec::Trust::Full {
-                    continue;
-                }
-                let Some(meta_path) = section.meta().path.as_deref() else {
-                    continue;
-                };
-                match is_valid_by_path.entry(meta_path.to_owned()) {
-                    Entry::Occupied(entry) => {
-                        if *entry.get() {
-                            section.set_trust(gix_sec::Trust::Full);
-                        } else {
-                            continue;
-                        }
-                    }
-                    Entry::Vacant(entry) => {
-                        let config_file_is_safe = (meta_path.strip_prefix(test_dir).is_ok()
-                            && *git_dir_trust == gix_sec::Trust::Full)
-                            || check_safe_directories(
-                                meta_path,
-                                git_install_dir.as_deref(),
-                                current_dir,
-                                home.as_deref(),
-                                &safe_dirs,
-                            )
-                            .is_ok();
-
-                        entry.insert(config_file_is_safe);
-                        if config_file_is_safe {
-                            section.set_trust(gix_sec::Trust::Full);
-                        }
-                    }
-                }
-            }
-            config.resolved = resolved.into();
+            update_repository_section_trust(&mut resolved.file, *trust, is_safe);
         }
 
-        // Trust promotion and trusted overrides are only available after configuration is resolved.
+        let inferred_worktree_dir = worktree_dir;
+        let mut worktree_dir = loop {
+            let mut worktree_dir = inferred_worktree_dir.clone();
+            let mut is_bare = resolved.is_bare;
+            // Git's precedence is: GIT_WORK_TREE, core.bare, core.worktree, inferred worktree.
+            let configured_worktree = resolved
+                .file
+                .raw_value_with_section_filter(Core::WORKTREE, |section| {
+                    is_eligible_worktree_config_section(section, &git_dir, current_dir, &mut filter_config_section)
+                })
+                .ok()
+                .map(|(value, section)| (value, section.meta().source));
+            let worktree_from_environment = configured_worktree
+                .as_ref()
+                .is_some_and(|(_, source)| *source == gix_config::Source::EnvOverride);
+            let may_use_configured_worktree = is_bare == Some(false) || worktree_from_environment;
+
+            if let Some((worktree, source)) = configured_worktree.filter(|_| may_use_configured_worktree) {
+                if worktree.is_empty() {
+                    return Err(not_found("path is missing").and_raise(
+                        validation("The path at the 'core.worktree' configuration could not be interpolated")
+                            .with_input(worktree),
+                    ));
+                }
+                // Git treats core.worktree as a literal path, without tilde or prefix interpolation.
+                let worktree = gix_path::from_bstr(worktree.as_bstr())?.into_owned();
+                let worktree = match source {
+                    gix_config::Source::Env
+                    | gix_config::Source::Cli
+                    | gix_config::Source::Api
+                    | gix_config::Source::EnvOverride => worktree,
+                    _ => worktree_dir_from_repository_config(&git_dir, worktree, current_dir),
+                };
+                let keep_worktree_relative = worktree_dir.as_deref().is_some_and(Path::is_relative)
+                    && git_dir.is_relative()
+                    && worktree.is_relative()
+                    && !matches!(
+                        source,
+                        gix_config::Source::Env
+                            | gix_config::Source::Cli
+                            | gix_config::Source::Api
+                            | gix_config::Source::EnvOverride
+                    );
+                worktree_dir = if worktree_from_environment {
+                    Some(gix_path::normalize_saturating(worktree.into(), current_dir)?.into_owned())
+                } else {
+                    gix_path::normalize(worktree.into(), current_dir).map(Cow::into_owned)
+                };
+                // Normalization can consume leading `..` through CWD; preserve a relative inferred checkout's namespace.
+                if keep_worktree_relative && let Some(worktree) = worktree_dir.as_mut() {
+                    *worktree = gix_path::relativize_with_prefix(worktree, current_dir).into_owned();
+                }
+                #[allow(unused_variables, reason = "Used when tracing is enabled at compile time.")]
+                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !wtd.is_dir()) {
+                    gix_trace::warn!(
+                        "The configured worktree path \"{}\" is not a directory or doesn't exist - `core.worktree` may be misleading",
+                        worktree_path.display()
+                    );
+                }
+                if worktree_from_environment {
+                    is_bare = Some(false);
+                }
+            } else if !lenient_config
+                && is_bare == Some(false)
+                && resolved
+                    .file
+                    .boolean_filter(Core::WORKTREE, |section| {
+                        is_eligible_worktree_config_section(section, &git_dir, current_dir, &mut filter_config_section)
+                    })
+                    .or_raise(|| config::key::error(&Core::WORKTREE, "Invalid configuration value"))?
+                    .is_some()
+            {
+                bail!(config::key::error(&Core::WORKTREE, "Invalid configuration value"));
+            }
+
+            // Without an explicit path, a non-bare `.git` directory implies its parent as worktree.
+            if worktree_dir.is_none()
+                && is_bare == Some(false)
+                && refs.git_dir().file_name() == Some(OsStr::new(gix_discover::DOT_GIT_DIR))
+            {
+                worktree_dir = Some(git_dir.parent().expect("parent is always available").to_owned());
+            }
+            if is_bare == Some(true) && !is_linked_worktree {
+                // Linked worktrees may inherit core.bare=true from their common repository.
+                // Other checkouts are suppressed unless the caller is opening a submodule checkout.
+                if retain_inferred_worktree_when_bare {
+                    // Preserve the submodule checkout before checking its ownership, not after initialization.
+                    if let Some(worktree) = worktree_dir.as_ref() {
+                        _ = std::fs::read_dir(worktree).or_error()?;
+                    }
+                } else {
+                    worktree_dir = None;
+                }
+            }
+
+            // A configured checkout can differ from the one used to determine initial trust.
+            if let RepositoryTrust::Precomputed(trust @ Trust::Full) = git_dir_trust
+                && let Some(worktree) = worktree_dir.as_deref()
+                && !gix_sec::identity::is_path_owned_by_current_user(worktree).unwrap_or(false)
+                && let Err(err) = check_safe_directory(worktree)
+            {
+                if bail_if_untrusted {
+                    return Err(err);
+                }
+                *trust = Trust::Reduced;
+                update_repository_section_trust(&mut resolved.file, Trust::Reduced, is_safe);
+                // Consult core.worktree again with the final section trust.
+                continue;
+            }
+            resolved.is_bare = is_bare;
+            break worktree_dir;
+        };
+
+        let trust = git_dir_trust.level();
+        if let Some(configure) = config_overrides_by_trust {
+            let overrides = configure(trust, &resolved.file)
+                .or_raise(|| message("Could not compute repository trust configuration overrides"))?;
+            if !overrides.is_empty() {
+                config::overrides::append(&mut resolved.file, &overrides, gix_config::Source::Api, |_| {
+                    Some("Applied by the repository opening trust policy".into())
+                })
+                .or_raise(|| message("Could not apply repository trust configuration overrides"))?;
+            }
+        } else if trust == Trust::Reduced {
+            super::options::apply_reduced_trust_config(&mut resolved.file, filter_config_section, lenient_config)
+                .or_raise(|| message("Could not apply default repository trust configuration overrides"))?;
+        }
+
+        let mut config =
+            config::Cache::from_resolved(resolved, filter_config_section, *env, attributes, lenient_config)
+                .or_raise(|| message("Repository configuration could not be loaded"))?;
         let use_on_windows = cfg!(windows);
         refs.prohibit_windows_device_names = gitoxide::Core::PROTECT_WINDOWS
             .enrich_error(
                 config
                     .resolved
-                    .boolean_filter(gitoxide::Core::PROTECT_WINDOWS, &mut filter_config_section),
+                    .boolean_filter(gitoxide::Core::PROTECT_WINDOWS, filter_config_section),
             )
             .with_lenient_default_value(lenient_config, Some(use_on_windows))?
             .unwrap_or(use_on_windows);
 
         let index_path = match config
             .resolved
-            .raw_value_with_section_filter(gitoxide::Core::INDEX_FILE, &mut filter_config_section)
+            .raw_value_with_section_filter(gitoxide::Core::INDEX_FILE, filter_config_section)
             .ok()
         {
             Some((value, section)) => {
@@ -556,30 +595,12 @@ impl ThreadSafeRepository {
         }
 
         refs.write_reflog = config::cache::util::reflog_or_default(config.reflog, worktree_dir.is_some());
+        refs.shared_repository_permissions = config.shared_repository_permissions;
         refs.namespace.clone_from(&config.refs_namespace);
         let prefix = replacement_objects_refs_prefix(&config.resolved, lenient_config, filter_config_section)?;
 
-        if *git_dir_trust == gix_sec::Trust::Reduced && config.alloc_limit_bytes.is_none() {
-            config.alloc_limit_bytes = config::cache::util::allocation_limit(
-                &config.resolved,
-                None,
-                *git_dir_trust,
-                lenient_config,
-                filter_config_section,
-            )?;
-            if let Some(_alloc_limit_bytes) = config.alloc_limit_bytes {
-                gix_trace::info!(
-                    concat!(
-                        "Applied a default allocation limit of {alloc_limit_bytes} ",
-                        "bytes while opening reduced-trust repository \"{git_dir}\". ",
-                        "Set `gitoxide.objects.allocLimitIfReducedTrust=0` to disable this fallback",
-                    ),
-                    alloc_limit_bytes = _alloc_limit_bytes,
-                    git_dir = git_dir.display(),
-                );
-            }
-        }
-
+        config.alloc_limit_bytes =
+            config::cache::util::allocation_limit(&config.resolved, trust, lenient_config, filter_config_section)?;
         let replacements = match prefix {
             Some(prefix) => {
                 let prefix: &RelativePath = prefix.as_bstr().try_into()?;
@@ -603,8 +624,19 @@ impl ThreadSafeRepository {
             None => None,
         };
         let replacements = replacements.unwrap_or_default();
+        let mut decode_limits =
+            gitoxide::Objects::decode_limits(&config.resolved, trust, filter_config_section, lenient_config)?;
+        if let Some(limit) = config.alloc_limit_bytes {
+            decode_limits.max_decode_workspace_bytes = Some(
+                decode_limits
+                    .max_decode_workspace_bytes
+                    .unwrap_or(u64::MAX)
+                    .min(limit as u64),
+            );
+        }
 
         Ok(ThreadSafeRepository {
+            #[allow(clippy::needless_update, reason = "test-support adds a feature-gated field")]
             objects: OwnShared::new(
                 gix_odb::Store::at_opts(
                     common_dir_ref.join("objects"),
@@ -613,16 +645,18 @@ impl ThreadSafeRepository {
                     gix_odb::store::init::Options {
                         slots: Options::resolve_object_store_slots(
                             object_store_slots,
-                            *git_dir_trust,
+                            trust,
                             &common_dir_ref.join("objects"),
                             current_dir,
                             config.use_multi_pack_index.then_some(config.object_hash),
                             config.alloc_limit_bytes,
                         )?,
                         use_multi_pack_index: config.use_multi_pack_index,
-                        alloc_limit_bytes: config.alloc_limit_bytes,
                         loose_compression: config.loose_compression,
+                        shared_repository_permissions: config.shared_repository_permissions,
+                        decode_limits,
                         current_dir: current_dir.to_owned().into(),
+                        ..Default::default()
                     },
                 )
                 .or_error()?,
@@ -640,6 +674,40 @@ impl ThreadSafeRepository {
             #[cfg(feature = "attributes")]
             modules: gix_fs::SharedFileSnapshotMut::new().into(),
         })
+    }
+}
+
+/// Apply the current repository `trust` to the resolved config's file metadata and repository-local sections.
+///
+/// Under reduced repository trust, a section still receives full trust if `is_safe` approves its source
+/// file through protected configuration. Sections from non-repository sources keep their existing trust.
+fn update_repository_section_trust(config: &mut gix_config::File, trust: Trust, is_safe: impl Fn(&Path) -> bool) {
+    if config.meta().trust != trust {
+        config.set_meta(config.meta().clone().with(trust));
+    }
+    let section_ids: Vec<_> = config.section_ids().collect();
+    let mut safe_by_path = BTreeMap::new();
+    for id in section_ids {
+        let Some(mut section) = config.section_mut_by_id(id) else {
+            continue;
+        };
+        let meta = section.meta();
+        if meta.source.kind() != gix_config::source::Kind::Repository {
+            continue;
+        }
+        let section_trust = if trust == Trust::Full
+            || meta
+                .path
+                .as_deref()
+                .is_some_and(|path| *safe_by_path.entry(path.to_owned()).or_insert_with(|| is_safe(path)))
+        {
+            Trust::Full
+        } else {
+            Trust::Reduced
+        };
+        if meta.trust != section_trust {
+            section.set_trust(section_trust);
+        }
     }
 }
 
@@ -693,12 +761,16 @@ fn is_eligible_worktree_config_section(
 /// on disk, however - for instance if only an ancestor of the repository is a symlink, like the temporary
 /// directory on macOS - prefer the symlink-preserving path so all paths of the opened repository remain
 /// consistent with the path the repository was opened with.
+/// On Windows, drive-less rooted paths use the drive of `current_dir`.
 fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current_dir: &Path) -> PathBuf {
     fn realpath(path: &Path, current_dir: &Path) -> Option<PathBuf> {
         gix_path::realpath_opts(path, current_dir, crate::path::realpath::MAX_SYMLINKS).ok()
     }
     if wt_path.is_absolute() {
         return wt_path;
+    }
+    if wt_path.has_root() {
+        return current_dir.join(wt_path);
     }
     let logical_git_dir = gix_path::normalize(
         Cow::Owned(if git_dir.is_relative() {
@@ -727,10 +799,25 @@ fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn rooted_core_worktree_uses_the_current_drive() -> gix_error::TestResult {
+    assert_eq!(
+        worktree_dir_from_repository_config(
+            Path::new(r"D:\repo\.git"),
+            PathBuf::from(r"\checkout"),
+            Path::new(r"C:\cwd"),
+        ),
+        Path::new(r"C:\checkout"),
+        "a drive-less rooted worktree is resolved from the current drive"
+    );
+    Ok(())
+}
+
 fn replacement_objects_refs_prefix(
     config: &gix_config::File,
     lenient: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<BString>> {
     let is_enabled = config::shared::is_replace_refs_enabled(config, lenient, filter_config_section)?.unwrap_or(true);
 
@@ -742,7 +829,7 @@ fn replacement_objects_refs_prefix(
         let key = "gitoxide.objects.replaceRefBase";
         debug_assert_eq!(gitoxide::Objects::REPLACE_REF_BASE.logical_name(), key);
         config
-            .string_filter(key, &mut filter_config_section)
+            .string_filter(key, filter_config_section)
             .unwrap_or_else(|| gitoxide::Objects::REPLACE_REF_BASE.default_value_or_panic().into())
     };
     Ok(Some(ref_base))

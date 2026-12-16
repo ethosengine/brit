@@ -44,10 +44,22 @@ pub fn apply(
     size: u64,
     interrupt: &AtomicBool,
 ) -> Result {
+    apply_with(input, base, base_len, output, size, &|| {
+        interrupt.load(std::sync::atomic::Ordering::Relaxed)
+    })
+}
+pub(crate) fn apply_with(
+    input: &mut impl Read,
+    base: &mut (impl Read + Seek),
+    base_len: u64,
+    output: &mut Spool,
+    size: u64,
+    interrupt: &dyn Fn() -> bool,
+) -> Result {
     let mut command = [0];
     let mut buf = [0; stream::CHUNK];
     while input.read(&mut command).or_error()? != 0 {
-        stream::check(interrupt).or_error()?;
+        stream::check_with(interrupt).or_error()?;
         let cmd = command[0];
         if cmd & 128 != 0 {
             let mut offset = 0u64;
@@ -72,7 +84,7 @@ pub fn apply(
             if output.len().checked_add(count).is_none_or(|end| end > size) {
                 bail!(corruption("Delta exceeds declared result"));
             }
-            let copied = stream::copy(&mut base.take(count), output, interrupt).or_error()?;
+            let copied = stream::copy_with(&mut base.take(count), output, interrupt).or_error()?;
             if copied != count {
                 bail!(corruption("Truncated delta base"));
             }

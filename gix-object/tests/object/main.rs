@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::path::PathBuf;
 
 use gix_hash::ObjectId;
 use gix_object::{Exists, Find, FindHeader, Write, WriteTo};
@@ -45,7 +45,7 @@ fn streaming_source_retries_only_configured_allocation_limits() -> gix_testtools
             &self,
             _: &gix_hash::oid,
             budget: &std::sync::Arc<gix_utils::stream::Budget>,
-            _: &AtomicBool,
+            _: &std::sync::atomic::AtomicBool,
         ) -> gix_error::Result<(gix_object::Kind, gix_utils::stream::Spool)> {
             use gix_error::ResultExt;
             self.streams.set(self.streams.get() + 1);
@@ -56,7 +56,7 @@ fn streaming_source_retries_only_configured_allocation_limits() -> gix_testtools
     }
     let dir = gix_testtools::tempfile::tempdir()?;
     let budget = gix_utils::stream::Budget::new(dir.path())?;
-    let interrupt = AtomicBool::default();
+    let interrupt = std::sync::atomic::AtomicBool::default();
     let id = gix_object::compute_hash(gix_hash::Kind::default(), gix_object::Kind::Blob, b"content")?;
     let mut buffer = Buffer::default();
     let mut store = Store {
@@ -132,7 +132,7 @@ fn compute_stream_hash() -> gix_testtools::TestResult {
                 &mut &[][..],
                 0,
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::default()
+                || false
             )?,
             gix_hash::ObjectId::empty_blob(*hk)
         );
@@ -143,7 +143,7 @@ fn compute_stream_hash() -> gix_testtools::TestResult {
                 &mut &[][..],
                 0,
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::default()
+                || false
             )?,
             gix_hash::ObjectId::empty_tree(*hk)
         );
@@ -192,7 +192,7 @@ fn never_writes_to_nowhere_and_finds_nothing() -> gix_testtools::TestResult {
         db.try_header(&expected)?.is_none(),
         "discarded writes must not make headers readable"
     );
-    assert!(!db.exists(&expected), "discarded writes must not exist");
+    assert!(!db.exists(&expected)?, "discarded writes must not exist");
 
     Ok(())
 }
@@ -218,7 +218,7 @@ fn never_fail_always_panics_on_all_object_access() {
         let _ = db.try_header(&blob_id);
     });
     assert_panics(|db, blob_id| {
-        db.exists(&blob_id);
+        let _ = db.exists(&blob_id);
     });
     assert_panics(|db, _| {
         let _ = db.write(&gix_object::Tree::default());

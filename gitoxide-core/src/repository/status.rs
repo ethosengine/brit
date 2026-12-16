@@ -1,3 +1,4 @@
+use gix_status::index_as_worktree::{Change, EntryStatus};
 use std::{io, path::Path};
 
 use gix::{
@@ -6,7 +7,6 @@ use gix::{
     error::{ResultExt, bail, message},
     status::{self, index_worktree},
 };
-use gix_status::index_as_worktree::{Change, EntryStatus};
 
 use crate::OutputFormat;
 
@@ -38,6 +38,8 @@ pub enum Format {
 
 pub struct Options {
     pub ignored: Option<Ignored>,
+    /// Assume skipped ignored directories contain entries when collapsing ignored output.
+    pub skip_ignored_directory_checks: bool,
     pub format: Format,
     /// Terminate porcelain records with NUL.
     pub nul: bool,
@@ -62,6 +64,7 @@ pub fn show(
     mut progress: impl gix::NestedProgress + 'static,
     Options {
         ignored,
+        skip_ignored_directory_checks,
         format,
         nul,
         branch,
@@ -92,13 +95,14 @@ pub fn show(
     let index_progress = progress.add_child("traverse index");
     let mut status = repo
         .status(index_progress)?
-        .should_interrupt_shared(&gix::interrupt::IS_INTERRUPTED);
+        .should_interrupt(gix::interrupt::is_triggered);
     if let Some(untracked) = untracked {
         status = status.untracked_files(untracked);
     }
     let mut iter = status
         .index_worktree_options_mut(|opts| {
             if let Some((opts, ignored)) = opts.dirwalk_options.as_mut().zip(ignored) {
+                opts.set_skip_ignored_directory_checks(skip_ignored_directory_checks);
                 opts.set_emit_ignored(Some(match ignored {
                     Ignored::Collapsed => gix::dir::walk::EmissionMode::CollapseDirectory,
                     Ignored::Matching => gix::dir::walk::EmissionMode::Matching,

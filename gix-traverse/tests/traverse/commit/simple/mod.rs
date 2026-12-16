@@ -5,6 +5,7 @@ use gix_hash::ObjectId;
 use gix_traverse::commit::{Parents, Simple, simple::Sorting};
 
 mod adjusted_dates;
+mod corrected_dates;
 mod different_date;
 mod different_date_intermixed;
 mod hide;
@@ -24,7 +25,7 @@ fn traverse(
     let actual = Simple::new(tips.clone(), odb)
         .sorting(sorting)?
         .parents(parents)
-        .commit_graph(graph)
+        .with_commit_graph(graph)
         .hide(hidden.clone())?
         .map(|res| res.map(|info| info.id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -45,7 +46,6 @@ fn traverse_both(
     let without_graph: Vec<_> = Simple::new(tips.clone(), odb)
         .sorting(sorting)?
         .parents(parents)
-        .commit_graph(None)
         .hide(hidden.clone())?
         .map(|res| res.map(|info| info.id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -55,7 +55,7 @@ fn traverse_both(
     let with_graph: Vec<_> = Simple::new(tips.clone(), odb)
         .sorting(sorting)?
         .parents(parents)
-        .commit_graph(graph)
+        .with_commit_graph(graph)
         .hide(hidden.clone())?
         .map(|res| res.map(|info| info.id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -93,7 +93,7 @@ fn mapped_traversal(
     )
     .sorting(sorting)?
     .parents(parents)
-    .commit_graph(graph)
+    .with_commit_graph(graph)
     .hide(hidden)?
     .map(|res| res.map(|info| info.id))
     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -101,7 +101,7 @@ fn mapped_traversal(
     Ok(actual)
 }
 
-fn all_sortings() -> impl Iterator<Item = Sorting> {
+fn sorting_variants() -> impl Iterator<Item = Sorting> {
     use gix_traverse::commit::simple::CommitTimeOrder;
     [
         Sorting::BreadthFirst,

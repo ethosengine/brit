@@ -787,7 +787,7 @@ fn build_pack_entries(
             &source,
             &mut tags.iter().map(|id| Ok::<_, gix_error::Error>(*id)),
             &progress_discard,
-            should_interrupt,
+            &|| should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
             ObjectExpansion::AsIs,
         )
         .map_err(Error::Pack)?;
@@ -798,7 +798,7 @@ fn build_pack_entries(
             &source,
             &mut others.iter().map(|id| Ok::<_, gix_error::Error>(*id)),
             &progress_discard,
-            should_interrupt,
+            &|| should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
             ObjectExpansion::TreeContents,
         )
         .map_err(Error::Pack)?;
@@ -824,7 +824,7 @@ fn build_pack_entries(
             &source,
             &mut commit_ids.iter().map(|id| Ok::<_, gix_error::Error>(*id)),
             &progress_discard,
-            should_interrupt,
+            &|| should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
             ObjectExpansion::TreeAdditionsComparedToAncestor,
         )
         .map_err(Error::Pack)?;

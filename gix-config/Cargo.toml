@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-config"
-version = "0.62.6"
+version = "0.63.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 description = "A git-config file parser and editor from the gitoxide project"
 license = "MIT OR Apache-2.0"
@@ -27,9 +27,9 @@ gix-parallel = { version = "^0.50.2", path = "../gix-parallel", registry = "eloh
 gix-config-value = { version = "^0.21.4", path = "../gix-config-value", registry = "elohim" }
 gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim", features = ["bstr"] }
 gix-path = { version = "^0.14.2", path = "../gix-path", registry = "elohim" }
-gix-sec = { version = "^0.16.2", path = "../gix-sec", registry = "elohim" }
-gix-ref = { version = "^0.69.4", path = "../gix-ref", registry = "elohim" }
-gix-glob = { version = "^0.29.4", path = "../gix-glob", registry = "elohim" }
+gix-sec = { version = "^0.17.0", path = "../gix-sec", registry = "elohim" }
+gix-ref = { version = "^0.70.0", path = "../gix-ref", registry = "elohim" }
+gix-glob = { version = "^0.30.0", path = "../gix-glob", registry = "elohim" }
 gix-utils = { version = "^0.5.5", path = "../gix-utils", registry = "elohim", features = ["bstr"] }
 
 unicode-bom = { version = "2.0.3" }

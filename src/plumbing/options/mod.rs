@@ -1,3 +1,4 @@
+use gix::bstr::BString;
 pub mod cherry_pick;
 pub mod git_spellings;
 pub mod notes;
@@ -6,9 +7,8 @@ use std::path::PathBuf;
 
 use clap_complete::Shell;
 use gitoxide_core as core;
-use gix::bstr::BString;
 
-use crate::shared::{AsRange, AsTime};
+use crate::shared::{AsRange, AsTime, ConfigOverrides, TraceOptions};
 
 #[derive(Debug, clap::Parser)]
 #[clap(name = "brit", about = "Brit — covenant on git (gitoxide-derived)", version = option_env!("GIX_VERSION"))]
@@ -30,12 +30,17 @@ pub struct Args {
     #[clap(short = 'r', long, default_value = ".")]
     pub repository: PathBuf,
 
-    /// Add these values to the configuration in the form of `key=value` or `key`.
+    /// Override trust when opening a repository or verifying a standalone pack via its index.
     ///
-    /// For example, if `key` is `core.abbrev`, set configuration like `[core] abbrev = key`,
-    /// or `remote.origin.url = foo` to set `[remote "origin"] url = foo`.
-    #[clap(long, short = 'c', value_parser = crate::shared::AsBString)]
-    pub config: Vec<BString>,
+    /// This does not change ownership checks during an upward search. Only use full trust for
+    /// repositories whose configuration and worktree you trust.
+    /// Their configuration can run external commands.
+    /// Standalone index verification defaults to the 64 MiB object and pack entry limits of reduced trust.
+    #[clap(long, value_enum)]
+    pub repo_trust: Option<Trust>,
+
+    #[command(flatten)]
+    pub config: ConfigOverrides,
 
     /// The amount of threads to use for some operations.
     ///
@@ -50,20 +55,8 @@ pub struct Args {
     #[clap(long, short = 'v')]
     pub verbose: bool,
 
-    /// Display tracing output; repeat for more detail and a flat format.
-    ///
-    /// Once is forest-formatted at `info`, twice is forest-formatted at `debug`,
-    /// three times is flat at `debug`, and four times is flat at `trace`.
-    /// Output is buffered independently and written to stderr when the command finishes.
-    /// Colors follow stderr's terminal capabilities and environment configuration.
-    #[clap(
-        long,
-        short = 't',
-        action = clap::ArgAction::Count,
-        value_parser = clap::value_parser!(u8).range(0..=4)
-    )]
-    #[cfg(feature = "tracing")]
-    pub trace: u8,
+    #[command(flatten)]
+    pub tracing: TraceOptions,
 
     /// Turn off verbose message display for commands where these are shown by default.
     #[clap(long, conflicts_with("verbose"))]
@@ -123,6 +116,34 @@ impl Args {
             })
             | Subcommands::Show(show::Platform { separator, .. }) => *separator = true,
             _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+pub enum Trust {
+    /// Start with full trust and check ownership of the final worktree.
+    Full,
+    /// Start with reduced trust and allow approval by `safe.directory`.
+    Reduced,
+    /// Force full trust, skipping ownership and `safe.directory` checks when opening.
+    ForceFull,
+    /// Force reduced trust, skipping ownership and `safe.directory` checks when opening.
+    ForceReduced,
+}
+
+impl Trust {
+    pub fn level(self) -> gix::sec::Trust {
+        match self {
+            Self::Full | Self::ForceFull => gix::sec::Trust::Full,
+            Self::Reduced | Self::ForceReduced => gix::sec::Trust::Reduced,
+        }
+    }
+
+    pub fn apply(self, options: gix::open::Options) -> gix::open::Options {
+        match self {
+            Self::Full | Self::Reduced => options.with_trust(self.level()),
+            Self::ForceFull | Self::ForceReduced => options.with_enforced_trust(self.level()),
         }
     }
 }
@@ -250,7 +271,7 @@ pub enum Subcommands {
     Corpus(corpus::Platform),
     MergeBase(merge_base::Command),
     Merge(merge::Platform),
-    /// Print paths relevant to the Git installation.
+    /// Print Git installation paths and the selected repository's trust level, when available.
     Env,
     /// Open paths in the editor selected by Git's precedence rules.
     Editor {
@@ -779,6 +800,9 @@ pub mod status {
         /// If enabled, show ignored files and directories.
         #[clap(long)]
         pub ignored: Option<Option<Ignored>>,
+        /// Skip checking ignored directory contents with `--ignored=collapsed`. Empty ignored trees may appear.
+        #[clap(long)]
+        pub skip_ignored_directory_checks: bool,
         /// Define how to show untracked files. If set without a value, show all individual untracked files.
         #[clap(long, short = 'u', require_equals = true)]
         pub untracked: Option<Option<Untracked>>,
@@ -807,31 +831,163 @@ pub mod status {
 }
 
 pub mod dirwalk {
-    use gix::bstr::BString;
+    use gix::{
+        bstr::BString,
+        dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion},
+        dirwalk::Options,
+    };
 
     use crate::shared::CheckPathSpec;
 
-    #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
-    pub enum Untracked {
-        /// Collapse untracked directories when possible.
-        #[default]
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum Emission {
+        /// Collapse directories when possible.
         Collapsed,
-        /// Emit matching untracked files and directories.
+        /// Emit individual matching entries.
         Matching,
     }
 
+    impl From<Emission> for EmissionMode {
+        fn from(mode: Emission) -> Self {
+            match mode {
+                Emission::Collapsed => Self::CollapseDirectory,
+                Emission::Matching => Self::Matching,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum DeletionMode {
+        /// Check ignored directories selected by the deletion scope.
+        Checked,
+        /// Extend the search to find non-bare repositories in ignored directories.
+        FindNonBareRepositoriesInIgnoredDirectories,
+        /// Extend the search to find both bare and non-bare repositories in ignored directories.
+        FindRepositoriesInIgnoredDirectories,
+        /// Skip inspecting wholly selected ignored directories when eligible for collapse.
+        OpaqueIgnoredDirectories,
+    }
+
+    impl From<DeletionMode> for ForDeletionMode {
+        fn from(mode: DeletionMode) -> Self {
+            match mode {
+                DeletionMode::Checked => Self::default(),
+                DeletionMode::FindNonBareRepositoriesInIgnoredDirectories => {
+                    Self::FindNonBareRepositoriesInIgnoredDirectories
+                }
+                DeletionMode::FindRepositoriesInIgnoredDirectories => Self::FindRepositoriesInIgnoredDirectories,
+                DeletionMode::OpaqueIgnoredDirectories => Self::OpaqueIgnoredDirectories,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum IgnoredDeletionScope {
+        None,
+        Expendable,
+        Precious,
+        All,
+    }
+
+    impl From<IgnoredDeletionScope> for IgnoredForDeletion {
+        fn from(scope: IgnoredDeletionScope) -> Self {
+            match scope {
+                IgnoredDeletionScope::None => Self::None,
+                IgnoredDeletionScope::Expendable => Self::Expendable,
+                IgnoredDeletionScope::Precious => Self::Precious,
+                IgnoredDeletionScope::All => Self::All,
+            }
+        }
+    }
+
     #[derive(Debug, clap::Parser)]
-    #[command(about = "Run only the repository directory walk")]
+    #[command(
+        about = "Inspect a repository directory walk",
+        after_help = "Use -c core.ignoreCase=true and -c core.precomposeUnicode=true to override the repository's filesystem settings."
+    )]
     pub struct Platform {
         /// Print additional statistics to help understanding performance.
         #[clap(long, short = 's')]
         pub statistics: bool,
-        /// How untracked files should be emitted.
-        #[clap(long, default_value = "collapsed")]
-        pub untracked: Untracked,
-        /// The git path specifications to walk.
+        /// List each emitted entry with its metadata and any enclosing directory's collapse status.
+        #[clap(long)]
+        pub entries: bool,
+        /// How to emit untracked entries.
+        #[clap(long, value_enum, default_value = "collapsed")]
+        untracked: Emission,
+        /// Include ignored entries using the specified emission mode.
+        #[clap(long, value_enum, require_equals = true, num_args = 0..=1, default_missing_value = "matching")]
+        ignored: Option<Emission>,
+        /// Include tracked entries.
+        #[clap(long)]
+        emit_tracked: bool,
+        /// Include pruned entries reported by the walker.
+        #[clap(long)]
+        emit_pruned: bool,
+        /// Include empty directories.
+        #[clap(long)]
+        emit_empty_directories: bool,
+        /// Include members of collapsed directories alongside their summaries.
+        #[clap(long)]
+        emit_collapsed: bool,
+        /// Descend into nested repositories instead of classifying them as repository boundaries.
+        #[clap(long)]
+        recurse_repositories: bool,
+        /// Detect bare repositories in untracked directories during ordinary walks.
+        #[clap(long)]
+        classify_untracked_bare_repositories: bool,
+        /// Assume opaque ignored directories have contents when collapsing them in ordinary walks.
+        #[clap(long)]
+        skip_ignored_directory_checks: bool,
+        /// Probe a deletion walk using the given repository-search mode.
+        #[clap(long, value_enum, require_equals = true, num_args = 0..=1, default_missing_value = "checked")]
+        for_deletion: Option<DeletionMode>,
+        /// Select the ignored entries eligible for deletion when ignored emission is enabled.
+        #[clap(long, value_enum, default_value = "none")]
+        ignored_for_deletion: IgnoredDeletionScope,
+        /// Limit implicit pathspec matches to the current directory within the repository.
+        #[clap(long)]
+        empty_patterns_match_prefix: bool,
+        /// Match positive pathspecs against the results after directory collapsing.
+        #[clap(long)]
+        pathspec_matches_result: bool,
+        /// Apply directory ignore rules to symlinks that point to directories.
+        #[clap(long)]
+        symlinks_to_directories_are_ignored_like_directories: bool,
+        /// The Git pathspecs to walk.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
+    }
+
+    impl Platform {
+        pub fn walk_options(
+            &self,
+            defaults: Options,
+            output_format: gitoxide_core::OutputFormat,
+        ) -> gitoxide_core::repository::dirwalk::Options {
+            gitoxide_core::repository::dirwalk::Options {
+                output_format,
+                statistics: self.statistics,
+                entries: self.entries,
+                emit_pruned: self.emit_pruned,
+                empty_patterns_match_prefix: self.empty_patterns_match_prefix,
+                pathspec_matches_result: self.pathspec_matches_result,
+                dirwalk: defaults
+                    .emit_untracked(self.untracked.into())
+                    .emit_ignored(self.ignored.map(Into::into))
+                    .emit_tracked(self.emit_tracked)
+                    .emit_empty_directories(self.emit_empty_directories)
+                    .emit_collapsed(self.emit_collapsed)
+                    .recurse_repositories(self.recurse_repositories)
+                    .classify_untracked_bare_repositories(self.classify_untracked_bare_repositories)
+                    .skip_ignored_directory_checks(self.skip_ignored_directory_checks)
+                    .for_deletion(self.for_deletion.map(Into::into))
+                    .ignored_for_deletion(self.ignored_for_deletion.into())
+                    .symlinks_to_directories_are_ignored_like_directories(
+                        self.symlinks_to_directories_are_ignored_like_directories,
+                    ),
+            }
+        }
     }
 }
 
@@ -1389,8 +1545,9 @@ pub mod config {
     pub struct Platform {
         /// The filter terms to limit the output to matching sections and subsections only.
         ///
-        /// Typical filters are `branch` or `remote.origin` or `remote.or*` - git-style globs are supported
-        /// and comparisons are case-insensitive.
+        /// Typical filters are `branch`, `remote.origin`, or `remote.or*`. They use Git-style globs
+        /// with ASCII case folding: ordinary literals ignore case, but bracket members, range
+        /// endpoints, and escaped literals are read as written.
         #[clap(value_parser = crate::shared::AsBString)]
         pub filter: Vec<BString>,
 
@@ -1676,28 +1833,15 @@ pub mod clean {
 
     use crate::shared::CheckPathSpec;
 
-    #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
-    pub(crate) enum FindRepository {
-        All,
-        #[default]
-        NonBare,
-    }
-
-    impl From<FindRepository> for gitoxide_core::repository::clean::FindRepository {
-        fn from(value: FindRepository) -> Self {
-            match value {
-                FindRepository::All => gitoxide_core::repository::clean::FindRepository::All,
-                FindRepository::NonBare => gitoxide_core::repository::clean::FindRepository::NonBare,
-            }
-        }
-    }
-
     #[derive(Debug, clap::Parser)]
     pub struct Command {
         /// Print additional debug information to help understand decisions it made.
         #[arg(long)]
         pub debug: bool,
-        /// A dummy to easy with muscle-memory. This flag is assumed if provided or not, and has no effect.
+        /// Print statistics from the cleanup planning walk to stderr after the cleanup report.
+        #[arg(long)]
+        pub statistics: bool,
+        /// Accepted for Git compatibility. Preview is the default, and --execute takes precedence.
         #[arg(short = 'n', long)]
         pub dry_run: bool,
         /// Actually perform the operation, which deletes files on disk without chance of recovery.
@@ -1709,28 +1853,21 @@ pub mod clean {
         /// Remove precious files.
         #[arg(long, short = 'p')]
         pub precious: bool,
-        /// Remove whole directories.
+        /// Remove whole directories. Implied by an explicit pathspec operand unless `--pathspec-matches-result` is set.
         #[arg(long, short = 'd')]
         pub directories: bool,
         /// Remove nested repositories, even outside ignored directories.
         #[arg(long, short = 'r')]
         pub repositories: bool,
-        /// Pathspec patterns are used to match the result of the dirwalk, not the dirwalk itself.
-        ///
-        /// Use this if there is trouble using wildcard pathspecs, which affect the directory walk
-        /// in reasonable, but often unexpected ways.
+        /// With directory and repository removal enabled, skip scanning ignored directories wholly selected for removal.
+        /// Their contents are removed together, including nested repositories, precious paths and special files.
+        #[arg(long)]
+        pub whole_ignored_directories: bool,
+        /// Match positive pathspecs against the directory walk's results after collapsing.
+        /// Exclusions also constrain traversal and directory contents.
         #[arg(long, short = 'm')]
         pub pathspec_matches_result: bool,
-        /// Enter ignored directories to skip repositories contained within.
-        ///
-        /// This identifies and avoids deleting separate repositories that are nested inside
-        /// ignored directories eligible for removal.
-        #[arg(long)]
-        pub skip_hidden_repositories: Option<FindRepository>,
-        /// What kind of repositories to find inside of untracked directories.
-        #[arg(long, default_value = "non-bare")]
-        pub find_untracked_repositories: FindRepository,
-        /// The git path specifications to list attributes for, or unset to read from stdin one per line.
+        /// Limit cleanup to these Git pathspecs.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
     }
@@ -1989,12 +2126,17 @@ pub mod revision {
             /// How many commits to list at most.
             #[clap(long)]
             limit: Option<usize>,
+            /// Start from all refs and worktree HEADs.
+            #[clap(long)]
+            all: bool,
+            /// List commits, tags, trees and blobs with full IDs and object names, like `git rev-list --objects`.
+            #[clap(long, conflicts_with = "svg")]
+            objects: bool,
             /// Write the graph as SVG file to the given path.
             #[clap(long, short = 's')]
             svg: Option<std::path::PathBuf>,
-            /// The rev-spec to list reachable commits from.
-            #[clap(default_value = "@")]
-            spec: std::ffi::OsString,
+            /// An explicit starting revision. Defaults to HEAD when --all is absent.
+            spec: Option<std::ffi::OsString>,
         },
         /// Provide the revision specification like `@~1` to explain.
         #[clap(visible_alias = "e")]

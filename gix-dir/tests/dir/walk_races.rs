@@ -18,6 +18,7 @@ fn directories_removed_or_replaced_before_reading_follow_deletion_policy() -> Te
         for emit_untracked in [walk::EmissionMode::Matching, walk::EmissionMode::CollapseDirectory] {
             for for_deletion in DELETION_MODES {
                 let result = walk_with_directory_change(
+                    [],
                     walk::Options {
                         emit_untracked,
                         for_deletion,
@@ -68,6 +69,7 @@ fn unreadable_directories_are_skipped_only_for_non_deletion_walks() -> TestResul
     for emit_untracked in [walk::EmissionMode::Matching, walk::EmissionMode::CollapseDirectory] {
         for for_deletion in DELETION_MODES {
             let result = walk_with_directory_change(
+                [],
                 walk::Options {
                     emit_untracked,
                     for_deletion,
@@ -103,7 +105,31 @@ fn unreadable_directories_are_skipped_only_for_non_deletion_walks() -> TestResul
     Ok(())
 }
 
+#[test]
+fn skipped_ignored_directory_removed_before_inspection_prevents_collapse() -> TestResult {
+    let (out, collected) = walk_with_directory_change(
+        ["ignored"],
+        walk::Options {
+            emit_untracked: walk::EmissionMode::CollapseDirectory,
+            emit_ignored: Some(walk::EmissionMode::CollapseDirectory),
+            ..options()
+        },
+        |path| std::fs::remove_dir_all(path),
+    )?;
+    assert_eq!(
+        out.read_dir_errors, 1,
+        "the failed inspection makes the walk incomplete"
+    );
+    assert_eq!(
+        collected.into_entries_by_path(),
+        [entry("parent/keep", entry::Status::Untracked, entry::Kind::File)],
+        "the parent stays expanded when its ignored subtree could not be checked"
+    );
+    Ok(())
+}
+
 fn walk_with_directory_change(
+    fixture_args: impl IntoIterator<Item = &'static str>,
     options: walk::Options<'_>,
     change: impl FnMut(&Path) -> io::Result<()>,
 ) -> TestResult<(walk::Outcome, walk::delegate::Collect)> {
@@ -115,30 +141,28 @@ fn walk_with_directory_change(
     }
 
     impl<F: FnMut(&Path) -> io::Result<()>> walk::Delegate for ChangeDirectory<'_, F> {
+        fn should_interrupt(&self) -> bool {
+            self.collected.should_interrupt()
+        }
+
         fn emit(&mut self, entry: EntryRef<'_>, dir_status: Option<entry::Status>) -> walk::Action {
             self.collected.emit(entry, dir_status)
         }
 
-        fn can_recurse(
-            &mut self,
-            entry: EntryRef<'_>,
-            for_deletion: Option<walk::ForDeletionMode>,
-            worktree_root_is_repository: bool,
-        ) -> bool {
+        fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
             if *entry.rela_path == "parent/gone" {
                 (self.change)(&self.root.join("parent/gone")).expect("the observed directory can be changed");
                 self.changed = true;
             }
-            entry.status.can_recurse(
-                entry.disk_kind,
-                entry.pathspec_match,
-                for_deletion,
-                worktree_root_is_repository,
-            )
+            default
         }
     }
 
-    let fixture = gix_testtools::scripted_fixture_writable("concurrent-change.sh")?;
+    let fixture = gix_testtools::scripted_fixture_writable_with_args(
+        "concurrent-change.sh",
+        fixture_args,
+        gix_testtools::Creation::CopyFromReadOnly,
+    )?;
     let root = fixture.path();
     let mut delegate = ChangeDirectory {
         root,

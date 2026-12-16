@@ -36,10 +36,10 @@ impl Pipeline {
             ..
         } = Configuration::at_path(
             path,
-            &self.options.drivers,
+            &self.options,
             &mut self.attrs,
             attributes,
-            self.options.eol_config,
+            self.processes.fail_on_clean_filter_error,
             false,
             &self.options.encodings_with_roundtrip_check,
         )?;
@@ -66,26 +66,34 @@ impl Pipeline {
             ..
         } = Configuration::at_path(
             path,
-            &self.options.drivers,
+            &self.options,
             &mut self.attrs,
             attributes,
-            self.options.eol_config,
+            self.processes.fail_on_clean_filter_error,
             false,
             &self.options.encodings_with_roundtrip_check,
         )?;
         if let Some(driver) = driver {
             if driver.process.is_none() {
-                src = self.processes.apply_single_stream(
+                let strict = self.processes.fail_on_clean_filter_error;
+                let result = self.processes.apply_single_stream(
                     driver,
                     src,
                     driver::Operation::Clean,
                     self.context.with_path(path),
                     budget,
                     interrupt,
-                )?;
-            } else if let Some(mut read) =
-                self.processes
-                    .apply(driver, &mut src, driver::Operation::Clean, self.context.with_path(path))?
+                );
+                src = if strict {
+                    result.or_raise(|| driver::apply::CleanFilterError {
+                        name: driver.name.clone(),
+                    })?
+                } else {
+                    result?
+                };
+            } else if let Some(mut read) = self
+                .processes
+                .apply_clean(driver, &mut src, self.context.with_path(path))?
             {
                 let mut out = budget.spool().or_error()?;
                 stream::copy(&mut read, &mut out, interrupt).or_error()?;
@@ -202,10 +210,10 @@ impl Pipeline {
             ..
         } = Configuration::at_path(
             path,
-            &self.options.drivers,
+            &self.options,
             &mut self.attrs,
             attributes,
-            self.options.eol_config,
+            false,
             options.unknown_encoding == to_worktree::UnknownEncoding::Ignore,
             &[],
         )?;

@@ -1,7 +1,7 @@
 use std::{
     io::{Cursor, Read, Seek, SeekFrom, Write},
     ops::Deref,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
 };
 
 use gix_error::{OptionExt, Result, ResultExt, bail, corruption};
@@ -45,9 +45,9 @@ pub(crate) fn resolve(
     expected_size: u64,
     base: Option<&[u8]>,
     budget: &Arc<Budget>,
-    interrupt: &AtomicBool,
+    interrupt: &dyn Fn() -> bool,
 ) -> Result<(Spool, usize)> {
-    stream::check(interrupt).or_error()?;
+    stream::check_with(interrupt).or_error()?;
     let original_len = compressed.len();
     let mut decoder = gix_zlib::stream::inflate::Reader::new(&mut compressed);
     let mut out = budget.spool().or_error()?;
@@ -58,7 +58,7 @@ pub(crate) fn resolve(
         if base_size != base.len() as u64 {
             bail!(corruption("Delta base size mismatch"));
         }
-        data::delta::stream::apply(
+        data::delta::stream::apply_with(
             &mut delta,
             &mut Cursor::new(base),
             base_size,
@@ -70,7 +70,7 @@ pub(crate) fn resolve(
             bail!(corruption("Truncated delta instructions"));
         }
     } else {
-        let copied = stream::copy(&mut (&mut decoder).take(expected_size), &mut out, interrupt).or_error()?;
+        let copied = stream::copy_with(&mut (&mut decoder).take(expected_size), &mut out, interrupt).or_error()?;
         if copied != expected_size {
             bail!(corruption("Pack entry size mismatch"));
         }
@@ -97,13 +97,14 @@ impl<T: crate::FileData> data::File<T> {
         first: data::Entry,
         resolve_ref: impl Fn(&gix_hash::oid) -> Result<Option<data::Entry>>,
         budget: &Arc<Budget>,
-        interrupt: &AtomicBool,
+        interrupt: &dyn Fn() -> bool,
     ) -> Result<(Mapped, super::entry::Outcome)> {
         let mut current = first.clone();
         let mut chain = budget.spool().or_error()?;
         let mut cycle = super::DeltaCycle::new(first.pack_offset());
         let (kind, mut body, mut compressed_size) = loop {
-            stream::check(interrupt).or_error()?;
+            stream::check_with(interrupt).or_error()?;
+            self.decode_limits().check_entry(&current)?;
             let next = match current.header {
                 Header::OfsDelta { base_distance } => self.entry(
                     current
@@ -195,9 +196,19 @@ mod tests {
     fn bounded_decode_preserves_corruption_cancellation_and_scratch_errors() -> gix_testtools::TestResult {
         let dir = gix_testtools::tempfile::tempdir()?;
         let budget = Budget::new(dir.path())?;
+        let limited = pack(Header::Blob, b"payload", false)?.with_decode_limits(data::DecodeLimits {
+            max_entry_bytes: Some(6),
+            ..Default::default()
+        });
+        let err = limited
+            .decode_entry_bounded(limited.entry(12)?, |_| Ok(None), &budget, &|| false)
+            .err()
+            .expect("streaming may reduce workspace use but must enforce the entry ceiling");
+        assert!(allocation_limit(&err));
+        assert_eq!(budget.usage().0, 0);
         let broken = pack(Header::Blob, b"payload", true)?;
         let error = broken
-            .decode_entry_bounded(broken.entry(12)?, |_| Ok(None), &budget, &AtomicBool::new(false))
+            .decode_entry_bounded(broken.entry(12)?, |_| Ok(None), &budget, &|| false)
             .err()
             .expect("truncated compressed bytes are rejected");
         assert!(error.is_corrupted(), "{error:?}");
@@ -205,14 +216,14 @@ mod tests {
 
         let valid = pack(Header::Blob, b"payload", false)?;
         let error = valid
-            .decode_entry_bounded(valid.entry(12)?, |_| Ok(None), &budget, &AtomicBool::new(true))
+            .decode_entry_bounded(valid.entry(12)?, |_| Ok(None), &budget, &|| true)
             .err()
             .expect("cancelled before reading");
         assert!(error.is_cancelled(), "{error:?}");
         assert_eq!(budget.usage().0, 0);
         let charge = budget.charge(stream::SCRATCH_LIMIT)?;
         let error = valid
-            .decode_entry_bounded(valid.entry(12)?, |_| Ok(None), &budget, &AtomicBool::new(false))
+            .decode_entry_bounded(valid.entry(12)?, |_| Ok(None), &budget, &|| false)
             .err()
             .expect("scratch quota is enforced before writing");
         assert!(format!("{error:?}").contains("hard 1 GiB aggregate scratch budget"));
@@ -228,12 +239,7 @@ mod tests {
             false,
         )?;
         let error = cycle
-            .decode_entry_bounded(
-                cycle.entry(12)?,
-                |_| Ok(Some(cycle.entry(12)?)),
-                &budget,
-                &AtomicBool::new(false),
-            )
+            .decode_entry_bounded(cycle.entry(12)?, |_| Ok(Some(cycle.entry(12)?)), &budget, &|| false)
             .err()
             .expect("bounded lookup detects a ref-delta cycle");
         assert!(error.is_corrupted(), "{error:?}");

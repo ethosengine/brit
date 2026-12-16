@@ -331,7 +331,7 @@ pub(crate) fn changes(
     new: Option<ObjectId>,
     filter: &PathFilter,
 ) -> Result<Vec<Change>> {
-    changes_matching(repo, old, new, |path, gitlink| filter.matches(path, gitlink))
+    changes_matching(repo, old, new, |path, gitlink| Ok(filter.matches(path, gitlink)))
 }
 
 /// Collect changed file pairs passing a repository-relative path predicate.
@@ -339,7 +339,7 @@ pub(in crate::repository) fn changes_matching(
     repo: &gix::Repository,
     old: Option<ObjectId>,
     new: Option<ObjectId>,
-    mut includes: impl FnMut(&BStr, bool) -> bool,
+    mut includes: impl FnMut(&BStr, bool) -> Result<bool>,
 ) -> Result<Vec<Change>> {
     use gix::{
         diff::tree::recorder::Change as TreeChange,
@@ -389,19 +389,19 @@ pub(in crate::repository) fn changes_matching(
         entry.0 = entry.0.or(old);
         entry.1 = entry.1.or(new);
     }
-    Ok(by_path
-        .into_iter()
-        .filter(|(path, (old, new))| {
-            let gitlink = old.iter().chain(new).any(|(mode, _)| *mode == GITLINK);
-            includes(path.as_bstr(), gitlink)
-        })
-        .map(|(path, (old, new))| Change {
-            path,
-            old,
-            new,
-            rename_from: None,
-        })
-        .collect())
+    let mut selected = Vec::new();
+    for (path, (old, new)) in by_path {
+        let gitlink = old.iter().chain(&new).any(|(mode, _)| *mode == GITLINK);
+        if includes(path.as_bstr(), gitlink)? {
+            selected.push(Change {
+                path,
+                old,
+                new,
+                rename_from: None,
+            });
+        }
+    }
+    Ok(selected)
 }
 
 /// Collect the changes for `log --stat`, which applies rename detection after path selection.
@@ -479,6 +479,7 @@ pub(crate) fn stat_changes(
         repo,
         |_| Ok::<_, std::io::Error>(()),
         Context::default(),
+        None,
     )?;
     changes.retain_mut(|change| {
         if let Some((path, side)) = matches.remove(&change.path) {

@@ -1,19 +1,16 @@
 use std::{
     io::{BufReader, IsTerminal, stdin},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gitoxide_core::{pack::verify, repository::PathsOrPatterns};
+use gix::error::OptionExt;
 use gix::{
     Result,
     bstr::{BString, io::BufReadExt},
-    error::{OptionExt, ResultExt, bail, message},
+    error::{ResultExt, bail, message},
 };
 
 use crate::{
@@ -299,10 +296,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
     let thread_limit = args.threads;
     let verbose = args.verbose;
     let format = args.format;
-    #[cfg(feature = "tracing")]
-    let trace = args.trace;
-    #[cfg(not(feature = "tracing"))]
-    let trace = 0;
+    let trace = args.tracing.trace;
     let cmd = args.cmd;
     let pack_repair = matches!(&cmd, Subcommands::Maintenance { .. });
     let guards = std::cell::RefCell::new(super::MutationGuards::default());
@@ -334,7 +328,8 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
         .and_then(crate::shared::pretty::TraceGuard::output)
         .unwrap_or_default();
     let object_hash = args.object_hash;
-    let config = args.config;
+    let repo_trust = args.repo_trust;
+    let config_overrides = args.config;
     let repository = args.repository;
     let repository_path = repository.clone();
     enum Mode {
@@ -345,50 +340,38 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
     }
 
     let repository = {
-        let config = config.clone();
-        move |mut mode: Mode| -> Result<gix::Repository> {
-            let mut mapping: gix::sec::trust::Mapping<gix::open::Options> = Default::default();
-            if !config.is_empty() {
-                mode = match mode {
-                    Mode::Lenient => Mode::Strict,
-                    Mode::LenientWithGitInstallConfig => Mode::StrictWithGitInstallConfig,
-                    _ => mode,
-                };
-            }
+        let config_overrides = config_overrides.clone();
+        move |mode: Mode| -> Result<gix::Repository> {
             let strict_toggle = matches!(mode, Mode::Strict | Mode::StrictWithGitInstallConfig) || args.strict;
-            mapping.full = mapping.full.strict_config(strict_toggle);
-            mapping.reduced = mapping.reduced.strict_config(strict_toggle);
-            if pack_repair {
-                // Maintenance only needs the repository paths and hash kind.
-                // It writes from a separate store containing the selected packs.
-                let slots = gix::odb::store::init::Slots::Given(1);
-                mapping.full = mapping.full.object_store_slots(slots);
-                mapping.reduced = mapping.reduced.object_store_slots(slots);
-            }
             let git_installation = matches!(
                 mode,
                 Mode::StrictWithGitInstallConfig | Mode::LenientWithGitInstallConfig
             );
-            let to_match_settings = |mut opts: gix::open::Options| {
-                opts.permissions.config.git_binary = git_installation;
-                opts.permissions.attributes.git_binary = git_installation;
-                if config.is_empty() {
-                    opts
-                } else {
-                    opts.cli_overrides(config.clone())
+            let configure_open_options = |options: gix::open::Options| {
+                let mut options = options.strict_config(strict_toggle);
+                if pack_repair {
+                    options = options.object_store_slots(gix::odb::store::init::Slots::Limit(1));
                 }
+                options.permissions.config.git_binary = git_installation;
+                options.permissions.attributes.git_binary = git_installation;
+                config_overrides.apply(options)
             };
-            mapping.full.modify(to_match_settings);
-            mapping.reduced.modify(to_match_settings);
-            let mut repo = gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
-                &repository,
-                Default::default(),
-                mapping,
-            )
-            .map(gix::Repository::from)?;
-            if !config.is_empty() {
+            let mut repo = match repo_trust {
+                Some(trust) => trust
+                    .apply(configure_open_options(gix::open::Options::default_for_level(
+                        trust.level(),
+                    )))
+                    .discover_with_environment_overrides(&repository),
+                None => gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
+                    &repository,
+                    Default::default(),
+                    |options, _| configure_open_options(options),
+                )
+                .map(Into::into),
+            }?;
+            if !config_overrides.values.is_empty() {
                 repo.config_snapshot_mut()
-                    .append_config(config.iter(), gix::config::Source::Cli)
+                    .append_config(config_overrides.values.iter(), gix::config::Source::Cli)
                     .or_raise(|| message("Unable to parse command-line configuration"))?;
             }
             {
@@ -410,22 +393,13 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
         }
     };
 
+    let config = config_overrides.values;
     let auto_verbose = !args.no_verbose;
     // The status progress renderer clears its final line on shutdown even on a pipe.
     let status_verbose = auto_verbose && std::io::stderr().is_terminal();
 
-    let should_interrupt = Arc::new(AtomicBool::new(false));
-    #[expect(
-        unsafe_code,
-        reason = "installing the process signal handler is unsafe; the handler only stores an atomic flag"
-    )]
-    unsafe {
-        // SAFETY: The closure doesn't use mutexes or memory allocation, so it should be safe to call from a signal handler.
-        gix::interrupt::init_handler(1, {
-            let should_interrupt = Arc::clone(&should_interrupt);
-            move || should_interrupt.store(true, Ordering::SeqCst)
-        })?;
-    }
+    gix::interrupt::init_handler_default(1)?;
+    let should_interrupt = gix::interrupt::is_triggered;
 
     match cmd {
         Subcommands::Notify(command) => core::notify::function(
@@ -443,7 +417,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
             },
             std::io::stdout().lock(),
             std::io::stderr().lock(),
-            &should_interrupt,
+            should_interrupt,
         ),
         Subcommands::Watch(command) => {
             let (options, poll_interval) = command.into_options()?;
@@ -454,7 +428,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                 || repository(Mode::Lenient),
                 std::io::stdout().lock(),
                 std::io::stderr().lock(),
-                &should_interrupt,
+                should_interrupt,
             )
         }
         Subcommands::Fsmonitor(command) => core::repository::fsmonitor::execute(
@@ -462,14 +436,19 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
             command.into_command(),
             config,
             std::io::stdout().lock(),
-            &should_interrupt,
+            should_interrupt,
         ),
         #[cfg(feature = "tix")]
         Subcommands::Tix(command) => command.run_as(
             repository(Mode::Lenient)?.into_sync(),
             gix_tix::command::Invocation::GixTix,
         ),
-        Subcommands::Env => prepare_and_run("env", verbose, None, move |_progress, out, _err| core::env(out, format)),
+        Subcommands::Env => prepare_and_run("env", verbose, None, move |_progress, out, _err| {
+            let repo_trust = repository(Mode::LenientWithGitInstallConfig)
+                .ok()
+                .map(|repo| repo.git_dir_trust());
+            core::env(repo_trust, out, format)
+        }),
         Subcommands::Editor { paths } => core::repository::editor(repository(Mode::Lenient)?, paths),
         Subcommands::Merge(merge::Platform { cmd, revision, .. }) => match cmd {
             None => prepare_and_run("merge", verbose, None, move |_progress, _out, _err| {
@@ -813,7 +792,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                     &path,
                     out,
                     progress,
-                    &should_interrupt,
+                    &gix::interrupt::IS_INTERRUPTED,
                     core::repository::worktree::AddOptions {
                         new_branch: branch,
                         commit_ish,
@@ -841,6 +820,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
         #[cfg(feature = "gitoxide-core-tools-clean")]
         Subcommands::Clean(crate::plumbing::options::clean::Command {
             debug,
+            statistics,
             dry_run: _,
             execute,
             ignored,
@@ -848,9 +828,8 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
             directories,
             pathspec,
             repositories,
+            whole_ignored_directories,
             pathspec_matches_result,
-            skip_hidden_repositories,
-            find_untracked_repositories,
         }) => prepare_and_run("clean", verbose, None, move |_progress, out, err| {
             core::repository::clean(
                 repository(Mode::Lenient)?,
@@ -859,20 +838,21 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                 pathspec,
                 core::repository::clean::Options {
                     debug,
+                    statistics,
                     format,
                     execute,
                     ignored,
                     precious,
                     directories,
                     repositories,
+                    whole_ignored_directories,
                     pathspec_matches_result,
-                    skip_hidden_repositories: skip_hidden_repositories.map(Into::into),
-                    find_untracked_repositories: find_untracked_repositories.into(),
                 },
             )
         }),
         Subcommands::Status(crate::plumbing::options::status::Platform {
             ignored,
+            skip_ignored_directory_checks,
             untracked,
             ahead_behind,
             format: status_format,
@@ -914,6 +894,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                 err,
                 progress,
                 core::repository::status::Options {
+                    skip_ignored_directory_checks,
                     format: status_format,
                     nul,
                     branch,
@@ -945,29 +926,10 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                 },
             )
         }),
-        Subcommands::Dirwalk(crate::plumbing::options::dirwalk::Platform {
-            statistics,
-            untracked,
-            pathspec,
-        }) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
-            core::repository::dirwalk::walk(
-                repository(Mode::Lenient)?,
-                pathspec,
-                out,
-                err,
-                core::repository::dirwalk::Options {
-                    output_format: format,
-                    statistics,
-                    untracked: match untracked {
-                        crate::plumbing::options::dirwalk::Untracked::Collapsed => {
-                            core::repository::dirwalk::Untracked::Collapsed
-                        }
-                        crate::plumbing::options::dirwalk::Untracked::Matching => {
-                            core::repository::dirwalk::Untracked::Matching
-                        }
-                    },
-                },
-            )
+        Subcommands::Dirwalk(args) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
+            let repo = repository(Mode::Lenient)?;
+            let options = args.walk_options(repo.dirwalk_options()?, format);
+            core::repository::dirwalk::walk(repo, args.pathspec, out, err, options)
         }),
         Subcommands::Submodule(platform) => match platform
             .cmds
@@ -1573,7 +1535,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                             core::pack::receive::Context {
                                 thread_limit,
                                 format,
-                                should_interrupt,
+                                should_interrupt: &should_interrupt,
                                 out,
                                 object_hash,
                             },
@@ -1601,7 +1563,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                             delete_pack,
                             sink_compress,
                             verify,
-                            should_interrupt,
+                            should_interrupt: Some(&should_interrupt),
                             object_hash,
                         },
                     )
@@ -1622,6 +1584,10 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                     move |progress, out, err| {
                         let mode = verify_mode(decode, re_encode);
                         let output_statistics = if statistics { Some(format) } else { None };
+                        let decode_limits = gix::config::tree::gitoxide::Objects::decode_limits_from_overrides(
+                            repo_trust.map_or(gix::sec::Trust::Reduced, super::options::Trust::level),
+                            &config,
+                        )?;
                         verify::pack_or_pack_index(
                             path,
                             progress,
@@ -1635,6 +1601,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                                 should_interrupt: &should_interrupt,
                                 object_hash,
                             },
+                            decode_limits,
                         )
                     },
                 )
@@ -1668,12 +1635,31 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                             verbose,
                             core::pack::multi_index::PROGRESS_RANGE,
                             move |progress, _out, _err| {
+                                let repo = (multi_index_path
+                                    == std::path::Path::new(".git/objects/pack/multi-pack-index"))
+                                .then(|| repository(Mode::Lenient));
+                                let shared_repository_permissions = match repo {
+                                    Some(Ok(repo)) => {
+                                        let repository_index =
+                                            repo.objects.store_ref().path().join("pack/multi-pack-index");
+                                        if gix::path::realpath(&multi_index_path)?
+                                            == gix::path::realpath(repository_index)?
+                                        {
+                                            repo.refs.shared_repository_permissions
+                                        } else {
+                                            gix::fs::SharedPermissions::Umask
+                                        }
+                                    }
+                                    Some(Err(err)) if !err.is_not_found() => return Err(err),
+                                    _ => gix::fs::SharedPermissions::Umask,
+                                };
                                 core::pack::multi_index::create(
                                     index_paths,
                                     multi_index_path,
                                     progress,
                                     &should_interrupt,
                                     object_hash,
+                                    shared_repository_permissions,
                                 )
                             },
                         ),
@@ -1710,7 +1696,7 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                                     format,
                                     out,
                                     object_hash,
-                                    should_interrupt: &gix::interrupt::IS_INTERRUPTED,
+                                    should_interrupt,
                                 },
                             )
                         },
@@ -1751,13 +1737,31 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                 svg,
                 limit,
                 long_hashes,
+                all,
+                objects,
             } => prepare_and_run(
                 "revision-list",
-                auto_verbose,
+                // The progress renderer buffers stdout, which can be large in object mode.
+                auto_verbose && !objects,
                 core::repository::revision::list::PROGRESS_RANGE,
                 move |progress, out, _err| {
+                    use gix::config::tree::{Core, gitoxide};
+
+                    let mut repo = repository(Mode::Lenient)?;
+                    let config = repo.config_snapshot();
+                    if [
+                        Core::DELTA_BASE_CACHE_LIMIT,
+                        gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT,
+                    ]
+                    .into_iter()
+                    .all(|key| config.string_implicit(key).is_none())
+                    {
+                        let mut config = repo.config_snapshot_mut();
+                        config.append_config(["core.deltaBaseCacheLimit=4m"], gix::config::Source::Api)?;
+                        config.commit()?;
+                    }
                     core::repository::revision::list(
-                        repository(Mode::Lenient)?,
+                        repo,
                         progress,
                         out,
                         core::repository::revision::list::Context {
@@ -1765,9 +1769,12 @@ pub fn run_with_command(args: Args, command: clap::Command) -> Result<()> {
                             spec,
                             format,
                             long_hashes,
-                            text: svg.map_or(core::repository::revision::list::Format::Text, |path| {
-                                core::repository::revision::list::Format::Svg { path }
-                            }),
+                            all,
+                            text: match (objects, svg) {
+                                (true, _) => core::repository::revision::list::Format::Objects,
+                                (false, Some(path)) => core::repository::revision::list::Format::Svg { path },
+                                (false, None) => core::repository::revision::list::Format::Text,
+                            },
                         },
                     )
                 },
@@ -2477,7 +2484,7 @@ mod tests {
         #[cfg(feature = "tracing")]
         {
             let args = Args::try_parse_from(["gix", "-tt", "tix"])?;
-            assert_eq!(args.trace, 2);
+            assert_eq!(args.tracing.trace, 2);
             assert_eq!(
                 Args::try_parse_from(["gix", "tix", "-t"])
                     .expect_err("embedded tix does not repeat the trace flag")

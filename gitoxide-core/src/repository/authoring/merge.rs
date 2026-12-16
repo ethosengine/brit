@@ -130,8 +130,13 @@ impl ResolvedMerge {
             .map(|name| repo.git_dir().join(name))
             .chain(std::iter::once(repo.index_path()))
             .map(|path| {
-                gix::lock::Marker::acquire_to_hold_resource(&path, gix::lock::acquire::Fail::Immediately, None, 0)
-                    .with_context(|| format!("lock merge input {}", path.display()))
+                gix::lock::Marker::acquire_to_hold_resource(
+                    &path,
+                    gix::lock::acquire::Fail::Immediately,
+                    None,
+                    Default::default(),
+                )
+                .with_context(|| format!("lock merge input {}", path.display()))
             })
             .collect::<Result<_>>()?;
         self.validate(repo)?;

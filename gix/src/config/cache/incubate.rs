@@ -1,17 +1,21 @@
 use super::util;
 
-use crate::error::{ErrorExt, bail, message, validation};
+use crate::error::{ErrorExt, bail, message, unsupported, validation};
 use crate::{
     Result,
     config::{
-        cache::util::{ApplyLeniency, ApplyLeniencyDefaultValue},
-        tree::{Core, Extensions, gitoxide},
+        cache::util::ApplyLeniency,
+        tree::{Core, Extensions},
     },
     repository::FormatVersion,
 };
 
 /// A utility to deal with the cyclic dependency between the ref store and the configuration. The ref-store needs the
 /// object hash kind, and the configuration needs the current branch name to resolve conditional includes with `onbranch`.
+///
+/// Bootstrap settings are read directly from the repository's `config` and, when enabled, `config.worktree`,
+/// without following includes or applying the section trust filter. Even a reduced-trust repository must be
+/// interpreted using its own format and layout settings.
 pub(crate) struct StageOne {
     pub git_dir_config: gix_config::File,
     pub buf: Vec<u8>,
@@ -26,7 +30,6 @@ pub(crate) struct StageOne {
     pub object_hash: gix_hash::Kind,
     pub reflog: Option<gix_ref::store::WriteReflog>,
     pub precompose_unicode: bool,
-    pub protect_windows: bool,
 }
 
 /// Initialization
@@ -37,7 +40,6 @@ impl StageOne {
         git_dir_trust: gix_sec::Trust,
         lossy: bool,
         lenient: bool,
-        mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
     ) -> Result<Self> {
         let mut buf = Vec::with_capacity(512);
         #[cfg(feature = "notify")]
@@ -53,27 +55,47 @@ impl StageOne {
 
         let is_bare = util::config_bool_opt(&config, &Core::BARE, "core.bare", lenient)?;
         let repo_format_version = Core::REPOSITORY_FORMAT_VERSION
-            .try_into_repository_format_version(config.integer(Core::REPOSITORY_FORMAT_VERSION))?
-            .unwrap_or_default();
-        let object_hash = match (repo_format_version, config.string(Extensions::OBJECT_FORMAT)) {
-            // objectFormat is a repository format version 1 extension.
-            (FormatVersion::V1, Some(format)) => Extensions::OBJECT_FORMAT.try_into_object_format(format)?,
-            (FormatVersion::V0, Some(_)) => {
+            .try_into_repository_format_version(config.integer(Core::REPOSITORY_FORMAT_VERSION))?;
+        if let Some(version) = repo_format_version {
+            version.validate_extensions(&config)?;
+        }
+        // Git ignores this extension without a format version. Check it before selecting the primary hash.
+        if let Some(repo_format_version) = repo_format_version
+            && config.string_implicit(Extensions::COMPAT_OBJECT_FORMAT).is_some()
+        {
+            bail!(match repo_format_version {
+                FormatVersion::V0 => validation(
+                    "extensions.compatObjectFormat is a v1-only extension, but the repository format version is 0"
+                ),
+                FormatVersion::V1 => unsupported("extensions.compatObjectFormat is not supported"),
+            });
+        }
+
+        // Relative links are resolved by discovery regardless of this compatibility marker.
+        if let Some(version) = repo_format_version {
+            let relative_worktrees =
+                Extensions::RELATIVE_WORKTREES.enrich_error(config.boolean(Extensions::RELATIVE_WORKTREES))?;
+            if version == FormatVersion::V0 && relative_worktrees.is_some() {
+                bail!(validation(
+                    "extensions.relativeWorktrees requires core.repositoryFormatVersion=1",
+                ));
+            }
+        }
+
+        // An omitted version selects the legacy hash even when objectFormat is set.
+        let object_hash = match (repo_format_version, config.string_implicit(Extensions::OBJECT_FORMAT)) {
+            (Some(FormatVersion::V1), Some(Some(format))) => {
+                Extensions::OBJECT_FORMAT.try_into_object_format(format)?
+            }
+            (Some(FormatVersion::V1), Some(None)) => bail!(validation("extensions.objectFormat requires a value")),
+            (Some(FormatVersion::V0), Some(_)) => {
                 bail!(validation(
                     "extensions.objectFormat is a v1-only extension, but the repository format version is 0; set core.repositoryFormatVersion=1 to use it, or remove extensions.objectFormat to fall back to the default Sha1 format (if supported by this build)"
                 ));
             }
-            (FormatVersion::V0 | FormatVersion::V1, None) => legacy_object_hash()?,
+            _ => legacy_object_hash()?,
         };
 
-        // Relative links are resolved by discovery regardless of this compatibility marker.
-        let relative_worktrees =
-            Extensions::RELATIVE_WORKTREES.enrich_error(config.boolean(Extensions::RELATIVE_WORKTREES))?;
-        if repo_format_version == FormatVersion::V0 && relative_worktrees.is_some() {
-            bail!(validation(
-                "extensions.relativeWorktrees requires core.repositoryFormatVersion=1",
-            ));
-        }
         let extension_worktree = util::config_bool(
             &config,
             &Extensions::WORKTREE_CONFIG,
@@ -99,12 +121,6 @@ impl StageOne {
             .with_leniency(lenient)?
             .unwrap_or_default();
 
-        const IS_WINDOWS: bool = cfg!(windows);
-        let protect_windows = gitoxide::Core::PROTECT_WINDOWS
-            .enrich_error(config.boolean_filter(gitoxide::Core::PROTECT_WINDOWS, &mut filter_config_section))
-            .with_lenient_default_value(lenient, Some(IS_WINDOWS))?
-            .unwrap_or(IS_WINDOWS);
-
         let reflog = util::query_refupdates(&config, lenient)?;
         Ok(StageOne {
             git_dir_config: config,
@@ -116,7 +132,6 @@ impl StageOne {
             object_hash,
             reflog,
             precompose_unicode,
-            protect_windows,
         })
     }
 }

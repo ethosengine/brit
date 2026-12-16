@@ -38,6 +38,8 @@ pub trait ReferenceExt: Sealed {
     /// This is useful to learn where this reference is ultimately pointing to after following all symbolic
     /// refs and all annotated tags to the first non-tag object.
     ///
+    /// Peeling a symbolic ref uses `objects` to apply the finder's replacement settings.
+    ///
     /// Note that this method mutates `self` in place if it does not already point to a
     /// non-symbolic object.
     fn peel_to_id(&mut self, store: &file::Store, objects: &dyn gix_object::Find) -> Result<ObjectId>;
@@ -62,6 +64,15 @@ pub trait ReferenceExt: Sealed {
         store: &file::Store,
         objects: &dyn gix_object::Find,
         packed: Option<&packed::Buffer>,
+    ) -> Result<ObjectId>;
+
+    /// Like [`ReferenceExt::peel_to_id_packed()`], using `buf` as scratch space for object lookups.
+    fn peel_to_id_packed_with_buffer(
+        &mut self,
+        store: &file::Store,
+        objects: &dyn gix_object::Find,
+        packed: Option<&packed::Buffer>,
+        buf: &mut Vec<u8>,
     ) -> Result<ObjectId>;
 
     /// Like [`ReferenceExt::peel_to_id_packed()`], with operation-owned object access.
@@ -141,14 +152,24 @@ impl ReferenceExt for Reference {
         objects: &dyn gix_object::Find,
         packed: Option<&packed::Buffer>,
     ) -> Result<ObjectId> {
-        let mut buf = Vec::new();
+        self.peel_to_id_packed_with_buffer(store, objects, packed, &mut Vec::new())
+    }
+
+    fn peel_to_id_packed_with_buffer(
+        &mut self,
+        store: &file::Store,
+        objects: &dyn gix_object::Find,
+        packed: Option<&packed::Buffer>,
+        buf: &mut Vec<u8>,
+    ) -> Result<ObjectId> {
         self.peel_to_id_packed_with(store, packed, &mut |object_id, name| {
+            buf.clear();
             let gix_object::Data {
                 kind,
                 data,
                 object_hash,
             } = objects
-                .try_find(object_id, &mut buf)
+                .try_find(object_id, buf)
                 .or_raise(|| {
                     Message::new("Could not peel reference to an object")
                         .with("object_id", object_id.to_string())
@@ -188,7 +209,10 @@ impl ReferenceExt for Reference {
                 Ok(peeled)
             }
             None => {
-                let mut object_id = self.follow_to_object_packed(store, packed)?;
+                let resolved = self.follow_to_object_packed(store, packed);
+                // A packed peel may use different replacements, including on retry after a failed lookup.
+                self.peeled = None;
+                let mut object_id = resolved?;
                 while let Some(target) = tag_target(&object_id, self.name.as_ref())? {
                     object_id = target;
                 }

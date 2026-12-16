@@ -485,6 +485,9 @@ impl<'a> TreeCollector<'a> {
 }
 
 impl<'a> gix::traverse::tree::Visit for TreeCollector<'a> {
+    fn should_visit_entry(&mut self, _: &gix::objs::tree::EntryRef<'_>) -> bool {
+        true
+    }
     /// Restore path from the back of the deque (depth-first; not used here).
     fn pop_back_tracked_path_and_set_current(&mut self) {
         self.path = self.path_deque.pop_back().unwrap_or_default();
@@ -576,7 +579,7 @@ impl<'a> gix::traverse::tree::Visit for TreeCollector<'a> {
             )?;
             BritCid::compute_reader(gix::utils::interrupt::Read {
                 inner: spool,
-                should_interrupt: &gix::interrupt::IS_INTERRUPTED,
+                should_interrupt: &gix::interrupt::is_triggered,
             })
             .or_error()
         })();

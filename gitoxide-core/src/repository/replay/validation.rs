@@ -353,7 +353,7 @@ fn verify_object_in(
             &mut bytes,
             size,
             &mut gix::progress::Discard,
-            &gix::interrupt::IS_INTERRUPTED
+            &gix::interrupt::is_triggered
         )? == id,
         "pinned object checksum mismatch"
     );

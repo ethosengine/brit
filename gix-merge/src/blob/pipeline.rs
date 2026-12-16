@@ -44,7 +44,7 @@ pub enum Mode {
     ///
     /// Sources that are located in a worktree are merely converted to what *would* be stored in Git.
     ///
-    /// This is useful to prevent merge conflicts due to inconcistent whitespace.
+    /// This is useful to prevent merge conflicts due to inconsistent whitespace.
     Renormalize,
 }
 
@@ -154,9 +154,7 @@ impl Pipeline {
         use gix_error::{OptionExt, ResultExt, message};
 
         if !matches!(mode, EntryKind::Blob | EntryKind::BlobExecutable) {
-            bail!(gix_error::validation(format!(
-                "Entry at '{rela_path}' must be regular file or symlink, but was {mode:?}"
-            )));
+            bail!("Entry at '{rela_path}' must be regular file or symlink, but was {mode:?}".validation());
         }
 
         let id = id.filter(|id| !id.is_null());

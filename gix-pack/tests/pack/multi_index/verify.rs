@@ -1,51 +1,25 @@
-use std::sync::atomic::AtomicBool;
-
+use gix_error::{Class, ResourceExhaustionKind};
+use gix_pack::{data::DecodeLimits, multi_index::verify::integrity::Options};
 use gix_utils::progress;
 use maplit::btreemap;
 
 use crate::{multi_index::multi_index, object_hash};
 
 #[test]
-fn integrity_respects_metadata_alloc_limit() -> gix_testtools::TestResult {
-    let (_, path) = multi_index(object_hash());
-    let file = gix_pack::multi_index::File::at(path, Some(1024))?;
-    for deep_check in [false, true] {
-        let err = if deep_check {
-            file.verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())
-                .err()
-        } else {
-            file.verify_integrity_fast(&mut progress::Discard, &AtomicBool::new(false))
-                .err()
-        }
-        .expect("the per-object metadata exceeds the limit even though index names fit");
-        assert!(
-            err.classify().any(|classification| {
-                classification.class()
-                    == gix_error::Class::ResourceExhaustion(gix_error::ResourceExhaustionKind::AllocationLimit)
-            }),
-            "both verification modes bound multi-index metadata allocations"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn checksum() -> gix_testtools::TestResult {
     let (file, _) = multi_index(object_hash());
     assert_eq!(
-        file.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
+        file.verify_checksum(&mut progress::Discard, &|| false)?,
         file.checksum()
     );
     Ok(())
 }
 
 #[test]
-fn integrity() {
+fn integrity() -> gix_error::TestResult {
     let object_hash = object_hash();
     let (file, _) = multi_index(object_hash);
-    let outcome = file
-        .verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())
-        .unwrap();
+    let outcome = file.verify_integrity(&mut progress::Discard, &|| false, Default::default())?;
     assert_eq!(outcome.actual_index_checksum, file.checksum());
     assert_eq!(
         outcome.pack_traverse_statistics,
@@ -102,4 +76,25 @@ fn integrity() {
             _ => unimplemented!(),
         }]
     );
+
+    let err = file
+        .verify_integrity(
+            &mut progress::Discard,
+            &|| false,
+            Options {
+                decode_limits: DecodeLimits {
+                    max_decode_workspace_bytes: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("a one-byte workspace cannot verify the referenced pack");
+    assert_eq!(
+        err.dominant_class(),
+        Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit)),
+        "multi-index verification applies the supplied workspace limit to the referenced pack"
+    );
+    Ok(())
 }

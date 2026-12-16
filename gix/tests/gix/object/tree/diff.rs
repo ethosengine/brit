@@ -1,7 +1,10 @@
 use gix_testtools::TestResult;
 
 use gix::object::{blob::diff::lines, tree::diff::Change};
-use gix_object::{bstr::ByteSlice, tree::EntryKind};
+use gix_object::{
+    bstr::{BStr, ByteSlice},
+    tree::EntryKind,
+};
 
 use crate::named_repo;
 
@@ -62,10 +65,8 @@ fn changes_against_tree_modified() -> TestResult {
                     assert_eq!(lines.len(), 1);
                     assert_eq!(
                         lines[0],
-                        expected_data.as_bytes()[expected_previous_data.len()..]
-                            .as_bstr()
-                            .trim(),
-                        "diffed lines don't have newlines anymore"
+                        expected_data.as_bytes()[expected_previous_data.len()..].as_bstr(),
+                        "diffed lines retain their terminators"
                     );
                 }
                 lines::Change::Modification { .. } => unreachable!("there was no modification"),
@@ -150,6 +151,149 @@ fn changes_against_tree_modified() -> TestResult {
         "two files with one added line each"
     );
 
+    Ok(())
+}
+
+#[test]
+fn line_ending_edits_match_git_numstat_and_retain_blob_bytes() -> TestResult {
+    use std::fmt::Write;
+
+    fn changed_lines(data: &[u8]) -> Vec<&BStr> {
+        data.lines_with_terminator().skip(1).map(ByteSlice::as_bstr).collect()
+    }
+
+    let repo = named_repo("make_line_ending_diff_repo.sh")?;
+    let from = repo.rev_parse_single("HEAD^")?.object()?.peel_to_tree()?;
+    let to = repo.head_tree()?;
+    let git_numstat = std::fs::read_to_string(repo.git_dir().join("line-endings.numstat"))?;
+    let mut numstat = String::new();
+    let mut cache = repo.diff_resource_cache(gix_diff::blob::pipeline::Mode::ToGit, Default::default())?;
+
+    from.changes()?.for_each_to_obtain_tree(&to, |change| {
+        let Change::Modification { previous_id, id, .. } = &change else {
+            unreachable!("the fixture only modifies existing files");
+        };
+        let old = previous_id.object()?;
+        let new = id.object()?;
+        let old_lines = changed_lines(&old.data);
+        let new_lines = changed_lines(&new.data);
+        let mut diff = change.diff(&mut cache)?;
+        let counts = diff.line_counts()?.expect("both sides are text");
+        writeln!(
+            numstat,
+            "{}\t{}\t{}",
+            counts.insertions,
+            counts.removals,
+            change.location()
+        )
+        .expect("writing to a String is infallible");
+        let mut hunks = 0;
+        diff.lines(|hunk| {
+            let lines::Change::Modification {
+                lines_before,
+                lines_after,
+            } = hunk
+            else {
+                unreachable!("Git reports a replacement for {}", change.location());
+            };
+            assert_eq!(lines_before, old_lines, "removed bytes for {}", change.location());
+            assert_eq!(lines_after, new_lines, "inserted bytes for {}", change.location());
+            hunks += 1;
+            Ok(())
+        })?;
+        assert_eq!(hunks, 1, "the edit in {} occupies one hunk", change.location());
+
+        let mut diff = diff.strip_line_terminators(true);
+        let expected_insertions = u32::from(change.location() == "append-after-unterminated");
+        let stripped_counts = diff.line_counts()?.expect("both sides are text");
+        assert_eq!(
+            (stripped_counts.insertions, stripped_counts.removals),
+            (expected_insertions, 0),
+            "only content edits count when stripping terminators from {}",
+            change.location()
+        );
+        let mut stripped_insertions = 0;
+        diff.lines(|hunk| {
+            let lines::Change::Addition { lines } = hunk else {
+                panic!(
+                    "stripping terminators leaves no replacement or deletion in {}",
+                    change.location()
+                );
+            };
+            assert_eq!(lines, [b"c".as_bstr()], "the added line has no terminator");
+            stripped_insertions += 1;
+            Ok(())
+        })?;
+        assert_eq!(
+            stripped_insertions,
+            expected_insertions,
+            "callbacks report only content edits in {}",
+            change.location()
+        );
+        assert_eq!(
+            diff.strip_line_terminators(false)
+                .line_counts()?
+                .expect("both sides are text"),
+            counts,
+            "disabling stripping restores the default counts for {}",
+            change.location()
+        );
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    assert_eq!(numstat, git_numstat, "line-ending edit counts match Git");
+    Ok(())
+}
+
+#[test]
+fn histogram_line_counts_match_git_numstat() -> TestResult {
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_histogram_rediff_repo.sh", |version| {
+            version >= (2, 54, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let repo = gix::open_opts(fixture, gix::open::Options::isolated())?;
+    let from = repo.rev_parse_single("HEAD^")?.object()?.peel_to_tree()?;
+    let to = repo.head_tree()?;
+    let numstat = std::fs::read_to_string(repo.git_dir().join("histogram.numstat"))?;
+    let mut fields = numstat.split('\t');
+    let expected = (
+        fields.next().expect("Git numstat includes insertions").parse::<u32>()?,
+        fields.next().expect("Git numstat includes removals").parse::<u32>()?,
+    );
+    assert_eq!(expected, (2, 2), "Git re-diffs the shifted group in this fixture");
+
+    let mut cache = repo.diff_resource_cache(gix_diff::blob::pipeline::Mode::ToGit, Default::default())?;
+    let mut checked = false;
+    from.changes()?.for_each_to_obtain_tree(&to, |change| {
+        let mut diff = change.diff(&mut cache)?;
+        let mut emitted = (0, 0);
+        diff.lines(|hunk| {
+            match hunk {
+                lines::Change::Addition { lines } => emitted.0 += lines.len() as u32,
+                lines::Change::Deletion { lines } => emitted.1 += lines.len() as u32,
+                lines::Change::Modification {
+                    lines_before,
+                    lines_after,
+                } => {
+                    emitted.0 += lines_after.len() as u32;
+                    emitted.1 += lines_before.len() as u32;
+                }
+            }
+            Ok(())
+        })?;
+        assert_eq!(emitted, expected, "emitted histogram hunks match Git's numstat");
+        let counts = diff.line_counts()?.expect("the modified file is text");
+        assert_eq!(
+            (counts.insertions, counts.removals),
+            expected,
+            "histogram statistics count edits in the emitted hunks"
+        );
+        checked = true;
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    assert!(checked, "the modified file produced a diff");
     Ok(())
 }
 

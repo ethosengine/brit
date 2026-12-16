@@ -317,7 +317,7 @@ fn init_empty_git_dir(git_dir: &Path, options: gix::open::Options) -> Result<()>
         git_dir.join("HEAD"),
         gix::lock::acquire::Fail::Immediately,
         None,
-        0,
+        Default::default(),
     )?;
     for entry in fs::read_dir(git_dir)? {
         ensure!(

@@ -66,6 +66,12 @@ enum Action {
         platform: Option<String>,
         #[arg(long)]
         all_platforms: bool,
+        /// Run only required jobs on all platforms.
+        #[arg(long, requires = "all_platforms", conflicts_with = "main_branch")]
+        blocking_only: bool,
+        /// Include the advisory audit alongside required jobs.
+        #[arg(long, requires = "all_platforms")]
+        main_branch: bool,
         /// Restrict CI assignments to a comma-separated list of platform names.
         #[arg(long, value_delimiter = ',',
             value_parser = clap::builder::PossibleValuesParser::new(catalog::PLATFORMS.iter().copied()))]
@@ -174,6 +180,8 @@ fn main() -> Result<()> {
             selection,
             platform,
             all_platforms,
+            blocking_only,
+            main_branch,
             platforms,
             stage,
             test_scope,
@@ -198,7 +206,22 @@ fn main() -> Result<()> {
             let fast_dispatch = std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("workflow_dispatch");
             let platform = platform.unwrap_or_else(catalog::host);
             let mut plan = if all_platforms || !platforms.is_empty() {
-                catalog::ci_plan(&metadata, &selected, &platforms, &stage, fast_dispatch)?
+                if blocking_only || main_branch {
+                    catalog::scheduled_ci_plan(
+                        &metadata,
+                        &selected,
+                        &platforms,
+                        &stage,
+                        fast_dispatch,
+                        if blocking_only {
+                            catalog::Scheduled::Blocking
+                        } else {
+                            catalog::Scheduled::MainBranch
+                        },
+                    )?
+                } else {
+                    catalog::ci_plan(&metadata, &selected, &platforms, &stage, fast_dispatch)?
+                }
             } else {
                 catalog::local_plan(&metadata, &selected, &platform, &stage)?
             };

@@ -1,5 +1,4 @@
 use crate::{Repository, Result, config::tree};
-use gix_error::ResultExt;
 
 /// Specify how to perform rewrite tracking [Repository::tree_index_status()].
 #[derive(Default, Debug, Copy, Clone)]
@@ -8,7 +7,7 @@ pub enum TrackRenames {
     /// `diff.renameLimit` when unset. Default to performing rewrites if nothing is set.
     #[default]
     AsConfigured,
-    /// Track renames according ot the given configuration.
+    /// Track renames according to the given configuration.
     Given(gix_diff::Rewrites),
     /// Do not track renames.
     Disabled,
@@ -77,11 +76,13 @@ impl Repository {
         if pathspec.is_none() {
             pathspec_storage = self
                 .pathspec(
-                    true,
                     None::<&str>,
-                    false,
                     &gix_index::State::new(self.object_hash()),
                     gix_worktree::stack::state::attributes::Source::IdMapping,
+                    crate::pathspec::Options {
+                        empty_patterns_match_prefix: true,
+                        ..Default::default()
+                    },
                 )
                 .expect("Impossible for this to fail without patterns")
                 .into();
@@ -90,7 +91,7 @@ impl Repository {
         let pathspec =
             pathspec.unwrap_or_else(|| pathspec_storage.as_mut().expect("set if pathspec isn't set by user"));
         let source = crate::object::bounded::Source::deferred(pathspec.repo);
-        let mut attribute_error = None;
+
         let rewrite = gix_diff::index(
             &tree_index,
             worktree_index,
@@ -103,27 +104,15 @@ impl Repository {
                     rewrites,
                 }),
             &mut pathspec.search,
-            &mut |relative_path, case, is_dir, out| {
-                if attribute_error.is_some() {
-                    return false;
-                }
-                let stack = pathspec.stack.as_mut().expect("initialized in advance");
-                match stack.set_case(case).at_entry_with_source(
-                    relative_path,
-                    Some(crate::pathspec::is_dir_to_mode(is_dir)),
-                    &source,
-                ) {
-                    Ok(platform) => platform.matching_attributes(out),
-                    Err(error) => {
-                        attribute_error = Some(error);
-                        false
-                    }
-                }
+            &mut |path, _, dir, out| {
+                pathspec
+                    .stack
+                    .as_mut()
+                    .expect("attribute stack")
+                    .collect_attributes_with_source(path, dir, &source, out)
             },
         );
-        if let Some(error) = attribute_error {
-            return Err(error).or_error();
-        }
+
         let rewrite = rewrite?;
 
         Ok(Outcome { rewrite, tree_index })

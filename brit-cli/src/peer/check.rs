@@ -195,8 +195,12 @@ fn tracked_file(root: &Path, path: &Path, executable: bool) -> Result<(PathBuf, 
 pub(super) fn check(repo: &Path, peer: &Path, subject: Option<String>, command: Vec<String>) -> Result<Check> {
     let (pair, file) = attached(repo, peer)?;
     let latest = file.with_extension("check");
-    let mut lock =
-        gix::lock::File::acquire_to_update_resource(&latest, gix::lock::acquire::Fail::Immediately, None, 0)?;
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        &latest,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )?;
     // Keep both endpoints from publishing an older success after a failed attempt.
     let execution = execute(&pair, repo, subject, &command);
     let check = match execution {

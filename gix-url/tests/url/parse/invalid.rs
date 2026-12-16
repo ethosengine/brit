@@ -36,6 +36,38 @@ fn ssh_missing_path() {
 }
 
 #[test]
+fn scp_like_target_cannot_produce_an_ssh_port() {
+    let err = assert_validation("[@5:8/]:.", false);
+    assert_eq!(
+        err.to_string(),
+        "SCP-like target cannot specify a port, input=\"[@5:8/]:.\"",
+        "a host fragment must not turn into an unserializable SCP port"
+    );
+}
+
+#[test]
+fn scp_missing_path() -> gix_testtools::TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read_to_string(fixture.join("git-baseline.scp-missing-path"))?;
+    let mut baseline = baseline.lines();
+    let input = baseline.next().expect("the fixture records the input URL");
+    let diagnostic = baseline.next().expect("the fixture records Git's diagnostic");
+    assert!(
+        diagnostic.starts_with("fatal: no path specified"),
+        "Git rejects {input:?} for a missing repository path: {diagnostic}"
+    );
+
+    let diagnostics = [input, "user@[::1]:"].map(|input| assert_validation(input, false));
+    insta::assert_debug_snapshot!(diagnostics, "SCP-like targets require a repository path", @r#"
+    [
+        SCP-like target does not specify a path to a repository, input="user@[::1]",
+        SCP-like target does not specify a path to a repository, input="user@[::1]:",
+    ]
+    "#);
+    Ok(())
+}
+
+#[test]
 fn git_missing_path() {
     insta::assert_debug_snapshot!(assert_validation("git://host.xz", false), "git missing path", @r#"URL does not specify a path to a repository, input="git://host.xz""#);
 }
@@ -183,6 +215,20 @@ fn url_with_space_in_password() {
     Caused by:
         0: invalid domain character
     "#);
+}
+
+#[test]
+fn whitespace_in_ssh_and_git_hosts() {
+    // A host never contains whitespace, whatever the scheme (#2355). Whitespace in the user name and
+    // path of such URLs is kept like Git does, see `parse::ssh`.
+    for input in [
+        "ssh://host .xz/repo",
+        "ssh://user@ho st.xz/repo",
+        "git://ho st/repo",
+        "ssh://[fe80::1 %eth0]/repo",
+    ] {
+        assert_validation(input, true);
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::path::Path;
 
 use gix::{
     NestedProgress, Result,
@@ -23,7 +23,7 @@ pub fn add<P>(
     destination: &Path,
     out: &mut dyn std::io::Write,
     progress: P,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &std::sync::atomic::AtomicBool,
     options: AddOptions,
 ) -> Result<()>
 where
@@ -75,7 +75,7 @@ where
         }
     };
     let (created, outcome) = (|| {
-        repo.prepare_add_worktree(destination, head, should_interrupt)?
+        repo.prepare_add_worktree(destination, head, &|| should_interrupt.load(std::sync::atomic::Ordering::Relaxed))?
             .checkout_bounded(progress, should_interrupt)
     })()
     .or_raise(|| match created_branch {

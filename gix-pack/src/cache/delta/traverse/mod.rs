@@ -1,5 +1,5 @@
 use gix_error::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use gix_error::bail;
 use gix_parallel as threading;
@@ -8,7 +8,7 @@ use gix_utils::progress::{self, DynNestedProgress, Progress};
 
 use crate::{
     cache::delta::{Tree, traverse::util::ItemSliceSync, tree::Item},
-    data::EntryRange,
+    data::{DecodeLimits, EntryRange},
 };
 
 mod resolve;
@@ -44,7 +44,7 @@ pub struct Options<'a, 's> {
     /// the number of available logical cores.
     pub thread_limit: Option<usize>,
     /// Abort the operation if the value is `true`.
-    pub should_interrupt: &'a AtomicBool,
+    pub should_interrupt: &'a (dyn Fn() -> bool + Sync),
     /// specifies what kind of hashes we expect to be stored in oid-delta entries, which is viable to decoding them
     /// with the correct size.
     pub object_hash: gix_hash::Kind,
@@ -63,6 +63,27 @@ pub struct Outcome<T> {
     pub children: Vec<Item<T>>,
 }
 
+/// Builders
+impl<T> Tree<T>
+where
+    T: Send,
+{
+    /// Set the limits on inflated entries and each traversal task's workspace.
+    pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
+        self.decode_limits = limits;
+        self
+    }
+
+    /// Require each entry's zlib stream to end exactly at the end of its pack range.
+    ///
+    /// Use this when the ranges are known to be exact, as with a complete set of pack offsets.
+    /// With filtered offsets, a range can extend past the entry and its end is only an upper bound.
+    pub(crate) fn with_exact_entry_ranges(mut self) -> Self {
+        self.exact_entry_ranges = true;
+        self
+    }
+}
+
 impl<T> Tree<T>
 where
     T: Send,
@@ -74,9 +95,8 @@ where
     /// themselves deltas. All bases must be represented in this tree; external thin-pack bases must be inserted beforehand.
     ///
     /// * `should_run_in_parallel() -> bool` returns true if the underlying pack is big enough to warrant parallel traversal at all.
-    /// * `resolve(EntrySlice, &mut Vec<u8>) -> Option<()>` resolves the bytes in the pack for the given `EntrySlice` and stores them in the
-    ///   output vector. It returns `Some(())` if the object existed in the pack, or `None` to indicate a resolution error, which would abort the
-    ///   operation as well.
+    /// * `resolve` borrows the bytes at the requested pack range or returns `None` to abort traversal. When offsets
+    ///   are filtered, the range end is an upper bound and the inspector receives the actual end of the entry.
     /// * `pack_entries_end` marks one-past-the-last byte of the last entry in the pack, as the last entries size would otherwise
     ///   be unknown as it's not part of the index file.
     /// * `inspect_object(node_data: &mut T, progress: Progress, context: Context<ThreadLocal State>) -> Result<(), CustomError>` is a function
@@ -123,6 +143,16 @@ where
         let resolver_progress = object_progress.add_child("delta resolver".into());
 
         let start = std::time::Instant::now();
+        let mut limits = self.decode_limits;
+        if let Some(cap) = alloc_limit_bytes {
+            limits.max_decode_workspace_bytes =
+                Some(limits.max_decode_workspace_bytes.unwrap_or(u64::MAX).min(cap as u64));
+        }
+        let decode = resolve::DecodeOptions {
+            object_hash,
+            limits,
+            exact_entry_ranges: self.exact_entry_ranges,
+        };
         let (mut root_items, mut child_items_vec, ref_delta_children) = self.take_root_child_and_refs();
         let ref_delta_children =
             (!ref_delta_children.is_empty()).then(|| OwnShared::new(Mutable::new(ref_delta_children)));
@@ -142,8 +172,7 @@ where
                 resolve_data,
                 inspect_object,
                 ref_delta_children.clone(),
-                object_hash,
-                alloc_limit_bytes,
+                decode,
                 decode_budget,
                 should_interrupt,
             )?;

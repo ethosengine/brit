@@ -14,12 +14,12 @@ impl Http {
     pub const SSL_VERIFY: keys::Boolean = keys::Boolean::new_boolean("sslVerify", &config::Tree::HTTP)
         .with_note("also see the `gitoxide.http.sslNoVerify` key");
     /// The `http.proxy` key.
-    pub const PROXY: keys::String =
-        keys::String::new_string("proxy", &config::Tree::HTTP).with_deviation("fails on strings with illformed UTF-8");
+    pub const PROXY: keys::String = keys::String::new_string("proxy", &config::Tree::HTTP)
+        .with_deviation("fails on strings with illformed UTF-8; the reqwest backend rejects Unix socket proxy paths and SOCKS4 user IDs");
     /// The `http.proxyAuthMethod` key.
     pub const PROXY_AUTH_METHOD: ProxyAuthMethod =
         ProxyAuthMethod::new_proxy_auth_method("proxyAuthMethod", &config::Tree::HTTP)
-            .with_deviation("implemented like git, but never actually tried");
+            .with_deviation("the reqwest backend uses preemptive Basic authentication for anyauth/basic and rejects other HTTP proxy authentication methods");
     /// The `http.version` key.
     pub const VERSION: Version = Version::new_with_validate("version", &config::Tree::HTTP, validate::Version)
         .with_deviation("fails on illformed UTF-8");
@@ -43,14 +43,20 @@ impl Http {
             .with_deviation("fails on negative values");
     /// The `http.schannelUseSSLCAInfo` key.
     pub const SCHANNEL_USE_SSL_CA_INFO: keys::Boolean =
-        keys::Boolean::new_boolean("schannelUseSSLCAInfo", &config::Tree::HTTP)
-            .with_deviation("only used as switch internally to turn off using the sslCAInfo, unconditionally. If unset, it has no effect, whereas in `git` it defaults to false.");
+        keys::Boolean::new_boolean("schannelUseSSLCAInfo", &config::Tree::HTTP).with_deviation(
+            "only `false` has an effect, dropping `http.sslCAInfo` regardless of `http.sslBackend`; \
+             `git` uses it only with `http.sslBackend=schannel`, where it defaults to false. \
+             Ignoring `http.sslBackend` keeps a CA bundle set by an embedder like `cargo` in effect",
+        );
     /// The `http.sslCAInfo` key.
     pub const SSL_CA_INFO: keys::Path =
         keys::Path::new_path("sslCAInfo", &config::Tree::HTTP).with_environment_override("GIT_SSL_CAINFO");
     /// The `http.schannelCheckRevoke` key.
     pub const SCHANNEL_CHECK_REVOKE: keys::Boolean =
-        keys::Boolean::new_boolean("schannelCheckRevoke", &config::Tree::HTTP);
+        keys::Boolean::new_boolean("schannelCheckRevoke", &config::Tree::HTTP).with_deviation(
+            "the curl transport forwards this setting regardless of `http.sslBackend`. \
+             `git` uses it only with `http.sslBackend=schannel`. This keeps `cargo`'s `http.check-revoke` working",
+        );
 }
 
 impl Section for Http {

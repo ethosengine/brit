@@ -1,5 +1,4 @@
 use crate::Result;
-use std::sync::atomic::AtomicBool;
 
 use gix_odb::{pack, pack::FindExt};
 use gix_pack::data::{output, output::count};
@@ -416,7 +415,7 @@ fn traversals() -> gix_testtools::TestResult {
                         .map(Ok),
                 ),
                 &progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 count::objects::Options {
                     input_object_expansion: expansion_mode,
                     thread_limit: deterministic_count_needs_single_thread,
@@ -500,7 +499,7 @@ fn malformed_commit_and_tag_metadata_return_errors_during_counting() {
                 &Source(kind),
                 &mut std::iter::once(Ok(object_hash().null())),
                 &progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 expansion,
             );
             assert!(result.is_err(), "malformed {kind} must return an error, never panic");
@@ -547,7 +546,7 @@ fn tree_additions_from_each_merge_parent_are_kept() -> gix_testtools::TestResult
         &db,
         &mut input,
         &progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         count::objects::ObjectExpansion::TreeAdditionsComparedToAncestor,
     )?;
 
@@ -568,7 +567,7 @@ fn tree_additions_from_each_merge_parent_are_kept() -> gix_testtools::TestResult
         &ExternalSource(&db),
         &mut std::iter::once(Ok(merge_commit_id)),
         &progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         count::objects::ObjectExpansion::TreeAdditionsComparedToAncestor,
     )?;
     assert_eq!(
@@ -735,7 +734,7 @@ fn write_and_verify(
         "it reports the correct amount of written bytes"
     );
     let pack = pack::data::File::at(&pack_file_path, object_hash)?;
-    let should_interrupt = AtomicBool::new(false);
+    let should_interrupt = || false;
     let hash = pack.verify_checksum(&mut progress::Discard, &should_interrupt)?;
     assert_eq!(
         hash, pack_hash,

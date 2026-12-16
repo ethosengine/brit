@@ -67,7 +67,7 @@ impl Transaction<'_, '_> {
                     &reference_path,
                     lock_fail_mode,
                     Some(lock_boundary.clone()),
-                    0,
+                    store.shared_repository_permissions,
                 )?;
 
                 let existing_ref = Self::read_existing_ref(store, change.update.name.as_ref(), packed)?;
@@ -110,7 +110,7 @@ impl Transaction<'_, '_> {
                         &reference_path,
                         lock_fail_mode,
                         Some(lock_boundary.clone()),
-                        0,
+                        store.shared_repository_permissions,
                     )
                 };
                 let mut lock = obtain_lock()?;
@@ -175,7 +175,11 @@ impl Transaction<'_, '_> {
                 if ((is_effective || reflog_updates_for_noop) && !direct_to_packed_refs) || is_symbolic {
                     lock.with_mut(|file| match new {
                         Target::Object(oid) => writeln!(file, "{oid}"),
-                        Target::Symbolic(name) => writeln!(file, "ref: {}", name.0),
+                        Target::Symbolic(name) => {
+                            file.write_all(b"ref: ")?;
+                            file.write_all(name.as_bstr())?;
+                            file.write_all(b"\n")
+                        }
                     })
                     .or_raise(|| message("Could not write loose reference"))?;
                     Some(lock.close().or_raise(|| message("Could not close reference lock"))?)
@@ -324,6 +328,7 @@ impl Transaction<'_, '_> {
                                     packed_refs_lock_fail_mode,
                                     self.store.precompose_unicode,
                                     self.store.namespace.clone(),
+                                    self.store.shared_repository_permissions,
                                 )
                             })
                             .transpose()?

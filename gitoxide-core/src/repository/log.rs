@@ -520,7 +520,7 @@ impl<'a, 'repo> SimplifiedWalk<'a, 'repo> {
         if self.nodes.contains_key(&id) {
             return Ok(true);
         }
-        if gently && !gix::objs::Exists::exists(self.source, &id) {
+        if gently && !gix::objs::Exists::exists(self.source, &id)? {
             return Ok(false);
         }
         let boundary = self

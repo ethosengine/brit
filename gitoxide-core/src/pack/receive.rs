@@ -1,8 +1,4 @@
-use std::{
-    io,
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{io, path::PathBuf};
 
 use crate::{OutputFormat, net, pack::receive::protocol::fetch::negotiate};
 #[cfg(feature = "async-client")]
@@ -30,10 +26,10 @@ pub use gix::{
 };
 
 pub const PROGRESS_RANGE: std::ops::RangeInclusive<u8> = 1..=3;
-pub struct Context<W> {
+pub struct Context<'a, W> {
     pub thread_limit: Option<usize>,
     pub format: OutputFormat,
-    pub should_interrupt: Arc<AtomicBool>,
+    pub should_interrupt: &'a (dyn Fn() -> bool + Sync),
     pub out: W,
     pub object_hash: gix::hash::Kind,
 }
@@ -46,7 +42,7 @@ pub async fn receive<P, W>(
     refs_directory: Option<PathBuf>,
     mut wanted_refs: Vec<BString>,
     mut progress: P,
-    ctx: Context<W>,
+    ctx: Context<'_, W>,
 ) -> Result<()>
 where
     W: std::io::Write,
@@ -57,6 +53,8 @@ where
         url,
         connect::Options {
             version: protocol.unwrap_or_default().into(),
+            #[cfg(feature = "blocking-client")]
+            use_proxy_environment: true,
             ..Default::default()
         },
     )
@@ -136,7 +134,7 @@ where
             .map(|_| true)
         },
         progress,
-        &ctx.should_interrupt,
+        ctx.should_interrupt,
         gix::protocol::fetch::Context {
             handshake: &mut handshake,
             transport: &mut transport.inner,
@@ -146,9 +144,10 @@ where
         gix::protocol::fetch::Options {
             filter: None,
             shallow_file: "no shallow file required as we reject it to keep it simple".into(),
+            shared_repository_permissions: gix::fs::SharedPermissions::Umask,
             shallow: &Default::default(),
             tags: Default::default(),
-            reject_shallow_remote: true,
+            unrequested_shallow_updates: gix::protocol::fetch::UnrequestedShallowUpdates::Reject,
         },
     )
     .await?;
@@ -292,7 +291,7 @@ fn receive_pack_blocking(
     mut input: impl io::BufRead,
     progress: &mut dyn DynNestedProgress,
     refs: &[Ref],
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     mut out: impl std::io::Write,
     thread_limit: Option<usize>,
     object_hash: gix::hash::Kind,
@@ -300,10 +299,11 @@ fn receive_pack_blocking(
 ) -> io::Result<()> {
     let options = pack::bundle::write::Options {
         thread_limit,
+        shared_repository_permissions: gix::fs::SharedPermissions::Umask,
         index_version: pack::index::Version::V2,
         iteration_mode: pack::data::input::Mode::Verify,
-        alloc_limit_bytes: None,
         compression: gix::zlib::Compression::BEST_SPEED,
+        decode_limits: Default::default(),
     };
     let outcome = pack::Bundle::write_to_directory(
         &mut input,

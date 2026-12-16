@@ -403,6 +403,7 @@ fn staged_similarity(repo: &gix::Repository, old: Staged, new: Staged) -> Result
         repo,
         |_| Ok::<_, io::Error>(()),
         Context::default(),
+        None,
     )?;
     score.ok_or_raise(|| message("Could not recover the staged rename similarity"))
 }

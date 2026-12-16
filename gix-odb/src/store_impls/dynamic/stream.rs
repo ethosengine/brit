@@ -27,13 +27,23 @@ impl<S: Deref<Target = super::Store> + Clone> super::Handle<S> {
             let marker = snapshot.marker;
             for index in &mut snapshot.indices {
                 if let Some(handle::index_lookup::Outcome {
-                    object_index: handle::IndexForObjectInPack { pack_id, pack_offset },
+                    object_index:
+                        handle::IndexForObjectInPack {
+                            pack_index,
+                            pack_offset,
+                        },
+                    slot,
+                    slot_id,
+                    index_file,
                     pack,
                     ..
                 }) = index.lookup(id)?
                 {
                     if pack.is_none() {
-                        *pack = self.store.load_pack(pack_id, marker).or_error()?;
+                        *pack = self
+                            .store
+                            .load_pack(slot, slot_id, pack_index, &index_file, marker)
+                            .or_error()?;
                     }
                     if let Some(pack) = pack {
                         return Ok(Source::Packed(Packed {
@@ -94,6 +104,7 @@ impl<S: Deref<Target = super::Store> + Clone> FindStream for super::Handle<S> {
                     break (kind, out);
                 }
                 Source::Packed(packed) => {
+                    self.store.decode_limits().check_entry(&packed.entry)?;
                     let base = match packed.entry.header {
                         Header::OfsDelta { base_distance } => {
                             let offset = packed
@@ -429,6 +440,32 @@ mod tests {
     }
 
     #[test]
+    fn streaming_checks_the_entry_limit_on_delta_bases() -> gix_testtools::TestResult {
+        let dir = tempfile::tempdir()?;
+        let id = packed_chain(dir.path(), 65536, 1, false)?;
+        let db = crate::at_opts(
+            dir.path(),
+            gix_hash::Kind::Sha1,
+            None,
+            crate::store::init::Options {
+                decode_limits: gix_pack::data::DecodeLimits {
+                    max_entry_bytes: Some(1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        let budget = Budget::new(dir.path())?;
+        let err = db
+            .find_stream(&id, &budget, &AtomicBool::new(false))
+            .err()
+            .expect("the base exceeds the entry limit");
+        assert!(err.is_resource_exhausted(), "{err:?}");
+        assert_eq!(budget.usage().0, 0);
+        Ok(())
+    }
+
+    #[test]
     fn bounded_delta_chains_preserve_allocation_limit_and_reclaim_bases() -> gix_testtools::TestResult {
         for (bytes, depth, refs) in [
             (65536, 40, false),
@@ -445,7 +482,10 @@ mod tests {
                 gix_hash::Kind::Sha1,
                 None,
                 crate::store::init::Options {
-                    alloc_limit_bytes: Some(16 * 1024 * 1024),
+                    decode_limits: gix_pack::data::DecodeLimits {
+                        max_decode_workspace_bytes: Some(16 * 1024 * 1024),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )?;

@@ -24,7 +24,7 @@ impl PrepareFetch {
     pub async fn fetch_only<P>(
         &mut self,
         mut progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<(crate::Repository, crate::remote::fetch::Outcome)>
     where
         P: crate::NestedProgress,
@@ -43,29 +43,24 @@ impl PrepareFetch {
         if !self.config_overrides.is_empty() {
             let mut snapshot = repo.config_snapshot_mut();
             snapshot.append_config(&self.config_overrides, gix_config::Source::Api)?;
+            snapshot.commit()?;
         }
 
-        let remote_name = match self.remote_name.as_ref() {
-            Some(name) => name.to_owned(),
-            None => repo
-                .config
-                .resolved
-                .string(crate::config::tree::Clone::DEFAULT_REMOTE_NAME)
-                .map(|n| crate::config::tree::Clone::DEFAULT_REMOTE_NAME.try_into_symbolic_name(n))
-                .transpose()?
-                .unwrap_or_else(|| {
-                    crate::config::tree::Clone::DEFAULT_REMOTE_NAME
-                        .default_value_or_panic()
-                        .into()
-                }),
+        let remote_name = match &self.remote_name {
+            Some(name) => name.clone(),
+            None => {
+                let key = &crate::config::tree::Clone::DEFAULT_REMOTE_NAME;
+                let name = repo
+                    .config
+                    .resolved
+                    .string(key)
+                    .unwrap_or_else(|| key.default_value_or_panic().into());
+                key.try_into_symbolic_name(name)?
+            }
         };
+        let remote_name_bytes = remote_name.as_bstr();
 
-        let mut remote = repo.remote_at(self.url.clone())?;
-        let branch_prefix = if repo.is_bare() {
-            "refs/heads/".to_owned()
-        } else {
-            format!("refs/remotes/{remote_name}/")
-        };
+        let mut remote = crate::Remote::from_fetch_url(self.url.clone(), true, &repo)?;
 
         // For shallow clones without custom configuration, we'll use a single-branch refspec
         // to match git's behavior (matching git's single-branch behavior for shallow clones).
@@ -146,28 +141,30 @@ impl PrepareFetch {
         // Set up refspec based on whether we're doing a single-branch shallow clone,
         // which requires a single ref to match Git unless it's overridden.
         if remote.fetch_specs.is_empty() && self.revision.is_none() {
+            let branch_prefix = if repo.is_bare() {
+                Category::LocalBranch.prefix().to_owned()
+            } else {
+                remote::remote_tracking_ref(remote_name_bytes, b"")
+            };
             if let Some(target_ref) = &target_ref {
                 // Single-branch refspec for shallow clones
-                let destination = match target_ref.category_and_short_name() {
+                let mut spec = crate::bstr::BString::from("+");
+                spec.push_str(target_ref.as_bstr());
+                spec.push(b':');
+                match target_ref.category_and_short_name() {
                     Some((Category::LocalBranch, short_name)) => {
-                        format!("{branch_prefix}{short_name}")
+                        spec.push_str(&branch_prefix);
+                        spec.push_str(short_name);
                     }
-                    _ => target_ref.to_string(),
-                };
-                remote = remote
-                    .with_refspecs(
-                        Some(format!("+{target_ref}:{destination}").as_str()),
-                        remote::Direction::Fetch,
-                    )
-                    .expect("valid refspec");
+                    _ => spec.push_str(target_ref.as_bstr()),
+                }
+                remote = remote.with_refspecs(Some(spec), remote::Direction::Fetch)?;
             } else if !use_single_branch_for_shallow {
                 // Wildcard refspec for non-shallow clones or when target couldn't be determined
-                remote = remote
-                    .with_refspecs(
-                        Some(format!("+refs/heads/*:{branch_prefix}*").as_str()),
-                        remote::Direction::Fetch,
-                    )
-                    .expect("valid static spec");
+                let mut spec = crate::bstr::BString::from("+refs/heads/*:");
+                spec.push_str(&branch_prefix);
+                spec.push(b'*');
+                remote = remote.with_refspecs(Some(spec), remote::Direction::Fetch)?;
             }
         }
 
@@ -292,18 +289,21 @@ impl PrepareFetch {
                             "Failed to transfer in-memory configuration after adopting the remote's object format",
                         )
                     })?;
-                repo.config
-                    .reread_values_and_clear_caches_replacing_config(resolved_config.into(), repo.git_dir_trust())?;
+                repo.reread_values_and_clear_caches_replacing_config(resolved_config.into())?;
                 config = None;
             }
         }
         let reflog_message = {
-            let mut b = self.url.to_bstring();
+            let mut b = self.url.effective().to_bstring();
             b.insert_str(0, "clone: from ");
             b
         };
         // Git clone writes its initial packed refs without creating reflogs.
         let mut receiving_repo = repo.clone();
+        debug_assert_eq!(
+            receiving_repo.refs.shared_repository_permissions,
+            repo.config.shared_repository_permissions
+        );
         receiving_repo.refs.write_reflog = gix_ref::store::WriteReflog::Disable;
         let outcome = pending_pack
             .with_write_packed_refs_only(true)
@@ -311,7 +311,12 @@ impl PrepareFetch {
                 message: reflog_message.clone(),
             })
             .with_shallow(self.shallow.clone())
-            .receive(&receiving_repo, &mut progress, should_interrupt)
+            .receive(
+                &receiving_repo,
+                &mut progress,
+                should_interrupt,
+                /* is_initial_clone */ true,
+            )
             .await?;
 
         // Before finalisation, the current repo handle still needs to
@@ -319,12 +324,12 @@ impl PrepareFetch {
         if let Some(config) = config {
             util::append_config_to_repo_config(&mut repo, config)?;
         }
-        util::update_remote_head(&repo, &outcome.ref_map, reflog_message.as_ref(), remote_name.as_ref())?;
+        util::update_remote_head(&repo, &outcome.ref_map, reflog_message.as_ref(), remote_name_bytes)?;
         util::update_head(
             &mut repo,
             &outcome.ref_map,
             reflog_message.as_ref(),
-            remote_name.as_ref(),
+            remote_name_bytes,
             self.ref_name.as_ref(),
             self.revision.as_ref(),
         )?;
@@ -338,7 +343,7 @@ impl PrepareFetch {
     pub fn fetch_then_checkout<P>(
         &mut self,
         progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<(crate::clone::PrepareCheckout, crate::remote::fetch::Outcome)>
     where
         P: crate::NestedProgress,

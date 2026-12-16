@@ -78,15 +78,7 @@ impl SealBudget {
 /// The source ODB trust boundary in this module's documentation still applies.
 pub fn resolve_tree_revision(repo: &Repository, revision: &str, limits: &TreeLimits) -> Result<ObjectId> {
     let mut id = if revision == "HEAD" {
-        match repo.head()?.kind {
-            gix::head::Kind::Symbolic(reference) => reference
-                .target
-                .try_id()
-                .context("HEAD branch is not a direct object reference")?
-                .to_owned(),
-            gix::head::Kind::Detached { target, .. } => target,
-            gix::head::Kind::Unborn(_) => bail!("HEAD is unborn"),
-        }
+        repo.head()?.id().context("HEAD is unborn or indirect")?.detach()
     } else if matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let oid = ObjectId::from_hex(revision.as_bytes())?;
         if oid.kind() != repo.object_hash() {

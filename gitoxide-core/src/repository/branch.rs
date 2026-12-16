@@ -382,9 +382,13 @@ pub fn rename(repo: gix::Repository, old: &str, new: &str) -> Result<()> {
         .write_to(&mut bytes)
         .or_error()?;
         let path = log_path(&new_name)?;
-        let mut lock =
-            gix::lock::File::acquire_to_update_resource(&path, gix::lock::acquire::Fail::Immediately, None, 0)
-                .or_raise(|| gix::error::message!("branch was renamed, but its reflog could not be locked"))?;
+        let mut lock = gix::lock::File::acquire_to_update_resource(
+            &path,
+            gix::lock::acquire::Fail::Immediately,
+            None,
+            Default::default(),
+        )
+        .or_raise(|| gix::error::message!("branch was renamed, but its reflog could not be locked"))?;
         std::io::Write::write_all(&mut lock, &bytes).or_error()?;
         lock.commit()
             .map_err(|err| err.error)

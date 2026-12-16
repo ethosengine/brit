@@ -8,8 +8,9 @@
 # More documentation for the advisories section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
-# Report soundness advisories for transitive dependencies too.
+# Report soundness and maintenance advisories for transitive dependencies too.
 unsound = "all"
+unmaintained = "all"
 ignore = [
     { id = "RUSTSEC-2025-0052", reason = "`async-std` - unmaintained without replacement - needs some time to replace, but async version isn't too important right now" },
     { id = "RUSTSEC-2026-0441", reason = "`pin-utils` is transitive through `async-std` and test-only `nix`, with no maintained release; remove this exception when those dependencies stop using it" },
@@ -57,6 +58,11 @@ allow = [
 # [possible values: any between 0.0 and 1.0].
 confidence-threshold = 0.8
 
+# This release correctly declares the existing legacy zstd decoder license.
+[[licenses.exceptions]]
+name = "zstd-sys"
+version = "=2.2.0"
+allow = ["BSD-2-Clause"]
 # The steward permits this EPRFS dependency under its existing license.
 # Keep the exception scoped to the consumed package and published version.
 [[licenses.exceptions]]

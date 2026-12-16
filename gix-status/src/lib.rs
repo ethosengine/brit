@@ -45,21 +45,45 @@ pub mod index_as_worktree_with_renames;
 #[cfg(feature = "worktree-rewrites")]
 pub use index_as_worktree_with_renames::function::index_as_worktree_with_renames;
 
-/// A stack that validates we are not going through a symlink in a way that is read-only.
+/// A stack for read-only checks of symbolic links in parent components, with a configurable Windows junction policy.
 ///
 /// It can efficiently validate paths when these are queried in sort-order, which leads to each component
 /// to only be checked once.
 pub struct SymlinkCheck {
     /// Supports querying additional information, like the stack root.
     pub inner: gix_fs::Stack,
+    junctions: gix_fs::symlink::Junctions,
 }
 
 mod stack;
 
-fn is_dir_to_mode(is_dir: bool) -> gix_index::entry::Mode {
-    if is_dir {
-        gix_index::entry::Mode::DIR
-    } else {
-        gix_index::entry::Mode::FILE
+/// The native path and operation for a worktree entry whose status could not be determined.
+/// The underlying cause is retained in the enclosing [`gix_error::Error`].
+#[derive(Debug)]
+pub struct EntryError {
+    /// The on-disk path, including the worktree root.
+    pub path: std::path::PathBuf,
+    /// The operation that could not be completed.
+    pub operation: &'static str,
+}
+
+impl EntryError {
+    pub(crate) fn new(path: &std::path::Path, operation: &'static str) -> Self {
+        Self {
+            path: path.to_owned(),
+            operation,
+        }
     }
 }
+
+impl std::fmt::Display for EntryError {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "escape native names that cannot be displayed losslessly"
+    )]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Could not {} at {:?}", self.operation, self.path)
+    }
+}
+
+impl std::error::Error for EntryError {}

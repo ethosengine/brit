@@ -41,7 +41,7 @@ pub(crate) mod function {
         W2: io::Write,
     {
         gix::utils::stream::check(&gix::interrupt::IS_INTERRUPTED).or_error()?;
-        let g = Graph::at(path.as_ref(), object_hash, None)?;
+        let g = Graph::at(path.as_ref(), object_hash)?;
         let stats = g.verify_integrity(|_| gix::utils::stream::check(&gix::interrupt::IS_INTERRUPTED))?;
 
         #[cfg_attr(not(feature = "serde"), allow(clippy::single_match))]

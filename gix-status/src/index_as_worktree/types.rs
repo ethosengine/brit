@@ -1,6 +1,5 @@
-use std::sync::atomic::AtomicBool;
-
 use bstr::BStr;
+use gix_error::Result;
 use gix_index::entry;
 
 /// Options that control how the index status with a worktree is computed.
@@ -35,9 +34,9 @@ impl Default for Options {
     }
 }
 
-/// The context for [index_as_worktree()`](crate::index_as_worktree()).
+/// The context for [`index_as_worktree()`](crate::index_as_worktree()).
 #[derive(Clone)]
-pub struct Context<'a> {
+pub struct Context {
     /// The pathspec to limit the amount of paths that are checked. Can be empty to allow all paths.
     ///
     /// Note that these are expected to have a [common_prefix()](gix_pathspec::Search::common_prefix()) according
@@ -53,8 +52,6 @@ pub struct Context<'a> {
     ///
     /// Note that for this to be correct, the attribute `stack` must be configured correctly as well.
     pub filter: gix_filter::Pipeline,
-    /// A flag to query to learn if cancellation is requested.
-    pub should_interrupt: &'a AtomicBool,
 }
 
 /// Provide additional information collected during the runtime of [`index_as_worktree()`](crate::index_as_worktree()).
@@ -239,6 +236,12 @@ pub trait VisitEntry<'index> {
     type ContentChange;
     /// Data obtained when checking the submodule status.
     type SubmoduleStatus;
+    /// Handle a failure local to one worktree entry. Return `Ok(())` to continue without a
+    /// status or index update for that entry. The default propagates the error.
+    fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
+        Err(error)
+    }
+
     /// Observe the `status` of `entry` at the repository-relative `rela_path` at `entry_index`
     /// (for accessing `entry` and surrounding in the complete list of `entries`).
     fn visit_entry(

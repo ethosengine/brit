@@ -33,7 +33,6 @@ fn unresolved_delta_base_is_not_found() {
 }
 
 mod method {
-    use std::sync::atomic::AtomicBool;
 
     use gix_utils::progress;
 
@@ -48,19 +47,17 @@ mod method {
     #[test]
     fn verify_checksum() -> gix_testtools::TestResult {
         let p = pack_at(SMALL_PACK);
-        assert_eq!(
-            p.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
-            p.checksum()
-        );
+        assert_eq!(p.verify_checksum(&mut progress::Discard, &|| false)?, p.checksum());
         Ok(())
     }
 
     #[test]
     fn interrupted_checksum_preserves_cancellation_and_io_source() {
         let p = pack_at(SMALL_PACK);
+        let cancelled = std::cell::Cell::new(true);
         let err = p
-            .verify_checksum(&mut progress::Discard, &AtomicBool::new(true))
-            .expect_err("the interrupt flag cancels hashing the pack");
+            .verify_checksum(&mut progress::Discard, &|| cancelled.get())
+            .expect_err("the caller cancels hashing the pack");
         assert!(err.is_cancelled(), "verification preserves the hashing cancellation");
         assert!(
             !err.is_retryable(),
@@ -76,10 +73,7 @@ mod method {
     #[test]
     fn verify_checksum_from_memory() -> gix_testtools::TestResult {
         let p = pack_from_memory_at(SMALL_PACK);
-        assert_eq!(
-            p.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
-            p.checksum()
-        );
+        assert_eq!(p.verify_checksum(&mut progress::Discard, &|| false)?, p.checksum());
         Ok(())
     }
 
@@ -104,7 +98,10 @@ mod method {
         );
 
         buf.clear();
-        let pack = pack_at(SMALL_PACK).with_alloc_limit_bytes(Some(0));
+        let pack = pack_at(SMALL_PACK).with_decode_limits(gix_pack::data::DecodeLimits {
+            max_decode_workspace_bytes: Some(0).map(|n| n as u64),
+            ..Default::default()
+        });
         let entry = pack.entry(entry_offset).expect("valid object type");
         let err = pack
             .decode_entry(
@@ -115,7 +112,7 @@ mod method {
                 &mut gix_odb::pack::cache::Never,
             )
             .expect_err("pack-controlled allocations larger than the configured limit are rejected");
-        insta::assert_debug_snapshot!(err, "decode entry respects alloc limit bytes", @"Pack object decode requested 187 bytes: configured allocation limit is 0 bytes");
+        insta::assert_debug_snapshot!(err, "decode entry respects alloc limit bytes", @"Decode workspace size exceeds the configured limit, limit=0, size=187");
         assert_eq!(
             err.classify().find_map(|classification| match classification.class() {
                 gix_error::Class::ResourceExhaustion(kind) => Some(kind),
@@ -138,12 +135,69 @@ mod method {
 mod decode_entry {
     use bstr::ByteSlice;
     use gix_error::Result;
-    use gix_pack::{cache, data::decode::entry::ResolvedBase};
+    use gix_pack::{
+        cache::{self, DecodeEntry},
+        data::{DecodeLimits, File, decode::entry::ResolvedBase},
+    };
 
     use crate::{SMALL_PACK, data::file::pack_at, fixture_path, fixup};
 
+    const BLOB_DELTA_OFFSET: u64 = 3569;
+
     fn content_of(path: &str) -> Vec<u8> {
         fixup(std::fs::read(fixture_path(path)).expect("valid fixture"))
+    }
+
+    #[test]
+    fn cache_keys_are_stable_only_for_the_open_pack() -> gix_testtools::TestResult {
+        #[derive(Default)]
+        struct RecordKey(Option<cache::Id>);
+
+        impl cache::DecodeEntry for RecordKey {
+            fn put(&mut self, pack_id: cache::Id, _offset: u64, _data: &[u8], _kind: gix_object::Kind, _size: usize) {
+                assert_eq!(self.0, Some(pack_id), "cache reads and writes use the same key");
+            }
+
+            fn get(
+                &mut self,
+                pack_id: cache::Id,
+                _offset: u64,
+                _out: &mut Vec<u8>,
+            ) -> Option<(gix_object::Kind, usize)> {
+                self.0 = Some(pack_id);
+                None
+            }
+        }
+
+        let key = |pack: &gix_pack::data::File| -> gix_testtools::TestResult<cache::Id> {
+            let mut cache = RecordKey::default();
+            pack.decode_entry(
+                pack.entry(BLOB_DELTA_OFFSET)?,
+                &mut Vec::new(),
+                &mut Default::default(),
+                &|_, _| Ok(None),
+                &mut cache,
+            )?;
+            Ok(cache.0.expect("the fixture delta was looked up in the cache"))
+        };
+
+        let pack = pack_at(SMALL_PACK);
+        let pack_id = pack.id;
+        let first = key(&pack)?;
+        assert_eq!(key(&pack)?, first, "one open pack reuses its cache entries");
+        drop(pack);
+
+        let reopened = pack_at(SMALL_PACK);
+        assert_eq!(
+            reopened.id, pack_id,
+            "the public location ID still identifies the same path"
+        );
+        assert_ne!(
+            key(&reopened)?,
+            first,
+            "reopening a pack cannot reuse a stale cache key"
+        );
+        Ok(())
     }
 
     #[test]
@@ -161,10 +215,9 @@ mod decode_entry {
     fn blob_ofs_delta_two_links() {
         let buf = decode_entry_at_offset(3033);
         assert_eq!(buf.len(), 173, "buffer length is the actual object size");
-        assert_eq!(
-            buf.capacity(),
-            2381,
-            "capacity is much higher as we allocate everything into a single, bigger, reusable buffer, which depends on base sizes"
+        assert!(
+            buf.capacity() >= 2381,
+            "the buffer retains the entire workspace for reuse"
         );
         assert_eq!(
             buf.as_bstr(),
@@ -173,18 +226,131 @@ mod decode_entry {
     }
 
     #[test]
+    fn decoding_a_delta_caches_its_full_and_intermediate_bases() -> gix_error::TestResult {
+        #[derive(Default)]
+        struct RecordHits {
+            inner: cache::lru::StaticLinkedList<8>,
+            hits: Vec<u64>,
+        }
+
+        impl DecodeEntry for RecordHits {
+            fn put(&mut self, pack_id: cache::Id, offset: u64, data: &[u8], kind: gix_object::Kind, size: usize) {
+                self.inner.put(pack_id, offset, data, kind, size);
+            }
+
+            fn get(&mut self, pack_id: cache::Id, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
+                self.inner.get(pack_id, offset, out).inspect(|_| self.hits.push(offset))
+            }
+        }
+
+        let pack = pack_at(SMALL_PACK);
+        let decode = |offset, cache: &mut dyn DecodeEntry| -> Result<_> {
+            let mut buf = Vec::new();
+            let outcome = pack.decode_entry(
+                pack.entry(offset)?,
+                &mut buf,
+                &mut Default::default(),
+                &|_, _| Ok(None),
+                cache,
+            )?;
+            Ok((buf, outcome))
+        };
+
+        let mut cache = RecordHits::default();
+        let (_, outcome) = decode(3033, &mut cache)?;
+        assert_eq!(outcome.num_deltas, 2, "the first lookup reconstructs the whole chain");
+
+        for (offset, cached_base, deltas) in [(3009, 3009, 0), (BLOB_DELTA_OFFSET, 2392, 1)] {
+            let (expected, mut expected_outcome) = decode(offset, &mut cache::Never)?;
+            expected_outcome.num_deltas = deltas;
+            let (data, outcome) = decode(offset, &mut cache)?;
+            assert_eq!(data, expected, "a cached base preserves the reconstructed bytes");
+            assert_eq!(
+                outcome, expected_outcome,
+                "the cache only changes how many deltas are applied"
+            );
+            assert_eq!(
+                cache.hits.pop(),
+                Some(pack.entry(cached_base)?.data_offset),
+                "the decoded base is reused"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn blob_ofs_delta_single_link() {
-        let buf = decode_entry_at_offset(3569);
+        let buf = decode_entry_at_offset(BLOB_DELTA_OFFSET);
         assert_eq!(buf.len(), 1163, "buffer length is the actual object size");
-        assert_eq!(
-            buf.capacity(),
-            2398,
-            "capacity is much higher as we allocate everything into a single, bigger, reusable buffer, which depends on base sizes"
+        assert!(
+            buf.capacity() >= 2398,
+            "the buffer retains the entire workspace for reuse"
         );
         assert_eq!(
             buf.as_bstr(),
             content_of("objects/f139391424a8c623adadf2388caec73e5e90865b.txt").as_bstr()
         );
+    }
+
+    #[test]
+    fn workspace_budget_and_reuse() -> gix_error::TestResult {
+        for (offset, required) in [(1968, 187), (3033, 2381), (BLOB_DELTA_OFFSET, 2398)] {
+            let mut out = Vec::new();
+            let mut inflate = gix_zlib::Inflate::default();
+            let pack = pack_at(SMALL_PACK).with_decode_limits(DecodeLimits {
+                max_decode_workspace_bytes: Some(required - 1),
+                ..Default::default()
+            });
+            let err = pack
+                .decode_entry(
+                    pack.entry(offset)?,
+                    &mut out,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache::Never,
+                )
+                .expect_err("a budget below the required workspace must fail");
+            assert_eq!(
+                err.dominant_class(),
+                Some(gix_error::Class::ResourceExhaustion(
+                    gix_error::ResourceExhaustionKind::AllocationLimit
+                )),
+                "workspace exhaustion is a configured limit"
+            );
+            assert!(
+                out.capacity() < required as usize,
+                "the full workspace was never reserved"
+            );
+
+            let pack = pack.with_decode_limits(DecodeLimits {
+                max_decode_workspace_bytes: Some(required),
+                ..Default::default()
+            });
+            let mut decode = |out: &mut Vec<u8>| {
+                pack.decode_entry(
+                    pack.entry(offset)?,
+                    out,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache::Never,
+                )
+            };
+            let outcome = decode(&mut out)?;
+            let expected = out.clone();
+            let (ptr, capacity) = (out.as_ptr(), out.capacity());
+            assert_eq!(
+                decode(&mut out)?,
+                outcome,
+                "reusing the arena doesn't change the outcome"
+            );
+            assert_eq!(out, expected, "reusing the arena doesn't change the decoded bytes");
+            assert_eq!(
+                (out.as_ptr(), out.capacity()),
+                (ptr, capacity),
+                "the caller's arena is reused"
+            );
+        }
+        Ok(())
     }
 
     fn decode_entry_at_offset(offset: u64) -> Vec<u8> {
@@ -194,16 +360,32 @@ mod decode_entry {
 
         let p = pack_at(SMALL_PACK);
         let entry = p.entry(offset).expect("valid object type");
-        let mut buf = Vec::new();
-        p.decode_entry(
-            entry,
-            &mut buf,
-            &mut Default::default(),
-            &resolve_with_panic,
-            &mut cache::Never,
-        )
-        .expect("valid offset provides valid entry");
-        buf
+        let decode = |pack: &File, out: &mut Vec<u8>| {
+            pack.decode_entry(
+                entry.clone(),
+                out,
+                &mut Default::default(),
+                &resolve_with_panic,
+                &mut cache::Never,
+            )
+            .expect("valid offset provides valid entry")
+        };
+        let mut unlimited = Vec::new();
+        let unlimited_outcome = decode(&p, &mut unlimited);
+        let mut limited = Vec::new();
+        let limited_outcome = decode(
+            &p.with_decode_limits(DecodeLimits {
+                max_entry_bytes: Some(4096),
+                max_decode_workspace_bytes: Some(4096),
+            }),
+            &mut limited,
+        );
+        assert_eq!(unlimited, limited, "applicable limits preserve valid object bytes");
+        assert_eq!(
+            unlimited_outcome, limited_outcome,
+            "applicable limits preserve the decode outcome"
+        );
+        limited
     }
 }
 
@@ -299,13 +481,13 @@ mod decompress_entry {
     }
 
     #[test]
-    fn caller_provided_buffer_ignores_alloc_limit() {
-        let p = pack_at(SMALL_PACK).with_alloc_limit_bytes(Some(0));
+    fn decompress_into_caller_provided_buffer() {
+        let p = pack_at(SMALL_PACK);
         let entry = p.entry(1968).expect("valid object type");
         let mut buf = vec![0; entry.decompressed_size as usize];
 
         p.decompress_entry(&entry, &mut Default::default(), &mut buf)
-            .expect("caller-provided buffers should not be rejected by allocation limits");
+            .expect("the caller provided enough space for the decompressed object");
 
         assert_eq!(
             buf.len(),

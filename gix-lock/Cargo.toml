@@ -16,7 +16,7 @@ doctest = true
 test = true
 
 [features]
-## Expose plumbing APIs whose types may change in minor releases. Restrict updates to the same minor series when using them.
+# Workspace switch used by cargo smart-release, not available in the stable release.
 unstable = ["gix-tempfile/unstable"]
 
 [package.metadata.smart-release]

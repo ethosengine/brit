@@ -26,9 +26,13 @@ pub fn stage_gitlink(repo: &gix::Repository, commit: &str, input: &BString) -> R
     let root = repo
         .workdir()
         .ok_or_else(|| message("A worktree is required").validation_error())?;
-    let lock =
-        gix::lock::File::acquire_to_update_resource(repo.index_path(), gix::lock::acquire::Fail::Immediately, None, 0)
-            .or_error()?;
+    let lock = gix::lock::File::acquire_to_update_resource(
+        repo.index_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )
+    .or_error()?;
     let mut index = read_index_for_staging(repo)?;
     let path = select_path(repo, root, input)?;
     let declared = match repo.modules()? {
@@ -86,9 +90,13 @@ fn stage(repo: gix::Repository, paths: &[BString], update: bool, stage_submodule
     let root = repo
         .workdir()
         .ok_or_else(|| gix::error::message("A worktree is required").validation_error())?;
-    let lock =
-        gix::lock::File::acquire_to_update_resource(repo.index_path(), gix::lock::acquire::Fail::Immediately, None, 0)
-            .or_error()?;
+    let lock = gix::lock::File::acquire_to_update_resource(
+        repo.index_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )
+    .or_error()?;
     let index = read_index_for_staging(&repo)?;
     let scopes = selection(&repo, root, paths)?;
     let selected = |path: &BStr| scopes.iter().any(|scope| contains(scope.as_bstr(), path));
@@ -207,7 +215,6 @@ fn stage(repo: gix::Repository, paths: &[BString], update: bool, stage_submodule
     repo.dirwalk(
         &index,
         Vec::<BString>::new(),
-        &gix::interrupt::IS_INTERRUPTED,
         repo.dirwalk_options()?
             .empty_patterns_match_prefix(false)
             .emit_tracked(true)
@@ -514,21 +521,14 @@ impl gix::dir::walk::Delegate for SelectionWalk<'_> {
         std::ops::ControlFlow::Continue(())
     }
 
-    fn can_recurse(
-        &mut self,
-        entry: gix::dir::EntryRef<'_>,
-        for_deletion: Option<gix::dir::walk::ForDeletionMode>,
-        root_is_repository: bool,
-    ) -> bool {
+    fn should_interrupt(&self) -> bool {
+        gix::interrupt::is_triggered()
+    }
+    fn can_recurse(&mut self, entry: gix::dir::EntryRef<'_>, default: bool) -> bool {
         let relevant = self.scopes.iter().any(|scope| {
             contains(scope.as_bstr(), entry.rela_path.as_ref()) || contains(entry.rela_path.as_ref(), scope.as_bstr())
         });
-        if !relevant
-            || self.submodules.contains(entry.rela_path.as_ref())
-            || !entry
-                .status
-                .can_recurse(entry.disk_kind, entry.pathspec_match, for_deletion, root_is_repository)
-        {
+        if !relevant || self.submodules.contains(entry.rela_path.as_ref()) || !default {
             return false;
         }
         if entry.rela_path.is_empty() {

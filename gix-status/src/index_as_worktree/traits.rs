@@ -35,6 +35,11 @@ pub trait SubmoduleStatus {
 
 /// Lazy borrowed access to worktree or blob data, with streaming support for worktree files.
 pub trait ReadData<'a> {
+    /// Whether worktree contents must be compared even when the worktree and cached stat sizes differ.
+    fn requires_content_comparison(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Returns the contents of this blob.
     ///
     /// This potentially performs IO and other expensive operations
@@ -47,20 +52,43 @@ pub trait ReadData<'a> {
 
 ///
 pub mod read_data {
-    use std::{
-        io::Read,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use std::{io::Read, sync::atomic::Ordering};
 
     use gix_error::Result;
     use gix_hash::ObjectId;
 
     use crate::AtomicU64;
 
+    // Keep errors from reading the input distinguishable from filter-process and object database errors.
+    pub(crate) struct WorktreeFile(pub std::fs::File);
+
+    #[derive(Debug)]
+    pub(crate) struct ReadError(std::io::Error);
+
+    impl std::fmt::Display for ReadError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl std::error::Error for ReadError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    impl Read for WorktreeFile {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0
+                .read(buf)
+                .map_err(|err| std::io::Error::new(err.kind(), ReadError(err)))
+        }
+    }
+    use std::sync::atomic::AtomicBool;
     pub(crate) enum Data<'a> {
         Buffer(&'a [u8]),
         Spool(gix_utils::stream::Spool),
-        File(std::fs::File),
+        File(WorktreeFile),
     }
 
     /// A stream with worktree file data.
@@ -118,7 +146,7 @@ pub mod read_data {
                     self,
                     len,
                     &mut gix_utils::progress::Discard,
-                    interrupt,
+                    || interrupt.load(Ordering::Relaxed),
                 ) {
                     Err(err) if is_premature_eof(&err) => Ok(None),
                     file_hash => file_hash.map(Some),
@@ -141,10 +169,40 @@ pub mod read_data {
             Ok(n)
         }
     }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use std::io::ErrorKind;
+
+        use super::{Data, ReadError, Stream, WorktreeFile};
+
+        #[test]
+        fn a_worktree_read_failure_retains_its_origin_through_hashing() -> gix_error::TestResult {
+            let dir = gix_testtools::tempfile::tempdir()?;
+            // A directory can be opened on Unix, but reading it as a regular file fails.
+            let mut stream = Stream {
+                interrupt: &std::sync::atomic::AtomicBool::new(false),
+                inner: Data::File(WorktreeFile(std::fs::File::open(dir.path())?)),
+                bytes: None,
+                len: Some(1),
+            };
+            let err = stream
+                .hash(gix_testtools::object_hash(), &mut Vec::new())
+                .expect_err("a native read failure is not treated as a short read");
+            let source = err
+                .downcast_any_ref::<ReadError>()
+                .expect("the hashing error still identifies the worktree input as its origin");
+            assert_eq!(
+                source.0.kind(),
+                ErrorKind::IsADirectory,
+                "the native I/O cause is retained"
+            );
+            Ok(())
+        }
+    }
 }
 
-/// Compares to blobs by comparing their size and oid, and only looks at the file if
-/// the size matches, therefore it's very fast.
+/// Compares blobs by size and object ID, skipping the content check when a size difference is conclusive.
 #[derive(Clone)]
 pub struct FastEq;
 
@@ -156,13 +214,16 @@ impl CompareBlobs for FastEq {
         &mut self,
         entry: &Entry,
         worktree_file_size: u64,
-        data: impl ReadData<'a>,
+        mut data: impl ReadData<'a>,
         buf: &mut Vec<u8>,
     ) -> Result<Option<Self::Output>> {
         // make sure to account for racily smudged entries here so that they don't always keep
         // showing up as modified even after their contents have changed again, to a potentially
         // unmodified state. That means that we want to ignore stat.size == 0 for non_empty_blobs.
-        if u64::from(entry.stat.size) != worktree_file_size && (entry.id.is_empty_blob() || entry.stat.size != 0) {
+        if u64::from(entry.stat.size) != worktree_file_size
+            && (entry.id.is_empty_blob() || entry.stat.size != 0)
+            && !data.requires_content_comparison()?
+        {
             return Ok(Some(()));
         }
         let mut stream = data.stream_worktree_file()?;

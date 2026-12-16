@@ -44,6 +44,8 @@ const HTTP_PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CON
 /// User-home expansion for repository paths.
 pub mod expand_path;
 
+pub mod matching;
+
 mod scheme;
 pub use scheme::Scheme;
 mod impls;
@@ -59,7 +61,12 @@ mod simple_url;
 /// This accepts standard URLs, SCP-like SSH locations, remote-helper locations and local paths. URL and SCP-like
 /// inputs must be UTF-8; remote-helper addresses and local paths retain arbitrary bytes.
 /// Errors with input context include offending bytes as `input` [metadata](gix_error::Error::metadata()).
+/// For non-`file` `scheme://` URLs, the authority, including userinfo, is limited to 1,024 bytes as written.
 /// Overlong URLs may retain only a prefix of the input.
+///
+/// A user-qualified bracketed IPv6 target requires a repository path, as in `user@[::1]:repo`.
+/// Prefix a local path resembling such a target with `./`, as in `./user@[::1]`.
+/// On Windows, syntactically valid drive paths are recognized as local before looking for an SCP separator.
 ///
 /// Locations of the `<helper>::<address>` form described in
 /// [`gitremote-helpers`](https://git-scm.com/docs/gitremote-helpers) are recognized before any URL
@@ -112,6 +119,8 @@ pub fn expand_path(user: Option<&expand_path::ForUser>, path: &BStr) -> Result<P
 ///
 /// This type only expresses known *syntactic* risk. It does not cover other risks, such as passing a personal access
 /// token as a username rather than a password in an application that logs usernames.
+/// The caller must preserve the argument literally when invoking the program. MSYS2/Cygwin programs on Windows
+/// require additional quoting to prevent the runtime from expanding arguments or removing quotes.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum ArgumentSafety<'a> {
     /// May be safe. There is nothing to pass, so there is nothing dangerous.
@@ -187,9 +196,10 @@ pub struct Url {
     ///
     /// Brackets around parsed hosts are preserved. Serialization adds brackets to unbracketed colon-containing hosts
     /// when needed to disambiguate a port or scoped IPv6 address.
-    /// DNS-like ASCII hosts are lowercased. Non-HTTP hosts are percent-decoded for Git compatibility, while HTTP and
-    /// HTTPS host escapes remain encoded. Use [`Self::host_unbracketed()`] when a bare host is needed for
-    /// socket address resolution.
+    /// DNS-like ASCII hosts are lowercased for HTTP and HTTPS. Non-HTTP hosts, including IPv6 literals, are
+    /// percent-decoded and keep the case they were written in, matching Git which passes the host to transports
+    /// like ssh verbatim, while HTTP and HTTPS host escapes remain encoded. Use [`Self::host_unbracketed()`] when
+    /// a bare host is needed for socket address resolution.
     pub host: Option<String>,
     /// Request alternative serialization, generally because the location was parsed in that form.
     ///
@@ -207,9 +217,10 @@ pub struct Url {
     pub port: Option<u16>,
     /// The path portion of the URL, usually the location of the git repository.
     ///
-    /// Percent-encoded characters are decoded during parsing (e.g., `%20` becomes a space in this field). An unchanged
-    /// parsed path may retain its original encoded spelling for serialization. Constructed or modified HTTP paths are
-    /// percent-encoded during canonical serialization; other schemes write the path bytes as stored.
+    /// Percent-encoded characters are decoded during parsing (e.g., `%20` becomes a space in this field). SSH and Git
+    /// URLs leave malformed escapes and `%00` as written. An unchanged parsed path may retain its original encoded
+    /// spelling for serialization. Constructed or modified HTTP paths are percent-encoded during canonical
+    /// serialization; other schemes write the path bytes as stored.
     ///
     /// Path normalization during parsing:
     /// - SSH/Git schemes: Leading `/~` is stripped (e.g., `/~repo` becomes `~repo`)
@@ -262,7 +273,10 @@ impl<'de> serde::Deserialize<'de> for Url {
         }
 
         let mut fields = Fields::deserialize(deserializer)?;
-        if fields.path_with_percent_escapes.as_ref() == Some(&fields.path) {
+        // Non-HTTP URLs can legitimately keep escapes like `%00` in both path fields.
+        if matches!(fields.scheme, Scheme::Http | Scheme::Https)
+            && fields.path_with_percent_escapes.as_ref() == Some(&fields.path)
+        {
             fields.path_with_percent_escapes = Some(encode_legacy_http_path(&fields.path));
             fields.path = percent_encoding::percent_decode(&fields.path)
                 .collect::<Vec<_>>()
@@ -517,7 +531,8 @@ impl Url {
 
     fn path_with_percent_escapes(&self) -> Option<&BStr> {
         let encoded = self.path_with_percent_escapes.as_ref()?;
-        percent_encoding::percent_decode(encoded)
+        let strict = matches!(self.scheme, Scheme::Http | Scheme::Https);
+        simple_url::percent_decode_bytes(encoded, strict)
             .eq(self.path.iter().copied())
             .then_some(encoded.as_ref())
     }

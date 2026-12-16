@@ -4,6 +4,31 @@ use gix_testtools::TestResult;
 
 use crate::Fixture::*;
 
+#[test]
+#[cfg(unix)]
+fn shared_permissions_apply_to_new_and_replaced_indexes() -> crate::Result {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = gix_testtools::tempfile::TempDir::new()?;
+    let path = dir.path().join("index");
+    let mut index = gix_index::File::from_state(State::new(gix_testtools::object_hash()), path.clone());
+    for mode in [0o640, 0o660] {
+        index.write(Default::default(), gix_fs::SharedPermissions::Explicit(mode))?;
+        assert_eq!(
+            fs::metadata(&path)?.permissions().mode() & 0o777,
+            mode,
+            "the committed index uses the sharing policy after the umask"
+        );
+        assert!(
+            gix_index::File::at(&path, gix_testtools::object_hash(), false, Default::default())?
+                .entries()
+                .is_empty(),
+            "permission handling retains a readable index"
+        );
+    }
+    Ok(())
+}
+
 /// Round-trips should eventually be possible for all files we have, as we write them back exactly as they were read.
 #[test]
 fn roundtrips() -> TestResult {
@@ -16,6 +41,7 @@ fn roundtrips() -> TestResult {
             options_with(write::Extensions::Given {
                 tree_cache: true,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: true,
             }),
         ),
@@ -50,6 +76,39 @@ fn roundtrips() -> TestResult {
 }
 
 #[test]
+fn long_paths_match_git() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("make_index/long_paths.sh")?;
+    let hash = gix_testtools::object_hash();
+    for (input, version, expected) in [
+        ("v2-no-tree", Version::V2, "v2-no-tree"),
+        ("v2", Version::V2, "v2"),
+        ("v3", Version::V3, "v3"),
+        ("v4-plain", Version::V4, "v2"),
+        ("v4-extended", Version::V4, "v3"),
+    ] {
+        let file = gix_index::File::at(dir.join(input), hash, false, Default::default())?;
+        assert_eq!(file.version(), version, "Git wrote the requested {input} format");
+        assert_eq!(file.entries().len(), 28, "two entries per path length");
+        for entry in file.entries() {
+            assert!(
+                !entry.flags.intersects(entry::Flags::PATH_LEN),
+                "length bits are disk-only"
+            );
+            let extended = expected == "v3" && entry.path(&file).starts_with(b"b");
+            assert_eq!(
+                entry.flags.contains(entry::Flags::SKIP_WORKTREE),
+                extended,
+                "skip-worktree was set for the v3 index specifically"
+            );
+        }
+        let mut out = Vec::new();
+        file.write_to(&mut out, only_tree_ext())?;
+        compare_raw_bytes(&out, &std::fs::read(dir.join(expected))?, input);
+    }
+    Ok(())
+}
+
+#[test]
 fn untracked_caches_roundtrip_when_enabled() -> TestResult {
     for fixture in [
         Generated("untracked_cache_empty"),
@@ -66,11 +125,13 @@ fn untracked_caches_roundtrip_when_enabled() -> TestResult {
             write::Extensions::Given {
                 tree_cache: false,
                 untracked_cache: true,
+                resolve_undo: false,
                 end_of_index_entry: true,
             },
             write::Extensions::Given {
                 tree_cache: true,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: true,
             },
             write::Extensions::None,
@@ -171,7 +232,7 @@ fn default_write_invalidates_the_untracked_cache_after_an_index_edit() -> TestRe
     index.remove_entries(|_, path, _| path == "tracked-dir-with-ignore/tracked-file");
     let temporary = gix_testtools::tempfile::TempDir::new()?;
     index.set_path(temporary.path().join("index"));
-    index.write(Options::default())?;
+    index.write(Options::default(), Default::default())?;
     assert_eq!(
         format!("{:#?}", index.untracked()),
         original_cache,
@@ -229,7 +290,7 @@ fn default_write_invalidates_all_tree_nodes_after_index_edits() -> TestResult {
 
     let temporary = gix_testtools::tempfile::TempDir::new()?;
     index.set_path(temporary.path().join("cached-index"));
-    index.write(Options::default())?;
+    index.write(Options::default(), Default::default())?;
     assert_eq!(
         index.tree(),
         Some(&original_tree),
@@ -277,53 +338,44 @@ fn optional_extensions_can_be_selected_independently() {
     let signatures = [
         extension::tree::SIGNATURE,
         extension::untracked_cache::SIGNATURE,
+        extension::resolve_undo::SIGNATURE,
         extension::end_of_index_entry::SIGNATURE,
     ];
-    for extensions in [write::Extensions::default(), write::Extensions::AllUnconditionally] {
-        for signature in signatures {
+    for signature in signatures {
+        for extensions in [write::Extensions::default(), write::Extensions::AllUnconditionally] {
             assert_eq!(
                 extensions.should_write(signature),
                 Some(signature),
                 "all modes select every writable optional extension"
             );
         }
+        assert_eq!(
+            write::Extensions::None.should_write(signature),
+            None,
+            "None selects no optional extensions"
+        );
     }
-    for tree_cache in [false, true] {
-        for untracked_cache in [false, true] {
-            for end_of_index_entry in [false, true] {
-                let extensions = write::Extensions::Given {
-                    tree_cache,
-                    untracked_cache,
-                    end_of_index_entry,
-                };
-                for (signature, enabled) in
-                    signatures
-                        .into_iter()
-                        .zip([tree_cache, untracked_cache, end_of_index_entry])
-                {
-                    assert_eq!(
-                        extensions.should_write(signature),
-                        enabled.then_some(signature),
-                        "Given selects only enabled extensions"
-                    );
-                    assert_eq!(
-                        write::Extensions::None.should_write(signature),
-                        None,
-                        "None selects no optional extensions"
-                    );
-                }
-                assert_eq!(
-                    extensions.should_write(extension::sparse::SIGNATURE),
-                    None,
-                    "mandatory extensions cannot be selected"
-                );
-                assert_eq!(
-                    extensions.should_write(*b"REUC"),
-                    None,
-                    "unsupported extensions cannot be selected"
-                );
-            }
+    for mask in 0..(1 << signatures.len()) {
+        let enabled = std::array::from_fn(|i| mask & (1 << i) != 0);
+        let [tree_cache, untracked_cache, resolve_undo, end_of_index_entry] = enabled;
+        let extensions = write::Extensions::Given {
+            tree_cache,
+            untracked_cache,
+            resolve_undo,
+            end_of_index_entry,
+        };
+        for (signature, enabled) in signatures.into_iter().zip(enabled) {
+            assert_eq!(
+                extensions.should_write(signature),
+                enabled.then_some(signature),
+                "Given selects only enabled extensions ({signature:?})"
+            );
         }
+        assert_eq!(
+            extensions.should_write(extension::sparse::SIGNATURE),
+            None,
+            "mandatory extensions cannot be selected"
+        );
     }
 }
 
@@ -336,10 +388,13 @@ fn skip_hash() -> TestResult {
 
     expected.set_path(&path);
     for skip_hash in [false, true, false] {
-        expected.write(Options {
-            extensions: Default::default(),
-            skip_hash,
-        })?;
+        expected.write(
+            Options {
+                extensions: Default::default(),
+                skip_hash,
+            },
+            Default::default(),
+        )?;
         assert_eq!(
             expected.checksum().is_none(),
             skip_hash,
@@ -439,12 +494,20 @@ fn state_comparisons_with_various_extension_configurations() -> TestResult {
             options_with(write::Extensions::Given {
                 tree_cache: true,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: false,
             }),
             options_with(write::Extensions::Given {
                 tree_cache: false,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: true,
+            }),
+            options_with(write::Extensions::Given {
+                tree_cache: false,
+                untracked_cache: false,
+                resolve_undo: true,
+                end_of_index_entry: false,
             }),
         ] {
             let expected = fixture.open();
@@ -483,8 +546,14 @@ fn remove_flag_is_respected() -> TestResult {
     for entry in &mut index.entries_mut()[..entries_to_remove] {
         entry.flags.toggle(entry::Flags::REMOVE);
     }
+    index.entries_mut()[0].flags.insert(entry::Flags::EXTENDED);
     let mut buf = Vec::<u8>::new();
-    index.write_to(&mut buf, Default::default())?;
+    let (version, _) = index.write_to(&mut buf, Default::default())?;
+    assert_eq!(
+        version,
+        Version::V3,
+        "even removed entries participate in version detection"
+    );
 
     let (state, _checksum) =
         State::from_bytes(&buf, FileTime::now(), gix_testtools::object_hash(), Default::default())?;
@@ -501,6 +570,124 @@ fn remove_flag_is_respected() -> TestResult {
             .collect::<Vec<_>>(),
         "the correct entries are removed"
     );
+    Ok(())
+}
+
+#[test]
+fn indices_larger_than_the_write_buffer_roundtrip() -> TestResult {
+    let dir = gix_testtools::tempfile::TempDir::new()?;
+    for object_hash in [gix_hash::Kind::Sha1, gix_hash::Kind::Sha256] {
+        let mut state = State::new(object_hash);
+        for idx in 0..2000 {
+            let flags = if idx % 2 == 0 {
+                entry::Flags::empty()
+            } else {
+                entry::Flags::EXTENDED | entry::Flags::SKIP_WORKTREE
+            };
+            let stat = entry::Stat {
+                size: idx as u32,
+                ..Default::default()
+            };
+            let path = format!("{idx:04}{}", "p".repeat(idx % 64));
+            state.dangerously_push_entry(stat, object_hash.null(), flags, entry::Mode::FILE, path.as_str().into());
+        }
+
+        let mut expected = gix_index::File::from_state(state, dir.path().join(object_hash.to_string()));
+        for skip_hash in [false, true] {
+            expected.write(
+                Options {
+                    skip_hash,
+                    ..Default::default()
+                },
+                Default::default(),
+            )?;
+            assert!(
+                std::fs::metadata(expected.path())?.len() > 2 * 64 * 1024,
+                "the index is written and hashed in multiple chunks"
+            );
+
+            let actual = gix_index::File::at(expected.path(), object_hash, false, Default::default())?;
+            assert_eq!(
+                actual.checksum().is_none(),
+                skip_hash,
+                "the checksum was validated when reading, unless it was skipped"
+            );
+            assert_eq!(
+                actual.checksum(),
+                expected.checksum(),
+                "the returned checksum is the one that was written"
+            );
+            assert_eq!(actual.entries(), expected.entries(), "all entries are written in order");
+            assert_eq!(
+                actual.path_backing(),
+                expected.path_backing(),
+                "all paths are written in full"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_writes_are_completed_and_write_errors_are_not_lost() -> TestResult {
+    /// Writes a single byte at a time, and fails once when `fail_at_len` bytes were written.
+    struct Writer {
+        out: Vec<u8>,
+        fail_at_len: Option<usize>,
+    }
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_at_len.take_if(|len| *len == self.out.len()).is_some() {
+                return Err(std::io::Error::other("failed once"));
+            }
+            self.out.extend(buf.first());
+            Ok(buf.len().min(1))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("writing an index must not flush the destination")
+        }
+    }
+
+    let mut index = Generated("v2_more_files").open();
+    // A path larger than a chunk exercises writes both during serialization and when draining the final bytes.
+    index.dangerously_push_entry(
+        Default::default(),
+        gix_testtools::object_hash().null(),
+        entry::Flags::empty(),
+        entry::Mode::FILE,
+        "p".repeat(70_000).as_str().into(),
+    );
+    let empty = gix_index::File::from_state(State::new(gix_testtools::object_hash()), "unused");
+    for (index, skip_hash) in [(&empty, false), (&empty, true), (&index, false), (&index, true)] {
+        let options = Options {
+            skip_hash,
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        index.write_to(&mut expected, options)?;
+
+        let mut writer = Writer {
+            out: Vec::new(),
+            fail_at_len: None,
+        };
+        index.write_to(&mut writer, options)?;
+        assert_eq!(writer.out, expected, "partial writes are retried until all is written");
+
+        let checksum_offset = expected.len() - index.object_hash().len_in_bytes();
+        for fail_at_len in [0, checksum_offset / 2, checksum_offset - 1, checksum_offset] {
+            let mut writer = Writer {
+                out: Vec::new(),
+                fail_at_len: Some(fail_at_len),
+            };
+            assert!(
+                index.write_to(&mut writer, options).is_err(),
+                "errors are reported even if they happen when writing buffered data or the checksum"
+            );
+            assert_eq!(writer.out, expected[..fail_at_len], "writing stops at the first error");
+        }
+    }
     Ok(())
 }
 
@@ -564,6 +751,14 @@ fn compare_states(actual: &State, actual_version: Version, expected: &State, opt
     );
     assert_eq!(actual.entries(), expected.entries(), "entries mismatch in {fixture:?}");
     assert_eq!(
+        actual.resolve_undo(),
+        options
+            .extensions
+            .should_write(extension::resolve_undo::SIGNATURE)
+            .and_then(|_| expected.resolve_undo()),
+        "resolve-undo stages mismatch in {fixture:?}"
+    );
+    assert_eq!(
         actual.path_backing(),
         expected.path_backing(),
         "path_backing mismatch in {fixture:?}",
@@ -611,6 +806,7 @@ fn only_tree_ext() -> Options {
             end_of_index_entry: false,
             tree_cache: true,
             untracked_cache: false,
+            resolve_undo: false,
         },
         skip_hash: false,
     }

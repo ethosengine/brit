@@ -34,10 +34,17 @@
 //!
 //! ## Script Isolation
 //!
+//! Fixture scripts, [`git_command()`], and isolated test subprocesses inherit selected runtime
+//! variables and the `GIX_TEST_` and `INSTA_` namespaces. Reserve those prefixes for test settings,
+//! not secrets or child-only state. Set child-only variables explicitly on their command, using
+//! names outside those prefixes. Pass inputs that affect fixture contents as script arguments
+//! so they are included in the fixture cache key.
+//!
 //! Fixture scripts and [`git()`] use `GIT_CONFIG_PARAMETERS` to disable signing and automatic maintenance
 //! and set `init.defaultBranch=main` and `core.longpaths=true`. The latter lets Git for Windows use long paths
 //! without depending on external configuration. A script's own `GIT_CONFIG_COUNT` entries coexist with this
 //! configuration, with isolation taking precedence for shared keys. Explicit `git -c` options can override isolation.
+//! Fixture scripts stop Git's upward repository discovery at the fixture root.
 //! Bash fixtures trace commands to a separate descriptor so redirected stderr baselines remain unchanged.
 //! Bash older than 4.1 reports failed commands instead. Captured diagnostics are printed only on failure.
 //!
@@ -1661,7 +1668,7 @@ fn marker_if_needed(
                 archive_name,
                 gix_lock::acquire::Fail::AfterDurationWithBackoff(Duration::from_mins(6)),
                 None,
-                0,
+                Default::default(),
             )
         })
         .transpose()?)
@@ -1942,7 +1949,12 @@ where
             if !output.status.success() {
                 eprintln!("stdout: {}", output.stdout.as_bstr());
                 eprintln!("stderr: {}", output.stderr.as_bstr());
-                return Err(format!("fixture script of {cmd:?} failed with {}", output.status).into());
+                return Err(format!(
+                    "fixture script {} failed with {}",
+                    command_description(&cmd),
+                    output.status
+                )
+                .into());
             }
         }
         if let Some(mut f) = post_process_closure {
@@ -2016,7 +2028,8 @@ pub fn git(current_dir: impl AsRef<Path>, arguments: &str) -> Result<String> {
     let output = cmd.args(args).output()?;
     if !output.status.success() {
         return Err(format!(
-            "{cmd:?} failed with status {}\nstdout: {}\nstderr: {}",
+            "{} failed with status {}\nstdout: {}\nstderr: {}",
+            command_description(&cmd),
             output.status,
             output.stdout.as_bstr(),
             output.stderr.as_bstr()
@@ -2026,9 +2039,20 @@ pub fn git(current_dir: impl AsRef<Path>, arguments: &str) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Prepare an isolated Git command in `current_dir`, using the same environment as fixture scripts.
+fn command_description(cmd: &std::process::Command) -> String {
+    format!(
+        "{:?} {:?} in {:?}",
+        cmd.get_program(),
+        cmd.get_args().collect::<Vec<_>>(),
+        cmd.get_current_dir().unwrap_or_else(|| Path::new(".")),
+    )
+}
+
+/// Prepare an isolated Git command in `current_dir`.
 ///
-/// The inherited environment is captured at construction, so subsequent process-wide changes
+/// Repository discovery may walk above `current_dir`, which allows commands from fixture subdirectories.
+///
+/// Supported parent variables are captured at construction, so subsequent process-wide changes
 /// cannot bypass the command's isolation before it is spawned.
 /// Use this when [`git()`] cannot express the arguments, input, or expected exit status. Standard I/O
 /// follows [`std::process::Command`] defaults. Add test-specific environment overrides only after
@@ -2039,12 +2063,71 @@ pub fn git_command(current_dir: impl AsRef<Path>) -> std::process::Command {
     cmd
 }
 
-/// Capture inheritance before sanitizing it, rather than inheriting again at spawn time.
-/// Otherwise a serial test could add a new `GIT_*` variable after configuration and redirect a
-/// concurrently prepared fixture command to a different repository.
+/// Snapshot the variables needed by fixture tools and isolated tests. Clearing inheritance also
+/// prevents `GIT_*` variables added by a serial test after configuration from reaching the child.
 fn command_with_environment_snapshot(program: impl AsRef<OsStr>) -> std::process::Command {
+    const INHERITED: &[&str] = &[
+        // Executable lookup, temporary paths, locale, and dynamic libraries.
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TZ",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        // The Apple Git shim uses the selected developer tools.
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "TOOLCHAINS",
+        // Windows and Git Bash runtime settings.
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "MSYSTEM",
+        "MSYS2_PATH_TYPE",
+        "MSYS2_ARG_CONV_EXCL",
+        "MSYS2_ENV_CONV_EXCL",
+        // Fixture generation and the test runner, including tests relaunched in a child.
+        "CI",
+        "GITHUB_ACTIONS",
+        "DEBUG_FIXTURE",
+        "LLVM_PROFILE_FILE",
+        "RUST_BACKTRACE",
+        "RUST_LIB_BACKTRACE",
+    ];
     let mut cmd = std::process::Command::new(program);
-    cmd.env_clear().envs(env::vars_os());
+    let inherited = INHERITED
+        .iter()
+        .filter_map(|&name| env::var_os(name).map(|value| (name, value)));
+    let test_settings = env::vars_os().filter(|(name, _)| {
+        let name = name.as_encoded_bytes();
+        [b"GIX_TEST_".as_slice(), b"INSTA_"].into_iter().any(|prefix| {
+            if cfg!(windows) {
+                name.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            } else {
+                name.starts_with(prefix)
+            }
+        })
+    });
+    cmd.env_clear().envs(inherited).envs(test_settings);
     cmd
 }
 
@@ -2107,26 +2190,34 @@ pub fn run_in_isolated_process() -> Result<bool> {
     Ok(true)
 }
 
+const ISOLATED_TEST_NAME: &str = "GIX_TESTTOOLS_CHILD_TEST_NAME";
+
 #[serial_test::serial]
 fn spawn_isolated_test() -> Result<Option<(std::process::Child, tempfile::TempDir)>> {
-    const MARKER: &str = "GIX_TESTTOOLS_ISOLATED_TEST_NAME";
     let thread = std::thread::current();
     let name = thread
         .name()
         .ok_or("isolation must be requested from a named libtest thread")?;
-    if env::var_os(MARKER).as_deref() == Some(OsStr::new(name)) {
+    if env::var_os(ISOLATED_TEST_NAME).as_deref() == Some(OsStr::new(name)) {
         return Ok(None);
     }
+    Ok(Some(spawn_test(
+        command_with_environment_snapshot(env::current_exe()?),
+        name,
+    )?))
+}
+
+/// Call under the default `serial_test` lock, including when capturing the command's environment.
+fn spawn_test(mut cmd: std::process::Command, name: &str) -> std::io::Result<(std::process::Child, tempfile::TempDir)> {
     let config_dir = tempfile::TempDir::new()?;
-    let mut cmd = command_with_environment_snapshot(env::current_exe()?);
     let child = configure_git_environment(&mut cmd, config_dir.path())
         .args(["--exact", name, "--nocapture", "--test-threads=1", "--include-ignored"])
-        .env(MARKER, name)
+        .env(ISOLATED_TEST_NAME, name)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    Ok(Some((child, config_dir)))
+    Ok((child, config_dir))
 }
 
 fn split_git_arguments(input: &str) -> Result<Vec<String>> {
@@ -2442,8 +2533,12 @@ fn configure_command<'a, I: IntoIterator<Item = S>, S: AsRef<OsStr>>(
     args: I,
     script_result_directory: &Path,
 ) -> &'a mut std::process::Command {
-    configure_git_environment(cmd, script_result_directory)
-        .args(args)
+    configure_git_environment(cmd, script_result_directory);
+    if let Some(parent) = script_result_directory.parent() {
+        // Git may discover a repository in the fixture itself, including from its subdirectories.
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    cmd.args(args)
         .current_dir(script_result_directory)
         .env("GIT_DEFAULT_HASH", object_hash.to_string())
 }
@@ -2605,6 +2700,15 @@ fn is_lfs_pointer_file(path: &Path) -> bool {
         .is_ok_and(|mut f| f.read_exact(&mut buf).is_ok_and(|_| buf.starts_with(PREFIX)))
 }
 
+/// Write the contents of `source` as an uncompressed fixture tar with deterministic headers.
+pub fn write_fixture_tar(source: &Path, output: impl std::io::Write) -> std::io::Result<()> {
+    let mut archive = tar::Builder::new(output);
+    archive.mode(tar::HeaderMode::Deterministic);
+    archive.follow_symlinks(false);
+    archive.append_dir_all(".", source)?;
+    archive.finish()
+}
+
 /// The `script_identity` will be baked into the soon to be created `archive` as it identifies the script
 /// that created the contents of `source_dir`.
 fn create_archive_if_we_should(
@@ -2628,13 +2732,7 @@ fn create_archive_if_we_should(
     let meta_dir = populate_meta_dir(source_dir, script_identity)?;
     let res = (move || {
         let mut buf = Vec::<u8>::new();
-        {
-            let mut ar = tar::Builder::new(&mut buf);
-            ar.mode(tar::HeaderMode::Deterministic);
-            ar.follow_symlinks(false);
-            ar.append_dir_all(".", source_dir)?;
-            ar.finish()?;
-        }
+        write_fixture_tar(source_dir, &mut buf)?;
         #[cfg_attr(feature = "xz", allow(unused_mut))]
         let mut archive = std::fs::OpenOptions::new()
             .write(true)
@@ -2741,7 +2839,19 @@ fn extract_archive(
         return Err(std::io::ErrorKind::NotFound.into());
     }
 
-    for entry in tar::Archive::new(&mut &*archive_buf).entries()? {
+    unpack_fixture_tar_into(archive_buf.as_slice(), destination_dir)?;
+    Ok((archive_identity, platform))
+}
+
+/// Unpack an uncompressed fixture tar into a temporary directory, skipping fixture cache metadata.
+pub fn unpack_fixture_tar(input: impl Read) -> std::io::Result<tempfile::TempDir> {
+    let destination = tempfile::tempdir()?;
+    unpack_fixture_tar_into(input, destination.path())?;
+    Ok(destination)
+}
+
+fn unpack_fixture_tar_into(input: impl Read, destination_dir: &Path) -> std::io::Result<()> {
+    for entry in tar::Archive::new(input).entries()? {
         let mut entry = entry?;
         let path = entry.path()?;
         if path.to_str() == Some(META_DIR_NAME) || path.parent().and_then(Path::to_str) == Some(META_DIR_NAME) {
@@ -2749,7 +2859,7 @@ fn extract_archive(
         }
         entry.unpack_in(destination_dir)?;
     }
-    Ok((archive_identity, platform))
+    Ok(())
 }
 
 fn family_name() -> &'static str {
@@ -2855,6 +2965,83 @@ pub fn size_ok(actual_size: usize, expected_64_bit_size: usize) -> bool {
     return actual_size == expected_64_bit_size;
     #[cfg(target_pointer_width = "32")]
     return actual_size <= expected_64_bit_size;
+}
+
+/// Run the current test in a subprocess with `mask` and an isolated Git environment.
+///
+/// Like [`run_in_isolated_process()`], this leaves the parent environment untouched and uses the
+/// default `serial_test` lock when spawning; do not call it in a `#[parallel]` scope. The parent's
+/// umask is unchanged, too. There is no need to call [`run_in_isolated_process()`] separately.
+///
+/// Returns `true` only in the subprocess for this mask, where the test body should run. The parent
+/// waits for the subprocess and returns `false`, or an error if the test failed. To test several
+/// masks, call this in a loop and continue when it returns `false`.
+#[cfg(unix)]
+pub fn run_with_umask(mask: u32) -> std::io::Result<bool> {
+    if let Some(child_mask) = env::var_os(TEST_UMASK) {
+        return Ok(child_mask == format!("{mask:03o}").as_str());
+    }
+
+    let thread = std::thread::current();
+    let name = thread
+        .name()
+        .ok_or_else(|| std::io::Error::other("expected a named libtest thread"))?;
+    REQUESTED_UMASK.with(|requested| requested.set(Some(mask)));
+    let (child, _config_dir) = spawn_test_with_umask()?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "test {name} failed with umask {mask:03o}: {}\n{}\n{}",
+            output.status,
+            output.stdout.as_bstr(),
+            output.stderr.as_bstr()
+        )));
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+const TEST_UMASK: &str = "GIX_TESTTOOLS_CHILD_UMASK";
+
+#[cfg(unix)]
+thread_local! {
+    // `#[serial]` only wraps zero-argument functions. Pass the mask without modifying the environment.
+    static REQUESTED_UMASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+#[serial_test::serial]
+fn spawn_test_with_umask() -> std::io::Result<(std::process::Child, tempfile::TempDir)> {
+    let mask = REQUESTED_UMASK
+        .with(std::cell::Cell::take)
+        .expect("the spawning thread provided a mask");
+    let mask = format!("{mask:03o}");
+    let thread = std::thread::current();
+    let name = thread.name().expect("the spawning thread has a libtest name");
+    let mut cmd = command_with_environment_snapshot("/bin/sh");
+    cmd.args([
+            "-c",
+            // macOS removes DYLD_* when launching the system shell. Restore Cargo's library paths
+            // before executing the test binary, which may use dynamically linked dependencies.
+            r#"umask "$1" || exit
+shift
+if [ -n "$GIX_TESTTOOLS_CHILD_DYLD_LIBRARY_PATH" ]; then export DYLD_LIBRARY_PATH="$GIX_TESTTOOLS_CHILD_DYLD_LIBRARY_PATH"; fi
+if [ -n "$GIX_TESTTOOLS_CHILD_DYLD_FALLBACK_LIBRARY_PATH" ]; then export DYLD_FALLBACK_LIBRARY_PATH="$GIX_TESTTOOLS_CHILD_DYLD_FALLBACK_LIBRARY_PATH"; fi
+exec "$@""#,
+            "gix-test-umask",
+            &mask,
+        ])
+        .arg(env::current_exe()?)
+        .env(TEST_UMASK, &mask)
+        .env(
+            "GIX_TESTTOOLS_CHILD_DYLD_LIBRARY_PATH",
+            env::var_os("DYLD_LIBRARY_PATH").unwrap_or_default(),
+        )
+        .env(
+            "GIX_TESTTOOLS_CHILD_DYLD_FALLBACK_LIBRARY_PATH",
+            env::var_os("DYLD_FALLBACK_LIBRARY_PATH").unwrap_or_default(),
+        );
+    spawn_test(cmd, name)
 }
 
 /// Get the umask in a way that is safe, but may be too slow for use outside of tests.

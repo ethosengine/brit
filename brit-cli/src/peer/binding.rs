@@ -31,7 +31,7 @@ fn lock(file: &Path) -> Result<gix::lock::File> {
         file,
         gix::lock::acquire::Fail::Immediately,
         None,
-        0,
+        Default::default(),
     )?)
 }
 

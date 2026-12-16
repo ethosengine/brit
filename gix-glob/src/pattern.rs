@@ -42,7 +42,8 @@ pub enum Case {
 
 /// Instantiation
 impl Pattern {
-    /// Parse the given `text` as pattern, or return `None` if `text` was empty.
+    /// Parse the given `text` as pattern, or return `None` if it is empty or consists of just `!`.
+    /// Whitespace is literal, including in patterns made entirely of whitespace.
     pub fn from_bytes(text: &[u8]) -> Option<Self> {
         crate::parse::pattern(text, true).map(|(text, mode, first_wildcard_pos)| Pattern {
             text: text.into(),
@@ -53,7 +54,7 @@ impl Pattern {
 
     /// Parse the given `text` as pattern without supporting leading `!` or `\\!` , or return `None` if `text` was empty.
     ///
-    /// This assures that `text` remains entirely unaltered, but removes built-in support for negation as well.
+    /// As with [`Self::from_bytes()`], whitespace is literal.
     pub fn from_bytes_without_negation(text: &[u8]) -> Option<Self> {
         crate::parse::pattern(text, false).map(|(text, mode, first_wildcard_pos)| Pattern {
             text: text.into(),
@@ -136,19 +137,16 @@ impl Pattern {
     pub fn matches(&self, value: &BStr, mode: wildmatch::Mode) -> bool {
         match self.first_wildcard_pos {
             // "*literal" case, overrides starts-with
-            Some(pos)
-                if self.mode.contains(pattern::Mode::ENDS_WITH)
-                    && (!mode.contains(wildmatch::Mode::NO_MATCH_SLASH_LITERAL) || !value.contains(&b'/')) =>
-            {
+            Some(pos) if self.mode.contains(pattern::Mode::ENDS_WITH) => {
                 let text = &self.text[pos + 1..];
-                if mode.contains(wildmatch::Mode::IGNORE_CASE) {
-                    value
-                        .len()
-                        .checked_sub(text.len())
-                        .is_some_and(|start| text.eq_ignore_ascii_case(&value[start..]))
-                } else {
-                    value.ends_with(text.as_ref())
-                }
+                value.len().checked_sub(text.len()).is_some_and(|star_len| {
+                    let (star, end) = value.split_at(star_len);
+                    (if mode.contains(wildmatch::Mode::IGNORE_CASE) {
+                        text.eq_ignore_ascii_case(end)
+                    } else {
+                        text == end
+                    }) && !(mode.contains(wildmatch::Mode::NO_MATCH_SLASH_LITERAL) && star.contains(&b'/'))
+                })
             }
             Some(pos) => {
                 if mode.contains(wildmatch::Mode::IGNORE_CASE) {
@@ -161,7 +159,13 @@ impl Pattern {
                 } else if !value.starts_with(&self.text[..pos]) {
                     return false;
                 }
-                crate::wildmatch(self.text.as_bstr(), value, mode)
+                // The literal prefix matches, but the byte in front of `**` decides if it may match slashes.
+                let pos = if self.text[pos..].starts_with(b"**") {
+                    pos.saturating_sub(1)
+                } else {
+                    pos
+                };
+                crate::wildmatch(self.text[pos..].as_bstr(), value[pos..].as_bstr(), mode)
             }
             None => {
                 if mode.contains(wildmatch::Mode::IGNORE_CASE) {

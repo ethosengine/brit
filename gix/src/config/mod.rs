@@ -30,8 +30,7 @@ pub struct FileTransaction {
 ///
 /// Note that these values won't update even if the underlying file(s) change.
 pub struct Snapshot<'repo> {
-    /// The owning repository.
-    pub repo: &'repo Repository,
+    pub(crate) repo: &'repo Repository,
 }
 
 /// A platform to access configuration values and modify them in memory, while making them available when this platform is dropped
@@ -210,6 +209,8 @@ pub(crate) struct Cache {
     pub use_multi_pack_index: bool,
     /// The representation of `core.logallrefupdates`, or `None` if the variable wasn't set.
     pub reflog: Option<gix_ref::store::WriteReflog>,
+    /// The parsed `core.sharedRepository` policy for repository metadata.
+    pub shared_repository_permissions: gix_fs::SharedPermissions,
     /// The representation of `gitoxide.core.refsNamespace`, or `None` if the variable wasn't set.
     pub refs_namespace: Option<gix_ref::Namespace>,
     /// The configured user agent for presentation to servers.
@@ -232,14 +233,15 @@ pub(crate) struct Cache {
     pub(crate) pack_cache_bytes: Option<usize>,
     /// The amount of bytes to use for caching whole objects, or 0 to turn it off entirely.
     pub(crate) object_cache_bytes: usize,
-    /// The maximum size of a single allocation caused by user-controlled on-disk packed object data.
-    pub(crate) alloc_limit_bytes: Option<usize>,
+    /// The policy for filesystem refreshes caused by object misses.
+    pub(crate) object_refresh_mode: gix_odb::store::RefreshMode,
     /// The compression level to use when writing loose objects, from `core.looseCompression` or `core.compression`.
     pub(crate) loose_compression: gix_zlib::Compression,
     /// The amount of bytes we can hold in our static LRU cache. Otherwise, go with the defaults.
+    pub(crate) alloc_limit_bytes: Option<usize>,
     pub(crate) static_pack_cache_limit_bytes: Option<usize>,
     /// The config section filter from the options used to initialize this instance. Keep these in sync!
-    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    pub(crate) filter_config_section: fn(&gix_config::file::Metadata) -> bool,
     /// The object kind to pick if a prefix is ambiguous.
     #[cfg(feature = "revision")]
     pub object_kind_hint: Option<crate::revision::spec::parse::ObjectKindHint>,
@@ -262,10 +264,10 @@ pub(crate) mod shared {
     pub fn is_replace_refs_enabled(
         config: &gix_config::File,
         lenient: bool,
-        mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+        filter_config_section: fn(&gix_config::file::Metadata) -> bool,
     ) -> Result<Option<bool>> {
         Core::USE_REPLACE_REFS
-            .enrich_error(config.boolean_filter("core.useReplaceRefs", &mut filter_config_section))
+            .enrich_error(config.boolean_filter("core.useReplaceRefs", filter_config_section))
             .with_leniency(lenient)
     }
 }

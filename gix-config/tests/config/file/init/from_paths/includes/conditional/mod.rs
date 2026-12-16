@@ -17,7 +17,7 @@ mod onbranch;
 #[test]
 fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -> TestResult {
     let dir = tempdir()?;
-    let config_path = dir.path().join("root");
+    let config_path = dir.path().join("root.config");
     let first_include_path = dir.path().join("first-incl");
     let second_include_path = dir.path().join("second-incl");
     let include_if_path = dir.path().join("incl-if");
@@ -78,11 +78,12 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
     );
     fs::write(config_path.as_path(), &root_config)?;
 
-    let dir = config_path.join(".git");
+    let dir = dir.path().join("root/.git");
+    fs::create_dir_all(dir.parent().expect("the test Git directory has a parent"))?;
     for delayed_resolve in [false, true] {
         let meta = gix_config::file::Metadata::try_from_path(&config_path, gix_config::Source::Api)?;
         let options = options_with_git_dir(&dir);
-        let config = if delayed_resolve {
+        let mut config = if delayed_resolve {
             let mut config = File::from_bytes_owned(&mut root_config.as_bytes().into(), meta, Default::default())?;
             config.resolve_includes(options)?;
             config
@@ -119,6 +120,44 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
             deserialized.to_string(),
             config_string,
             "serialization works exactly as before"
+        );
+        config.append("# appended\n".parse()?)?;
+        assert_eq!(
+            config.to_string(),
+            config_string + "# appended\n",
+            "comments follow the last section, not the last include"
+        );
+
+        let mut expected = config.raw_values("section.value")?;
+        let mut values = config.raw_values_mut("section.value")?;
+        assert_eq!(values.get()?, expected, "mutable lookup follows the same file order");
+        values.set_string_at(1, "edited include")?;
+        expected[1] = bstring("edited include");
+        assert_eq!(
+            config.raw_values("section.value")?,
+            expected,
+            "index 1 edits the first included value, not the next value from the root file"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn include_section_and_key_names_ignore_case_but_conditions_do_not() -> TestResult {
+    let fixture = crate::scripted_fixture_read_only("make_include_case.sh")?;
+    let git_dir = fixture.join(".git");
+
+    for (name, included) in [
+        ("include.config", true),
+        ("gitdir.config", true),
+        ("uppercase-gitdir.config", false),
+    ] {
+        let mut config = File::from_path_no_includes(fixture.join(name), gix_config::Source::Local)?;
+        config.resolve_includes(options_with_git_dir(&git_dir))?;
+        assert_eq!(
+            config.string("test.marker").is_some(),
+            included,
+            "{name}: include directives and keys ignore case, but condition prefixes do not"
         );
     }
     Ok(())

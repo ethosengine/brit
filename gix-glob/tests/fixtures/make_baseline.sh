@@ -73,6 +73,12 @@ foo/** foo
 {**/src/**,foo} foo
 abc[/]def abc/def
 \ anything
+**/*.c a/b/x.cc
+a/**/*.c b/x.c
+a/*.c a/b/x.c
+**/b ab
+[ab[:]] a
+[\a-[:alpha:]] a
 EOF
 
 while read -r pattern value; do
@@ -150,26 +156,51 @@ test/** test/one
 test/** test/one/two
 some/*/needle.txt some/one/needle.txt
 abc/def abc/def
+**/*.c a/b/x.c
+a/**/*.c a/x.c
+a/*.c a/x.c
+foo**/bar foo/bar
+foo**/bar foox/bar
+[ab[:] a
+[ab[:] [
+[[:alpha:][:digit] d
+[\a-[:alpha:]] a]
 EOF
 
 git config core.ignorecase true
+# Git folds ASCII literals outside bracket expressions and escapes, and uses the written range endpoints.
 while read -r pattern value; do
-  echo "$pattern" "$value"
-  echo "$pattern" > .gitignore
-  echo "$value" | git check-ignore -vn --stdin 2>&1 || :
-done <<EOF >git-baseline.match-icase
+  printf '%s %s\n' "$pattern" "$value"
+  printf '%s\n' "$pattern" > .gitignore
+  printf '%s\n' "$value" | git check-ignore -vn --stdin || test "$?" = 1
+done <<'EOF' >git-baseline.icase
 aBcDeFg  aBcDeFg
 aBcDeFg  abcdefg
 aBcDeFg  ABCDEFG
 aBcDeFg  AbCdEfG
+**/*.C a/b/x.c
+A/*.c a/X.C
+[d-b] c
+[b-Y] m
+[B-y] [
+[--b] x
+[A-\C] b
+[G] G
+[\G] G
+[!G] G
+pre\Q preQ
+pre\q PREQ
+*Q[A-C] xxqB
+**/Q[A-C].txt dir/qB.TXT
 EOF
 
 # Preserve whitespace-only paths, including newline, with NUL-delimited input and output.
 # Each record contains the requested pattern followed by Git's source, line, matched pattern and path.
 # Git's [:blank:] accepts space/tab; [:space:] also accepts LF/CR, but neither accepts VT/FF.
+# A tab by itself is a literal ignore rule, not an empty line.
 for ignorecase in false true; do
   git config core.ignorecase "$ignorecase"
-  for pattern in '[[:blank:]]' '[[:space:]]'; do
+  for pattern in '[[:blank:]]' '[[:space:]]' $'\t'; do
     printf '%s\n' "$pattern" > .gitignore
     for value in ' ' $'\t' $'\n' $'\v' $'\f' $'\r'; do
       printf '%s\0' "$pattern"

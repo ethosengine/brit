@@ -2,7 +2,7 @@
 set -eu -o pipefail
 export GIT_AUTHOR_DATE='1112911993 -0700' GIT_COMMITTER_DATE='1112911993 -0700'
 
-# A cached commit-graph must not restore parents hidden by a shallow boundary
+# The on-disk commit-graph must not restore parents hidden by a shallow boundary
 # or replacement. Linked repositories exercise the existing discovery helpers
 # both at a checkout's .git file and at a superproject's private modules path.
 git init history
@@ -16,7 +16,11 @@ git -C history update-ref refs/heads/unrelated "$unrelated_commit_id"
 git -C history symbolic-ref HEAD refs/heads/main
 
 # Short private-module paths avoid Git's stricter Windows Git-directory limit.
-for layout in shallow replacement missing-graph-tip linked-submodule linked-super incomplete-modules corrupt-config; do
+layouts=(shallow replacement missing-graph-tip linked-submodule linked-super incomplete-modules corrupt-config)
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) layouts+=(junction) ;;
+esac
+for layout in "${layouts[@]}"; do
   root=$layout
   if test "$layout" = linked-super; then root=main; fi
   git init "$root"
@@ -83,6 +87,14 @@ for layout in shallow replacement missing-graph-tip linked-submodule linked-supe
         # With no checkout, discovery has to look up the path in .gitmodules.
         git submodule deinit -f module
         ;;
+      junction)
+        # Keep history only in the checkout so lookup must follow the junction outside the worktree.
+        rm module/.git
+        mv .git/modules/module module/.git
+        git config --file module/.git/config --unset core.worktree
+        mv module ../junction-target
+        cmd //d //c 'mklink /j module ..\junction-target'
+        ;;
       corrupt-config)
         # The checkout's gitdir file is valid, but the target repository is
         # corrupt. Neither missing-history fallback nor a merge result is safe.
@@ -102,7 +114,7 @@ for layout in shallow replacement missing-graph-tip linked-submodule linked-supe
         test "$status" -gt 1
       else
         if test "$layout" = missing-graph-tip; then test "$status" -eq 1; fi
-        if test "$layout" = incomplete-modules; then test "$status" -eq 0; fi
+        if test "$layout" = incomplete-modules || test "$layout" = junction; then test "$status" -eq 0; fi
         test "$status" -le 1
         IFS= read -r -d '' tree_id <"$direction.merge-info" || test -n "$tree_id"
         printf '%s\n' "$tree_id" >"$direction.tree"

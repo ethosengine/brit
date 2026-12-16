@@ -79,11 +79,11 @@ pub(crate) fn query_refupdates(
 pub(crate) fn query_refs_namespace(
     config: &gix_config::File,
     lenient_config: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<gix_ref::Namespace>> {
     let key = "gitoxide.core.refsNamespace";
     config
-        .string_filter(key, &mut filter_config_section)
+        .string_filter(key, filter_config_section)
         .map(|ns| gitoxide::Core::REFS_NAMESPACE.try_into_refs_namespace(ns))
         .transpose()
         .with_leniency(lenient_config)
@@ -100,48 +100,62 @@ pub(crate) fn reflog_or_default(
     })
 }
 
-pub(crate) type ObjectCaches = (Option<usize>, Option<usize>, usize, Option<usize>);
+pub(crate) type ObjectCaches = (Option<usize>, Option<usize>, usize);
 
-/// Return `(static_pack_cache_limit, pack_cache_bytes, object_cache_bytes, alloc_limit_bytes)` as parsed from gix-config.
+pub(crate) fn parse_object_refresh_mode(
+    config: &gix_config::File,
+    lenient: bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<gix_odb::store::RefreshMode> {
+    use config::tree::Key;
+
+    let key = &gitoxide::Objects::REFRESH_AFTER;
+    let refresh_after = match key
+        .try_into_duration(config.integer_filter(*key, filter_config_section))
+        .with_leniency(lenient)?
+    {
+        Some(duration) => duration,
+        None => key
+            .try_into_duration(gix_config::Integer::from_bytes(key.default_value_or_panic()).map(Some))?
+            .expect("an explicit default yields a duration"),
+    };
+    Ok(gix_odb::store::RefreshMode::AfterDuration(refresh_after))
+}
+
+/// Return `(static_pack_cache_limit, pack_cache_bytes, object_cache_bytes)` as parsed from gix-config.
 pub(crate) fn parse_object_caches(
     config: &gix_config::File,
     lenient: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<ObjectCaches> {
     let static_pack_cache_limit = gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.core.defaultPackCacheMemoryLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("gitoxide.core.defaultPackCacheMemoryLimit", filter_config_section))
         .with_leniency(lenient)?;
     let pack_cache_bytes = Core::DELTA_BASE_CACHE_LIMIT
-        .try_into_usize(config.integer_filter("core.deltaBaseCacheLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("core.deltaBaseCacheLimit", filter_config_section))
         .with_leniency(lenient)?;
     let object_cache_bytes = gitoxide::Objects::CACHE_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.objects.cacheLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("gitoxide.objects.cacheLimit", filter_config_section))
         .with_leniency(lenient)?
         .unwrap_or_default();
-    let alloc_limit_bytes = gitoxide::Objects::ALLOC_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.objects.allocLimit", &mut filter_config_section))
-        .with_leniency(lenient)?;
-    Ok((
-        static_pack_cache_limit,
-        pack_cache_bytes,
-        object_cache_bytes,
-        alloc_limit_bytes,
-    ))
+    Ok((static_pack_cache_limit, pack_cache_bytes, object_cache_bytes))
 }
 
 /// Reapply the ownership-derived fallback after every configuration reload.
 pub(crate) fn allocation_limit(
     config: &gix_config::File,
-    explicit: Option<usize>,
     trust: gix_sec::Trust,
     lenient: bool,
-    mut filter: fn(&gix_config::file::Metadata) -> bool,
+    filter: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<usize>> {
+    let explicit = gitoxide::Objects::ALLOC_LIMIT
+        .try_into_usize(config.integer_filter(gitoxide::Objects::ALLOC_LIMIT, filter))
+        .with_leniency(lenient)?;
     if explicit.is_some() || trust == gix_sec::Trust::Full {
         return Ok(explicit);
     }
     let fallback = gitoxide::Objects::ALLOC_LIMIT_IF_REDUCED_TRUST
-        .try_into_usize(config.integer_filter(gitoxide::Objects::ALLOC_LIMIT_IF_REDUCED_TRUST, &mut filter))
+        .try_into_usize(config.integer_filter(gitoxide::Objects::ALLOC_LIMIT_IF_REDUCED_TRUST, filter))
         .with_leniency(lenient)?
         .unwrap_or(gitoxide::Objects::ALLOC_LIMIT_IF_REDUCED_TRUST_DEFAULT);
     Ok((fallback != 0).then_some(fallback))

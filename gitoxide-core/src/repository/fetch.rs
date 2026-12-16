@@ -264,7 +264,7 @@ pub(crate) fn pull_receive(
         .to_owned();
     let plan = PullFetchPlan { target_oid, tracking };
     pin(&plan)?;
-    let received = prepared.receive(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
+    let received = prepared.receive(gix::progress::Discard, &gix::interrupt::is_triggered)?;
     let (object_paths, keep_path, keep_identity) = match received.status {
         gix::remote::fetch::Status::Change {
             write_pack_bundle,
@@ -505,7 +505,7 @@ pub(crate) mod function {
         let mut res: gix::remote::fetch::Outcome = prepared
             .with_dry_run(dry_run)
             .with_shallow(shallow)
-            .receive(&mut progress, &gix::interrupt::IS_INTERRUPTED)?;
+            .receive(&mut progress, &gix::interrupt::is_triggered)?;
 
         if handshake_info {
             writeln!(out, "Handshake Information").or_error()?;
@@ -615,7 +615,7 @@ pub(crate) mod function {
             repo.object_hash(),
             None,
             gix::odb::store::init::Options {
-                alloc_limit_bytes: repo.allocation_limit(),
+                decode_limits: repo.objects.store_ref().decode_limits(),
                 ..Default::default()
             },
         )
@@ -640,7 +640,7 @@ pub(crate) mod function {
             _ => None,
         }
         .ok_or_raise(|| validation(format!("couldn't find remote ref {name}")))?;
-        let res = prepared.receive(progress, &gix::interrupt::IS_INTERRUPTED)?;
+        let res = prepared.receive(progress, &gix::interrupt::is_triggered)?;
         if isolated.find_header(new_commit_id)?.kind() != Kind::Commit {
             bail!(validation(format!("notes ref {name} must point to a commit")));
         }

@@ -33,7 +33,7 @@ pub fn run(repo: &gix::Repository, object: &BStr, mode: Mode, mut out: impl Writ
         return Err(exit(128));
     };
     if matches!(mode, Mode::Exists) {
-        return if repo.has_object(id) { Ok(()) } else { Err(exit(1)) };
+        return if repo.has_object(id)? { Ok(()) } else { Err(exit(1)) };
     }
     let Some(header) = repo.try_find_header(id)? else {
         let diagnostic = if matches!(mode, Mode::Pretty) {

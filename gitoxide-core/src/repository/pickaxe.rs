@@ -26,12 +26,17 @@ impl<'repo, 'pattern> Pickaxe<'repo, 'pattern> {
         paths: &[BString],
         needle: &'pattern [u8],
     ) -> Result<Self> {
-        let pathspec = gix::Pathspec::new(repo, false, paths, false, || {
-            let index = repo.index_or_load_from_head_or_empty()?;
-            Ok(repo
-                .attributes_only(&index, attributes::Source::WorktreeThenIdMapping)?
-                .detach())
-        })?;
+        let pathspec = gix::Pathspec::new(
+            repo,
+            paths,
+            || {
+                let index = repo.index_or_load_from_head_or_empty()?;
+                Ok(repo
+                    .attributes_only(&index, attributes::Source::WorktreeThenIdMapping)?
+                    .detach())
+            },
+            Default::default(),
+        )?;
         let renames = repo.config_snapshot().boolean("diff.renames").unwrap_or(true);
         Ok(Self {
             repo,
@@ -85,20 +90,20 @@ impl<'repo, 'pattern> Pickaxe<'repo, 'pattern> {
                     entry_mode,
                     id,
                     ..
-                } if self.included(location.as_bstr(), entry_mode.kind()) => (None, side(entry_mode, id)),
+                } if self.included(location.as_bstr(), entry_mode.kind())? => (None, side(entry_mode, id)),
                 RewriteChange::Deletion {
                     location,
                     entry_mode,
                     id,
                     ..
-                } if self.included(location.as_bstr(), entry_mode.kind()) => (side(entry_mode, id), None),
+                } if self.included(location.as_bstr(), entry_mode.kind())? => (side(entry_mode, id), None),
                 RewriteChange::Modification {
                     location,
                     previous_entry_mode,
                     previous_id,
                     entry_mode,
                     id,
-                } if self.included(location.as_bstr(), entry_mode.kind()) => {
+                } if self.included(location.as_bstr(), entry_mode.kind())? => {
                     (side(previous_entry_mode, previous_id), side(entry_mode, id))
                 }
                 RewriteChange::Rewrite {
@@ -110,10 +115,10 @@ impl<'repo, 'pattern> Pickaxe<'repo, 'pattern> {
                     id,
                     ..
                 } => (
-                    self.included(source_location.as_bstr(), source_entry_mode.kind())
+                    self.included(source_location.as_bstr(), source_entry_mode.kind())?
                         .then(|| side(source_entry_mode, source_id))
                         .flatten(),
-                    self.included(location.as_bstr(), entry_mode.kind())
+                    self.included(location.as_bstr(), entry_mode.kind())?
                         .then(|| side(entry_mode, id))
                         .flatten(),
                 ),
@@ -126,7 +131,7 @@ impl<'repo, 'pattern> Pickaxe<'repo, 'pattern> {
         Ok(false)
     }
 
-    fn included(&mut self, path: &BStr, kind: EntryKind) -> bool {
+    fn included(&mut self, path: &BStr, kind: EntryKind) -> Result<bool> {
         self.pathspec.is_included(path, Some(kind == EntryKind::Commit))
     }
 

@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 description = "Bounded filesystem notifications for long-running applications"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 include = ["/src/**/*", "/examples/**/*", "/LICENSE-*"]
 
 [package.metadata.qa]
@@ -33,7 +33,7 @@ tempfile = "3.26.0"
 futures-lite = "2.6.1"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "linux", windows)))'.dependencies]
-notify = "8.2.0"
+notify = "9.0.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11.5", default-features = false }
@@ -41,7 +41,7 @@ rustix = { version = "1.1.5", features = ["event"] }
 tempfile = "3.26.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
@@ -50,8 +50,9 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-fsevent-sys = "4.1.0"
 dispatch2 = { version = "0.3.0", default-features = false, features = ["std"] }
 libc = "0.2.186"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFString", "CFURL"] }
+objc2-core-services = { version = "0.3.2", default-features = false, features = ["std", "FSEvents", "dispatch2"] }
 rustix = { version = "1.1.5", features = ["fs"] }
 tempfile = "3.26.0"

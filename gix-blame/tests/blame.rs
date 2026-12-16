@@ -226,7 +226,7 @@ impl Fixture {
         crate::file_with_storage_conformance(
             &self.odb,
             gix_blame::Start::Commit(self.suspect),
-            None,
+            &mut gix_revision::Graph::new(&self.odb, None),
             &mut self.resource_cache,
             source_file_name,
             options,
@@ -245,7 +245,7 @@ impl Fixture {
                 first_suspect: self.suspect,
                 contents: contents.into(),
             },
-            None,
+            &mut gix_revision::Graph::new(&self.odb, None),
             &mut self.resource_cache,
             source_file_name,
             options,
@@ -268,7 +268,7 @@ macro_rules! mktest {
             let lines_blamed = crate::file_with_storage_conformance(
                 &odb,
                 gix_blame::Start::Commit(suspect),
-                None,
+                &mut gix_revision::Graph::new(&odb, None),
                 &mut resource_cache,
                 source_file_name.as_ref(),
                 gix_blame::Options {
@@ -309,6 +309,7 @@ mktest!(switched_lines, "switched-lines", 4);
 mktest!(added_line_before_changed_line, "added-line-before-changed-line", 3);
 mktest!(same_line_changed_twice, "same-line-changed-twice", 2);
 mktest!(coalesce_adjacent_hunks, "coalesce-adjacent-hunks", 1);
+mktest!(histogram_trims_common_tail, "histogram-common-tail", 3);
 
 mktest!(sub_directory, "sub-directory/sub-directory", 3);
 
@@ -357,7 +358,7 @@ fn diff_algorithm_parity() {
         let lines_blamed = crate::file_with_storage_conformance(
             &odb,
             gix_blame::Start::Commit(suspect),
-            None,
+            &mut gix_revision::Graph::new(&odb, None),
             &mut resource_cache,
             source_file_name.as_ref(),
             gix_blame::Options {
@@ -394,7 +395,7 @@ fn file_that_was_added_in_two_branches() -> gix_testtools::TestResult {
     let lines_blamed = crate::file_with_storage_conformance(
         &odb,
         gix_blame::Start::Commit(suspect),
-        None,
+        &mut gix_revision::Graph::new(&odb, None),
         &mut resource_cache,
         source_file_name.into(),
         gix_blame::Options::default(),
@@ -424,7 +425,7 @@ fn since() -> gix_testtools::TestResult {
     let lines_blamed = crate::file_with_storage_conformance(
         &odb,
         gix_blame::Start::Commit(suspect),
-        None,
+        &mut gix_revision::Graph::new(&odb, None),
         &mut resource_cache,
         source_file_name.as_ref(),
         gix_blame::Options {
@@ -464,7 +465,7 @@ mod blame_ranges {
         let lines_blamed = crate::file_with_storage_conformance(
             &odb,
             gix_blame::Start::Commit(suspect),
-            None,
+            &mut gix_revision::Graph::new(&odb, None),
             &mut resource_cache,
             source_file_name.as_ref(),
             gix_blame::Options {
@@ -507,7 +508,7 @@ mod blame_ranges {
         let lines_blamed = crate::file_with_storage_conformance(
             &odb,
             gix_blame::Start::Commit(suspect),
-            None,
+            &mut gix_revision::Graph::new(&odb, None),
             &mut resource_cache,
             source_file_name.as_ref(),
             gix_blame::Options {
@@ -548,7 +549,7 @@ mod blame_ranges {
         let lines_blamed = crate::file_with_storage_conformance(
             &odb,
             gix_blame::Start::Commit(suspect),
-            None,
+            &mut gix_revision::Graph::new(&odb, None),
             &mut resource_cache,
             source_file_name.as_ref(),
             gix_blame::Options {
@@ -594,7 +595,7 @@ mod rename_tracking {
         let lines_blamed = crate::file_with_storage_conformance(
             &odb,
             gix_blame::Start::Commit(suspect),
-            None,
+            &mut gix_revision::Graph::new(&odb, None),
             &mut resource_cache,
             source_file_name.into(),
             gix_blame::Options {
@@ -976,13 +977,13 @@ fn fixture_path() -> gix_testtools::Result<PathBuf> {
 fn file_with_storage_conformance(
     odb: impl gix_object::Find + gix_object::FindHeader + gix_object::FindStream,
     start: gix_blame::Start<'_>,
-    cache: Option<gix_commitgraph::Graph>,
+    graph: &mut gix_revision::Graph<'_, '_, gix_blame::CommitMetadata>,
     resources: &mut gix_diff::blob::Platform,
     path: &bstr::BStr,
     options: gix_blame::Options,
 ) -> Result<gix_blame::Outcome> {
     use gix_error::ResultExt;
-    assert!(cache.is_none(), "this fixture compares uncached traversals");
+
     let budget = gix_utils::stream::Budget::new(&std::env::temp_dir()).or_error()?;
     let storage = gix_blame::Bounded {
         budget: budget.clone(),
@@ -1004,14 +1005,14 @@ fn file_with_storage_conformance(
     let bounded = gix_blame::file_bounded(
         &odb,
         bounded_start,
-        None,
+        &mut gix_revision::Graph::new(&odb, None),
         &mut bounded_resources,
         path,
         options.clone(),
         &storage,
     );
     // Always run the buffered traversal as well, callers may inspect `resources` afterwards.
-    let buffered = gix_blame::file(&odb, start, cache, resources, path, options);
+    let buffered = gix_blame::file(&odb, start, graph, resources, path, options);
     let (bounded, buffered) = match (bounded, buffered) {
         (Ok(bounded), Ok(buffered)) => (bounded, buffered),
         (Err(bounded), Err(buffered)) => {

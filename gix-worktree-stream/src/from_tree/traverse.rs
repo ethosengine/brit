@@ -112,6 +112,10 @@ where
     Find: gix_object::Find + gix_object::FindStream,
     AttributesFn: FnMut(&BStr, gix_object::tree::EntryMode, &mut gix_attributes::search::Outcome) -> Result + 'static,
 {
+    fn should_visit_entry(&mut self, _entry: &tree::EntryRef<'_>) -> bool {
+        true
+    }
+
     fn pop_back_tracked_path_and_set_current(&mut self) {
         self.path = self.path_deque.pop_back().unwrap_or_default();
     }

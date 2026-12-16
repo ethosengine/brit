@@ -1,3 +1,61 @@
+mod entries_to_bytes {
+    use std::io::{self, Cursor};
+
+    use gix_pack::data::{self, input};
+
+    #[test]
+    fn eager_write_error_ends_the_batch_without_polling_input_again() -> gix_error::TestResult {
+        let object_hash = crate::object_hash();
+        let entry = input::Entry::from_data_obj(
+            &gix_object::Data {
+                kind: gix_object::Kind::Blob,
+                object_hash,
+                data: b"blob",
+            },
+            data::header::SIZE as u64,
+            gix_zlib::Compression::BEST_SPEED,
+        )?;
+        let input = std::iter::once(Ok(entry)).chain(std::iter::from_fn(|| {
+            panic!("the producer must stop reading after a write error")
+        }));
+        let writer = input::EntriesToBytesIter::new(
+            input,
+            Cursor::new([0; data::header::SIZE]),
+            data::Version::V2,
+            object_hash,
+            || false,
+        );
+        let mut eager = gix_parallel::EagerIter::new(writer, 5_000, 1);
+        let err = eager
+            .next()
+            .expect("the partial batch contains the write error")
+            .expect_err("the pack entry does not fit in the output");
+        assert_eq!(
+            err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::WriteZero),
+            "the background producer returns the original write failure"
+        );
+        assert!(eager.next().is_none(), "the producer yields the error once");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_pack_finalization_error_is_yielded_once() {
+        let mut writer = input::EntriesToBytesIter::new(
+            std::iter::empty(),
+            Cursor::new([]),
+            data::Version::V2,
+            crate::object_hash(),
+            || false,
+        );
+        assert!(
+            writer.next().is_some_and(|entry| entry.is_err()),
+            "the pack header does not fit in the output"
+        );
+        assert!(writer.next().is_none(), "finalization is terminal even on failure");
+    }
+}
+
 mod lookup_ref_delta_objects {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +119,53 @@ mod lookup_ref_delta_objects {
 
     fn into_results_iter(entries: Vec<input::Entry>) -> impl ExactSizeIterator<Item = gix_error::Result<input::Entry>> {
         entries.into_iter().map(Ok)
+    }
+
+    /// The kind of entry to create with [`entries_from()`].
+    enum Spec {
+        Base,
+        RefDelta(ObjectId),
+        /// An offset delta pointing to the entry at the given index.
+        OfsDelta(usize),
+    }
+
+    /// Create entries from `specs` and place them right behind the pack header, as offset deltas can't point into it.
+    fn entries_from(specs: &[Spec]) -> Vec<input::Entry> {
+        let mut entries = Vec::<input::Entry>::new();
+        let mut offset = gix_pack::data::header::SIZE as u64;
+        for spec in specs {
+            let header = match *spec {
+                Spec::Base => base(),
+                Spec::RefDelta(base_id) => delta_ref(base_id),
+                Spec::OfsDelta(base_index) => delta_ofs(offset - entries[base_index].pack_offset),
+            };
+            let mut entry = entry(header, D_A);
+            entry.pack_offset = offset;
+            offset += entry.bytes_in_pack();
+            entries.push(entry);
+        }
+        entries
+    }
+
+    /// Return the index of the entry that each offset delta in `entries` points to, after validating their pack offsets.
+    fn base_indices(entries: &[input::Entry]) -> Vec<Option<usize>> {
+        for pair in entries.windows(2) {
+            assert_eq!(
+                pair[1].pack_offset,
+                pair[0].pack_offset + pair[0].bytes_in_pack(),
+                "each entry starts where the previous one ends"
+            );
+        }
+        entries
+            .iter()
+            .map(|entry| match entry.header {
+                Header::OfsDelta { base_distance } => entry
+                    .pack_offset
+                    .checked_sub(base_distance)
+                    .and_then(|base_offset| entries.iter().position(|e| e.pack_offset == base_offset)),
+                _ => None,
+            })
+            .collect()
     }
 
     struct FindData<'a> {
@@ -181,6 +286,69 @@ mod lookup_ref_delta_objects {
     }
 
     #[test]
+    fn deltas_point_to_their_bases_after_many_size_changes() -> gix_testtools::TestResult {
+        use Spec::*;
+        for hash in [gix_hash::Kind::Sha1, gix_hash::Kind::Sha256] {
+            let id = |byte: u8| ObjectId::from_bytes_or_panic(&[byte; 32][..hash.len_in_bytes()]);
+            let (first_id, second_id) = (id(1), id(2));
+            let input = entries_from(&[
+                RefDelta(first_id), // preceded by its inserted base
+                OfsDelta(0),        // the base is a rewritten ref-delta
+                Base,
+                RefDelta(second_id), // preceded by its inserted base
+                OfsDelta(2),         // the base is located between both insertions
+                RefDelta(first_id),  // reuses the first inserted base
+                OfsDelta(1),         // the base is an offset delta between both insertions
+                OfsDelta(5),         // the base is a ref-delta that only shrunk
+                OfsDelta(7),         // the base is located behind all changes
+                RefDelta(second_id), // reuses the second inserted base
+            ]);
+            let calls = AtomicUsize::default();
+            let db = FindData::new(D_D, &calls);
+            let actual =
+                LookupRefDeltaObjectsIter::new(into_results_iter(input), &db, gix_zlib::Compression::BEST_SPEED)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                2,
+                "{hash}: each base is looked up and inserted only once"
+            );
+            #[rustfmt::skip]
+            let expected = [
+                None, Some(0), Some(1), None, None, Some(4), Some(3), Some(0), Some(2), Some(7), Some(9), Some(4),
+            ];
+            assert_eq!(
+                base_indices(&actual),
+                expected,
+                "{hash}: ref-deltas point to their inserted base, offset deltas to the entry they pointed to initially"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn null_ids_are_looked_up_like_any_other_base() -> gix_testtools::TestResult {
+        use Spec::*;
+        let input = entries_from(&[
+            RefDelta(hex_to_id("0000000000000000000000000000000000000001")),
+            RefDelta(gix_hash::Kind::Sha1.null()),
+        ]);
+        let calls = AtomicUsize::default();
+        let db = FindData::new(D_D, &calls);
+        let actual = LookupRefDeltaObjectsIter::new(into_results_iter(input), &db, gix_zlib::Compression::BEST_SPEED)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "both bases are looked up");
+        assert_eq!(
+            base_indices(&actual),
+            [None, Some(0), None, Some(2)],
+            "each ref-delta points to its own inserted base"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_ofs_delta_base_distance_is_reported_after_base_insertion() {
         let mut diagnostics = Vec::new();
         for distance in [0, u64::MAX] {
@@ -278,5 +446,55 @@ mod lookup_ref_delta_objects {
             (usize::MAX, Some(usize::MAX)),
             "doubling the upper bound must saturate"
         );
+    }
+
+    #[test]
+    fn ofs_deltas_are_adjusted_if_size_changes_cancel_each_other_out() -> gix_error::TestResult {
+        let hash_kind = gix_testtools::object_hash();
+        let in_pack_base = entry(base(), D_C);
+        let ref_delta = entry(delta_ref(hash_kind.null()), D_A);
+        let ofs_delta = entry(delta_ofs(ref_delta.bytes_in_pack()), D_B);
+        let mut unchanged_delta = entry(
+            delta_ofs(in_pack_base.bytes_in_pack() + ref_delta.bytes_in_pack() + ofs_delta.bytes_in_pack()),
+            D_D,
+        );
+        unchanged_delta.crc32 = None;
+        let mut input = compute_offsets(vec![in_pack_base, ref_delta, ofs_delta, unchanged_delta]);
+        for entry in &mut input {
+            entry.pack_offset += gix_pack::data::header::SIZE as u64;
+        }
+
+        // Stored uncompressed, this base adds as many bytes as are saved by turning its ref-delta into an offset delta.
+        let base_data = match hash_kind {
+            #[cfg(feature = "sha1")]
+            gix_hash::Kind::Sha1 => b"1234567".as_slice(),
+            #[cfg(feature = "sha256")]
+            gix_hash::Kind::Sha256 => b"123456789012345678".as_slice(),
+            _ => unreachable!("unsupported hash kind: {hash_kind:?}"),
+        };
+        let calls = AtomicUsize::default();
+        let db = FindData::new(base_data, &calls);
+        let actual = LookupRefDeltaObjectsIter::new(into_results_iter(input.clone()), &db, gix_zlib::Compression::NONE)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        assert_eq!(
+            actual.len(),
+            input.len() + 1,
+            "external base was inserted before its delta"
+        );
+        assert_eq!(
+            actual[3].pack_offset, input[2].pack_offset,
+            "the offset delta does not move when the size changes before it cancel out"
+        );
+        assert_eq!(
+            actual[3].pack_offset - extract_delta_offset(actual[3].header),
+            actual[2].pack_offset,
+            "the offset delta must still target the rewritten delta rather than the inserted base"
+        );
+        assert_eq!(
+            actual[4], input[3],
+            "the delta whose base and offset stay put keeps its original header and CRC state"
+        );
+        Ok(())
     }
 }

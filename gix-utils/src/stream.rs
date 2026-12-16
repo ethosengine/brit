@@ -416,7 +416,11 @@ impl Write for Spool {
 }
 /// Poll cancellation without `Interrupted`, which standard I/O helpers retry indefinitely.
 pub fn check(interrupt: &AtomicBool) -> io::Result<()> {
-    if interrupt.load(Ordering::Relaxed) {
+    check_with(&|| interrupt.load(Ordering::Relaxed))
+}
+/// Check an operation's cancellation callback.
+pub fn check_with(interrupt: &dyn Fn() -> bool) -> io::Result<()> {
+    if interrupt() {
         Err(io::Error::other(gix_error::cancelled("Object processing interrupted")))
     } else {
         Ok(())
@@ -428,10 +432,18 @@ pub fn copy(
     output: &mut (impl Write + ?Sized),
     interrupt: &AtomicBool,
 ) -> io::Result<u64> {
+    copy_with(input, output, &|| interrupt.load(Ordering::Relaxed))
+}
+/// Copy in chunks using the caller's cancellation callback.
+pub fn copy_with(
+    input: &mut (impl Read + ?Sized),
+    output: &mut (impl Write + ?Sized),
+    interrupt: &dyn Fn() -> bool,
+) -> io::Result<u64> {
     let mut buf = [0; CHUNK];
     let mut total = 0;
     loop {
-        check(interrupt)?;
+        check_with(interrupt)?;
         let n = input.read(&mut buf)?;
         if n == 0 {
             return Ok(total);

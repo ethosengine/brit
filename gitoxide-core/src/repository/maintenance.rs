@@ -335,10 +335,12 @@ impl Store {
                 let to = pack_path(&source_packs, input.id, ext);
                 stage_input(&from, &to)?;
             }
-            counts.extend(index.iter().map(|entry| output::Count {
-                id: entry.oid,
-                entry_pack_location: output::count::PackLocation::NotLookedUp,
-            }));
+            for entry in index.iter() {
+                counts.push(output::Count {
+                    id: entry?.oid,
+                    entry_pack_location: output::count::PackLocation::NotLookedUp,
+                });
+            }
         }
         counts.sort_unstable_by_key(|count| count.id);
         counts.dedup_by_key(|count| count.id);
@@ -378,7 +380,7 @@ impl Store {
             &mut BufReader::new(generated.reopen().or_error()?),
             Some(stage),
             &mut Discard,
-            &IS_INTERRUPTED,
+            &gix::interrupt::is_triggered,
             None::<gix::objs::find::Never>,
             self.object_hash,
             pack::bundle::write::Options {
@@ -387,6 +389,10 @@ impl Store {
             },
             pack::bundle::write::FileOptions {
                 write_reverse_index: self.write_reverse_index,
+                // Reopen the staged files for syncing before restoring source read permissions.
+                #[cfg(unix)]
+                permissions: Some(fs::Permissions::from_mode(0o600)),
+                #[cfg(not(unix))]
                 permissions: None,
             },
         )?;
@@ -421,7 +427,7 @@ impl Store {
                 "index checksum trailer names a different pack than {id}"
             )));
         }
-        index.verify_checksum(&mut Discard, &IS_INTERRUPTED)?;
+        index.verify_checksum(&mut Discard, &gix::interrupt::is_triggered)?;
         Ok(Some(index))
     }
 
@@ -463,7 +469,8 @@ impl Store {
             .source_index(id)?
             .ok_or_raise(|| message("replacement pack index is missing"))?;
         let data = pack::data::File::at(replacement.path().with_extension("pack"), self.object_hash)?;
-        if data.num_objects() != replacement.num_objects() || data.verify_checksum(&mut Discard, &IS_INTERRUPTED)? != id
+        if data.num_objects() != replacement.num_objects()
+            || data.verify_checksum(&mut Discard, &gix::interrupt::is_triggered)? != id
         {
             bail!(validation("replacement pack and index disagree"));
         }
@@ -502,7 +509,11 @@ impl Store {
             {
                 continue;
             }
-            if let Some(entry) = index.iter().find(|entry| replacement.lookup(entry.oid).is_none()) {
+            for entry in index.iter() {
+                let entry = entry?;
+                if replacement.lookup(entry.oid).is_some() {
+                    continue;
+                }
                 bail!(validation(format!(
                     "replacement pack is missing {} from {source}",
                     entry.oid

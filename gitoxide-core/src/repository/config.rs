@@ -109,8 +109,13 @@ pub fn fmt(
     };
     let lock = in_place
         .then(|| {
-            gix::lock::File::acquire_to_update_resource(&source, gix::lock::acquire::Fail::Immediately, None, 0)
-                .or_raise(|| message!("Could not lock configuration file at \"{}\"", source.display()))
+            gix::lock::File::acquire_to_update_resource(
+                &source,
+                gix::lock::acquire::Fail::Immediately,
+                None,
+                Default::default(),
+            )
+            .or_raise(|| message!("Could not lock configuration file at \"{}\"", source.display()))
         })
         .transpose()?;
     let input = std::fs::read(&source)
@@ -143,8 +148,13 @@ pub(crate) fn edit_local_config(
     edit: impl FnOnce(&mut gix::config::File) -> Result<bool>,
 ) -> Result<()> {
     let path = repo.common_dir().join("config");
-    let mut lock = gix::lock::File::acquire_to_update_resource(&path, gix::lock::acquire::Fail::Immediately, None, 0)
-        .or_raise(|| message!("Could not lock configuration file at \"{}\"", path.display()))?;
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        &path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )
+    .or_raise(|| message!("Could not lock configuration file at \"{}\"", path.display()))?;
     let input =
         std::fs::read(&path).or_raise(|| message!("Could not read configuration file at \"{}\"", path.display()))?;
     // Includes stay unresolved: only this file's own sections may be edited and written back.

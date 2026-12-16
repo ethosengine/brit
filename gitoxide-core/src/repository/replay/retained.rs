@@ -134,7 +134,7 @@ fn validate_content(kind: &Kind, source: &impl Content, hash: gix::hash::Kind) -
                         &mut source.reader()?,
                         source.size()?,
                         &mut gix::progress::Discard,
-                        &gix::interrupt::IS_INTERRUPTED
+                        &gix::interrupt::is_triggered
                     )? == id,
                 "retained Git object hash mismatch"
             );

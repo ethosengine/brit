@@ -72,7 +72,7 @@ where
         pack: &crate::data::File<D>,
         mut processor: Processor,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         Options {
             check,
             thread_limit,
@@ -85,6 +85,7 @@ where
             FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn gix_utils::progress::Progress) -> Result + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
+        let stop_traversal = &AtomicBool::new(false);
         let (verify_result, traversal_result) = parallel::join(
             {
                 let mut pack_progress = progress.add_child_with_id(
@@ -99,30 +100,32 @@ where
                     let res =
                         self.possibly_verify(pack, check, &mut pack_progress, &mut index_progress, should_interrupt);
                     if res.is_err() {
-                        should_interrupt.store(true, Ordering::SeqCst);
+                        stop_traversal.store(true, Ordering::Relaxed);
                     }
                     res
                 }
             },
             || -> Result<_> {
+                let should_interrupt = &|| stop_traversal.load(Ordering::Relaxed) || should_interrupt();
                 let sorted_entries = index_entries_sorted_by_offset_ascending(
+                    pack.decode_limits().max_decode_workspace_bytes,
                     self,
                     &mut progress.add_child_with_id(
                         "collecting sorted index".into(),
                         ProgressId::CollectSortedIndexEntries.into(),
                     ),
-                    alloc_limit_bytes,
                 )?; /* Pack Traverse Collect sorted Entries */
                 let tree = crate::cache::delta::Tree::from_offsets_in_pack(
                     pack.path(),
                     sorted_entries.into_iter().map(Entry::from),
                     &|e| e.index_entry.pack_offset,
-                    &|id| Ok(self.lookup(id).map(|idx| self.pack_offset_at_index(idx))),
+                    &|id| self.lookup(id).map(|idx| self.pack_offset_at_index(idx)).transpose(),
                     &mut progress.add_child_with_id("indexing".into(), ProgressId::TreeFromOffsetsObjects.into()),
                     should_interrupt,
                     self.object_hash,
-                    alloc_limit_bytes,
-                )?;
+                )?
+                .with_decode_limits(pack.decode_limits())
+                .with_exact_entry_ranges();
                 let mut outcome = digest_statistics(tree.traverse(
                     |slice, pack| pack.entry_slice(slice),
                     pack,
@@ -230,10 +233,12 @@ fn digest_statistics(traverse::Outcome { roots, children }: traverse::Outcome<En
     }
 
     let num_nodes = roots.len() + children.len();
-    average.decompressed_size /= num_nodes as u64;
-    average.compressed_size /= num_nodes;
-    average.object_size /= num_nodes as u64;
-    average.num_deltas /= num_nodes as u32;
+    if num_nodes != 0 {
+        average.decompressed_size /= num_nodes as u64;
+        average.compressed_size /= num_nodes;
+        average.object_size /= num_nodes as u64;
+        average.num_deltas /= num_nodes as u32;
+    }
 
     res
 }

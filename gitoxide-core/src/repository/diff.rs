@@ -589,7 +589,7 @@ fn worktree_patch_blob(
             &mut data,
             size,
             &mut gix::progress::Discard,
-            &gix::interrupt::IS_INTERRUPTED,
+            &gix::interrupt::is_triggered,
         )?;
         return Ok(Some(PatchBlob {
             mode: mode.bits(),
@@ -606,7 +606,7 @@ fn worktree_patch_blob(
         &mut data.as_slice(),
         data.as_slice().len() as u64,
         &mut gix::progress::Discard,
-        &gix::interrupt::IS_INTERRUPTED,
+        &gix::interrupt::is_triggered,
     )?;
     Ok(Some(PatchBlob {
         mode: mode.bits(),
@@ -661,7 +661,7 @@ fn worktree_gitlink(
     let dirty = submodule
         .status(gix::progress::Discard)?
         .untracked_files(gix::status::UntrackedFiles::None)
-        .should_interrupt_shared(&gix::interrupt::IS_INTERRUPTED)
+        .should_interrupt(gix::interrupt::is_triggered)
         .into_iter(None)?
         .next()
         .transpose()?

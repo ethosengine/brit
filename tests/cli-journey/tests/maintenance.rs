@@ -87,7 +87,7 @@ fn pack_file_names(path: &Path) -> Result<std::collections::BTreeSet<std::ffi::O
 fn reduced(path: &Path, legacy: bool) -> gix::Result<gix::Repository> {
     let mut opts = gix::open::Options::isolated().with_trust(gix::sec::Trust::Reduced);
     if legacy {
-        opts = opts.object_store_slots(gix::odb::store::init::Slots::Given(32));
+        opts = opts.object_store_slots(gix::odb::store::init::Slots::Limit(32));
     }
     let repo = gix::open_opts(path, opts)?;
     assert_eq!(repo.git_dir_trust(), gix::sec::Trust::Reduced);
@@ -220,7 +220,7 @@ fn maintenance_preserves_pack_read_permissions() -> Result<()> {
                 let idx = gix::odb::pack::index::File::at(index, gix::hash::Kind::Sha1)?;
                 for obj in idx.iter() {
                     modes
-                        .entry(obj.oid)
+                        .entry(obj?.oid)
                         .or_insert_with(Vec::new)
                         .push((pack_mode, index_mode));
                 }

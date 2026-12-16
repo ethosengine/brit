@@ -2,14 +2,14 @@
 //!
 //! The stable API covers directory creation and cleanup, permission handling, and clearing Windows read-only attributes:
 //! [`dir::create::Retries`], [`dir::create::all()`], [`dir::remove::empty_upward_until_boundary()`],
-//! [`set_shared_repository_permissions()`], and [`clear_readonly_attribute()`].
+//! [`SharedPermissions`], [`set_shared_repository_permissions()`], and [`clear_readonly_attribute()`].
 //!
-//! All other public APIs require the `unstable` feature and may break in minor releases.
-//! Restrict updates to the same minor series when using them. The `serde` and `walkdir` features also enable `unstable`.
+//! The parallel `0.x` releases include experimental APIs and may break in minor releases.
+//! The `serde` and `walkdir` features are available in those releases.
 //!
 //! ## Examples
 //!
-//! With `unstable` enabled, delegate side effects as a stack's current path changes:
+//! In a `0.x` release, delegate side effects as a stack's current path changes:
 //!
 //! ```
 //! # #[cfg(feature = "unstable")]
@@ -61,7 +61,7 @@
 //! assert_eq!(stack.current_relative(), Path::new("src/lib.rs"));
 //! assert_eq!(recorder.directories[0], Path::new(""));
 //! assert_eq!(recorder.paths, vec![PathBuf::from("src"), PathBuf::from("src/lib.rs")]);
-//! assert_eq!(gix_fs::current_dir(capabilities.precompose_unicode)?, std::env::current_dir()?);
+//! assert!(gix_fs::current_dir(capabilities.precompose_unicode)?.is_absolute());
 //! # Ok(()) }
 //! # #[cfg(not(feature = "unstable"))]
 //! # fn main() {}
@@ -73,8 +73,7 @@
     doc = ::document_features::document_features!()
 )]
 #![cfg_attr(all(doc, feature = "document-features"), feature(doc_cfg))]
-#![deny(missing_docs)]
-#![forbid(unsafe_code)]
+#![deny(missing_docs, unsafe_code)]
 
 use std::path::PathBuf;
 
@@ -111,13 +110,20 @@ mod capabilities;
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod file;
 pub use file::clear_readonly_attribute;
-#[gix_macros::unstable(since = "2026-09-30")]
+// Rustdoc duplicates notes on grouped re-exports, so document instability on the definitions.
+#[cfg(feature = "unstable")]
 pub use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
+#[cfg(not(feature = "unstable"))]
+#[allow(unused_imports)]
+pub(crate) use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
 
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod snapshot;
-#[gix_macros::unstable(since = "2023-04-13")]
-pub use snapshot::{FileSnapshot, SharedFileSnapshot, SharedFileSnapshotMut};
+#[cfg(feature = "unstable")]
+pub use snapshot::{FileSnapshot, FileStamp, SharedFileSnapshot, SharedFileSnapshotMut, Symlinks};
+#[cfg(not(feature = "unstable"))]
+#[allow(unused_imports)]
+pub(crate) use snapshot::{FileSnapshot, SharedFileSnapshot, SharedFileSnapshotMut};
 
 // Inline module bodies keep attribute-macro inputs compatible with Rust 1.88.
 ///
@@ -153,16 +159,16 @@ pub use crate::walkdir::{WalkDir, walkdir_new, walkdir_sorted_new};
 ///
 pub mod dir;
 
-/// Like [`std::env::current_dir()`], but it will `precompose_unicode` if that value is true, if the current directory
-/// is valid unicode and if there are decomposed unicode codepoints.
+/// Return the current working directory. On Windows, resolve its on-disk spelling when possible,
+/// as Git for Windows does in `mingw_getcwd()`.
 ///
-/// Thus, it will turn `"a\u{308}"` into `ä` if `true`.
-/// Keeping it `false` will not alter the output.
-///
-/// Note that `precompose_unicode` most be set using the `core.precomposeUnicode` git configuration.
+/// Set `precompose_unicode` from `core.precomposeUnicode` to precompose valid Unicode paths,
+/// turning `"a\u{308}"` into `ä`.
 #[gix_macros::unstable(since = "2024-01-09")]
 pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
+    #[cfg(windows)]
+    let cwd = gix_path::realpath(&cwd).unwrap_or(cwd);
     Ok(if precompose_unicode {
         gix_utils::str::precompose_path(cwd.into()).into_owned()
     } else {
@@ -170,32 +176,53 @@ pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     })
 }
 
+// Keep permission types interchangeable across both published versions.
+#[cfg(reexport_stable_types)]
+pub use smart_release_stable::SharedPermissions;
+
+/// Git's `core.sharedRepository` policy for permissions on newly created repository data.
+#[cfg(not(reexport_stable_types))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SharedPermissions {
+    /// Keep permissions as set by the process umask.
+    #[default]
+    Umask,
+    /// Add owner and group read and write permissions (`0o660`).
+    Group,
+    /// Add owner and group read and write permissions, plus read permission for others (`0o664`).
+    Everybody,
+    /// Replace the nine Unix permission bits with the low nine bits of this mode.
+    Explicit(u32),
+}
+
 /// Adjust `permissions` according to Git's shared-repository permission policy.
 ///
-/// See [`set_shared_repository_permissions()`] for the policy encoding and platform-specific behavior.
+/// See [`set_shared_repository_permissions()`] for platform-specific behavior.
 /// Keep directory file-type bits in `permissions` so search access and setgid can be applied correctly.
 #[gix_macros::unstable(since = "2026-09-01")]
 pub fn adjust_shared_repository_permissions(
     permissions: std::fs::Permissions,
-    shared_repository_permissions: i32,
+    shared_repository_permissions: SharedPermissions,
 ) -> std::fs::Permissions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if shared_repository_permissions == 0 {
-            return permissions;
-        }
+        let mut tweak = match shared_repository_permissions {
+            SharedPermissions::Umask => return permissions,
+            SharedPermissions::Group => 0o660,
+            SharedPermissions::Everybody => 0o664,
+            SharedPermissions::Explicit(mode) => mode & 0o777,
+        };
         let mut permissions = permissions;
         let mode = permissions.mode();
         // Follow Git's calc_shared_perm() in path.c.
-        let mut tweak = shared_repository_permissions.unsigned_abs();
         if mode & 0o200 == 0 {
             tweak &= !0o222;
         }
         if mode & 0o100 != 0 {
             tweak |= (tweak & 0o444) >> 2;
         }
-        let mut adjusted = if shared_repository_permissions < 0 {
+        let mut adjusted = if matches!(shared_repository_permissions, SharedPermissions::Explicit(_)) {
             (mode & !0o777) | tweak
         } else {
             mode | tweak
@@ -225,22 +252,13 @@ pub fn adjust_shared_repository_permissions(
 /// Read-only files stay read-only, and executable files gain execute bits wherever the policy grants read access.
 /// Directories gain search permissions alongside read permissions and setgid where needed to inherit the parent group.
 ///
-/// `shared_repository_permissions` uses Git's compact signed encoding, usually parsed from `core.sharedRepository`:
-///
-/// - `0` leaves the umask permissions unchanged. An absent key, `umask`, boolean `false`, and legacy value `0` produce this.
-/// - A positive mode is ORed into the post-umask mode. A bare key, `group`, boolean `true`, and legacy value `1` usually
-///   produce `0o660`; `all`, `world`, `everybody`, and legacy value `2` usually produce `0o664`.
-/// - A negative mode replaces the low nine Unix permission bits with its absolute value. Explicit octal configuration
-///   such as `0640` is represented as `-0o640`, so it can remove bits allowed by the umask instead of merely adding bits.
-///
-/// Pass the parsed encoding, not an explicit octal configuration value directly.
-/// No metadata is read or written for the default policy (`0`) or on non-Unix platforms.
+/// No metadata is read or written for [`SharedPermissions::Umask`] or on non-Unix platforms.
 pub fn set_shared_repository_permissions(
     path: &std::path::Path,
-    shared_repository_permissions: i32,
+    shared_repository_permissions: SharedPermissions,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
-    if shared_repository_permissions != 0 {
+    if shared_repository_permissions != SharedPermissions::Umask {
         let current = std::fs::metadata(path)?.permissions();
         let adjusted = adjust_shared_repository_permissions(current.clone(), shared_repository_permissions);
         if current != adjusted {
@@ -264,14 +282,18 @@ pub fn set_shared_repository_permissions(
 pub struct Stack {
     /// The prefix/root for all paths we handle.
     root: PathBuf,
-    /// the most recent known cached that we know is valid.
+    /// The path currently represented by the stack, including `root`.
     current: PathBuf,
-    /// The relative portion of `valid` that was added previously.
+    /// The portion of `current` relative to `root`.
     current_relative: PathBuf,
-    /// The amount of path components of 'current' beyond the roots components.
+    /// The number of components in `current_relative`.
     valid_components: usize,
-    /// Whether `current` has active delegate directory state, rather than being a terminal entry.
-    current_is_directory: bool,
+    /// Whether `current` has active delegate directory state.
+    /// Terminal relative entries leave this `false`, even if they are directories.
+    ///
+    /// A new stack starts at `root` with this flag `false`. It becomes `true` once
+    /// [`stack::Delegate::push_directory()`] succeeds for the root, before any relative components are pushed.
+    current_has_directory_state: bool,
 }
 
 #[cfg(unix)]

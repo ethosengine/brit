@@ -23,17 +23,19 @@ pub struct Options {
     pub iteration_mode: crate::data::input::Mode,
     /// The version of pack index to write, should be [`crate::index::Version::default()`]
     pub index_version: crate::index::Version,
-    /// Limit decoded-object and delta buffers to this many bytes. Delta-tree item buffers may grow up to 64 times this
-    /// limit, while speculative preallocation stays within it, to accommodate packs with many small objects.
-    /// This is a defensive per-buffer heuristic, not a total memory budget; callers should tune it for their input.
-    /// `None` disables the limit; `Some(0)` rejects all non-empty allocations covered by it.
-    pub alloc_limit_bytes: Option<usize>,
     /// The compression level to use when deflating base objects that are added to the pack to complete a thin pack.
     ///
     /// Defaults to [`Compression::BEST_SPEED`](gix_zlib::Compression::BEST_SPEED) - `git` compresses
     /// these with the same level it uses for loose objects, which is `core.looseCompression` or
     /// `core.compression`, or level 1 if neither is set.
     pub compression: gix_zlib::Compression,
+    /// The parsed `core.sharedRepository` policy for the pack and index files and newly created destination directories.
+    ///
+    /// Defaults to [`gix_fs::SharedPermissions::Umask`]. Pack and index files remain read-only;
+    /// `.keep` markers retain Git's private permissions independently of this policy.
+    pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// The limits enforced when reading and indexing the incoming pack.
+    pub decode_limits: crate::data::DecodeLimits,
 }
 
 impl Default for Options {
@@ -43,8 +45,9 @@ impl Default for Options {
             thread_limit: None,
             iteration_mode: crate::data::input::Mode::Verify,
             index_version: Default::default(),
-            alloc_limit_bytes: None,
             compression: gix_zlib::Compression::BEST_SPEED,
+            shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            decode_limits: Default::default(),
         }
     }
 }
@@ -67,7 +70,7 @@ pub struct Outcome {
     pub data_path: Option<PathBuf>,
     /// The path to the `.keep` file to prevent collection of the newly written pack until refs are pointing to it.
     /// It might be `None` if the file at `data_path` already existed, indicating that we have received a pack that
-    /// was already present locally.
+    /// was already present locally, or when an existing `.keep` marker belongs to another operation.
     ///
     /// The file is created right before moving the pack data and index data into place (i.e. `data_path` and `index_path`)
     /// and is expected to be removed by the caller when ready.

@@ -213,7 +213,9 @@ where
                     },
                     ToOwned::to_owned,
                 );
-                credentials_storage = self.configured_credentials(url).map_err(Error::ConfigureCredentials)?;
+                credentials_storage = self
+                    .configured_credentials(url.to_bstring().as_ref())
+                    .map_err(Error::ConfigureCredentials)?;
                 &mut credentials_storage
             }
         };

@@ -1001,7 +1001,7 @@ pub(crate) fn acquire_recorded_locks(
             &anchor_resource,
             gix::lock::acquire::Fail::Immediately,
             None,
-            0,
+            Default::default(),
         )?;
         let token = format!("{owner}:{position}");
         native.write_all(token.as_bytes())?;

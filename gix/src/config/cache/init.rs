@@ -10,18 +10,45 @@ use crate::{
     config,
     config::{
         Cache,
-        cache::util::ApplyLeniency,
+        cache::util::{ApplyLeniency, ApplyLeniencyDefault},
         tree::{Author, Committer, Core, Gitoxide, Http, Init, Notes, gitoxide},
     },
     open,
     repository::init::setup_objects,
 };
 
-/// Initialization
-impl Cache {
+/// Configuration resolved through includes and overrides, ready for trust checks before caching values.
+pub(crate) struct Resolved {
+    pub file: gix_config::File,
+    #[cfg(feature = "notify")]
+    pub source_paths: Vec<std::path::PathBuf>,
+    pub is_bare: Option<bool>,
+    pub object_hash: gix_hash::Kind,
+}
+
+impl StageOne {
+    /// Merge the bootstrap repository config with the sources allowed by `config_permissions`,
+    /// resolve includes with the repository's conditional context, and apply overrides.
+    /// Keep the bare setting and object hash determined during bootstrap.
+    ///
+    /// This does not filter sections by trust or cache individual values. The caller can finalize
+    /// repository trust and update section metadata before passing the result to [`Cache::from_resolved`].
     #[expect(clippy::too_many_arguments)]
-    pub fn from_stage_one(
-        StageOne {
+    pub fn resolve(
+        self,
+        conditional: gix_config::file::includes::conditional::Context<'_>,
+        git_install_dir: Option<&std::path::Path>,
+        home: Option<&std::path::Path>,
+        git_installation_config_path: Option<&std::path::Path>,
+        system_config_path: Option<&std::path::Path>,
+        environment: open::permissions::Environment,
+        config_permissions: open::permissions::Config,
+        lenient_config: bool,
+        api_config_overrides: &[BString],
+        cli_config_overrides: &[BString],
+        use_repository_local_environment: bool,
+    ) -> Result<Resolved> {
+        let StageOne {
             git_dir_config,
             mut buf,
             #[cfg(feature = "notify")]
@@ -31,28 +58,11 @@ impl Cache {
             object_hash,
             reflog: _,
             precompose_unicode: _,
-            protect_windows: _,
-        }: StageOne,
-        git_dir: &std::path::Path,
-        branch_name: Option<&gix_ref::FullNameRef>,
-        filter_config_section: fn(&gix_config::file::Metadata) -> bool,
-        git_install_dir: Option<&std::path::Path>,
-        home: Option<&std::path::Path>,
-        git_installation_config_path: Option<&std::path::Path>,
-        system_config_path: Option<&std::path::Path>,
-        environment: open::permissions::Environment,
-        attributes: open::permissions::Attributes,
-        config_permissions: open::permissions::Config,
-        lenient_config: bool,
-        api_config_overrides: &[BString],
-        cli_config_overrides: &[BString],
-        use_repository_local_environment: bool,
-    ) -> Result<Self> {
+        } = self;
         let config = load(
             Some(git_dir_config),
             &mut buf,
-            Some(git_dir),
-            branch_name,
+            conditional,
             git_install_dir,
             home,
             git_installation_config_path,
@@ -76,7 +86,31 @@ impl Cache {
             source_paths.sort();
             source_paths.dedup();
         }
+        Ok(Resolved {
+            file: config,
+            #[cfg(feature = "notify")]
+            source_paths,
+            is_bare,
+            object_hash,
+        })
+    }
+}
 
+/// Initialization
+impl Cache {
+    pub fn from_resolved(
+        Resolved {
+            file: config,
+            #[cfg(feature = "notify")]
+            source_paths,
+            is_bare,
+            object_hash,
+        }: Resolved,
+        filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+        environment: open::permissions::Environment,
+        attributes: open::permissions::Attributes,
+        lenient_config: bool,
+    ) -> Result<Self> {
         let hex_len = util::parse_core_abbrev(&config, object_hash).with_leniency(lenient_config)?;
 
         use util::config_bool;
@@ -92,9 +126,13 @@ impl Cache {
         )?;
         #[cfg(feature = "revision")]
         let object_kind_hint = util::disambiguate_hint(&config, lenient_config)?;
-        let (static_pack_cache_limit_bytes, pack_cache_bytes, object_cache_bytes, alloc_limit_bytes) =
+        let (static_pack_cache_limit_bytes, pack_cache_bytes, object_cache_bytes) =
             util::parse_object_caches(&config, lenient_config, filter_config_section)?;
+        let object_refresh_mode = util::parse_object_refresh_mode(&config, lenient_config, filter_config_section)?;
         let loose_compression = super::access::loose_compression(&config, lenient_config, filter_config_section)?;
+        let shared_repository_permissions =
+            config::file_mut::shared_repository_permissions(&config, filter_config_section)
+                .with_lenient_default(lenient_config)?;
         // NOTE: When adding a new initial cache, consider adjusting `reread_values_and_clear_caches()` as well.
         Ok(Cache {
             resolved: config.into(),
@@ -104,12 +142,14 @@ impl Cache {
             object_hash,
             #[cfg(feature = "revision")]
             object_kind_hint,
+            alloc_limit_bytes: None,
             static_pack_cache_limit_bytes,
             pack_cache_bytes,
             object_cache_bytes,
-            alloc_limit_bytes,
+            object_refresh_mode,
             loose_compression,
             reflog,
+            shared_repository_permissions,
             refs_namespace,
             is_bare,
             ignore_case,
@@ -166,26 +206,35 @@ impl Cache {
         )?;
 
         #[cfg(feature = "revision")]
-        {
-            let object_kind_hint = util::disambiguate_hint(config, self.lenient_config)?;
-            self.object_kind_hint = object_kind_hint;
-        }
+        let object_kind_hint = util::disambiguate_hint(config, self.lenient_config)?;
         let reflog = util::query_refupdates(config, self.lenient_config)?;
+        let shared_repository_permissions =
+            config::file_mut::shared_repository_permissions(config, self.filter_config_section)
+                .with_lenient_default(self.lenient_config)?;
         let refs_namespace = util::query_refs_namespace(config, self.lenient_config, self.filter_config_section)?;
+        let object_caches = util::parse_object_caches(config, self.lenient_config, self.filter_config_section)?;
+        let object_refresh_mode =
+            util::parse_object_refresh_mode(config, self.lenient_config, self.filter_config_section)?;
+        let loose_compression =
+            super::access::loose_compression(config, self.lenient_config, self.filter_config_section)?;
 
-        let (static_pack_cache_limit_bytes, pack_cache_bytes, object_cache_bytes, alloc_limit_bytes) =
-            util::parse_object_caches(config, self.lenient_config, self.filter_config_section)?;
-        let alloc_limit_bytes = util::allocation_limit(
-            config,
-            alloc_limit_bytes,
-            trust,
-            self.lenient_config,
-            self.filter_config_section,
-        )?;
+        let alloc_limit_bytes = util::allocation_limit(config, trust, self.lenient_config, self.filter_config_section)?;
         self.hex_len = hex_len;
         self.ignore_case = ignore_case;
+        #[cfg(feature = "revision")]
+        {
+            self.object_kind_hint = object_kind_hint;
+        }
         self.reflog = reflog;
+        self.shared_repository_permissions = shared_repository_permissions;
         self.refs_namespace = refs_namespace;
+        (
+            self.static_pack_cache_limit_bytes,
+            self.pack_cache_bytes,
+            self.object_cache_bytes,
+        ) = object_caches;
+        self.alloc_limit_bytes = alloc_limit_bytes;
+        self.object_refresh_mode = object_refresh_mode;
 
         self.user_agent = Default::default();
         self.personas = Default::default();
@@ -195,12 +244,6 @@ impl Cache {
             self.diff_renames = Default::default();
             self.diff_algorithm = Default::default();
         }
-        self.static_pack_cache_limit_bytes = static_pack_cache_limit_bytes;
-        self.pack_cache_bytes = pack_cache_bytes;
-        self.object_cache_bytes = object_cache_bytes;
-        self.alloc_limit_bytes = alloc_limit_bytes;
-        let loose_compression =
-            super::access::loose_compression(config, self.lenient_config, self.filter_config_section)?;
         self.loose_compression = loose_compression;
         #[cfg(any(feature = "blocking-network-client", feature = "async-network-client"))]
         {
@@ -276,8 +319,7 @@ pub(crate) fn source_path(
 pub(crate) fn load(
     git_dir_config: Option<gix_config::File>,
     buf: &mut Vec<u8>,
-    git_dir: Option<&std::path::Path>,
-    branch_name: Option<&gix_ref::FullNameRef>,
+    conditional: gix_config::file::includes::conditional::Context<'_>,
     git_install_dir: Option<&std::path::Path>,
     home: Option<&std::path::Path>,
     git_installation_config_path: Option<&std::path::Path>,
@@ -306,10 +348,11 @@ pub(crate) fn load(
 ) -> Result<gix_config::File> {
     let options = gix_config::file::init::Options {
         includes: if use_includes {
-            gix_config::file::includes::Options::follow(
-                interpolate_context(git_install_dir, home),
-                gix_config::file::includes::conditional::Context { git_dir, branch_name },
-            )
+            gix_config::file::includes::Options {
+                // A repository-free load can match a destination path before `init` creates it.
+                allow_missing_git_dir_parents: git_dir_config.is_none(),
+                ..gix_config::file::includes::Options::follow(interpolate_context(git_install_dir, home), conditional)
+            }
         } else {
             gix_config::file::includes::Options::no_follow()
         },
@@ -409,16 +452,21 @@ impl crate::Repository {
             previous_static_pack_cache_limit_bytes,
             previous_pack_cache_bytes,
             previous_object_cache_bytes,
+            previous_object_refresh_mode,
             previous_loose_compression,
         ) = (
             self.config.static_pack_cache_limit_bytes,
             self.config.pack_cache_bytes,
             self.config.object_cache_bytes,
+            self.config.object_refresh_mode,
             self.config.loose_compression,
         );
         self.config
             .reread_values_and_clear_caches_replacing_config(config, self.git_dir_trust())?;
         self.apply_changed_values();
+        if previous_object_refresh_mode != self.config.object_refresh_mode {
+            self.objects.refresh = self.config.object_refresh_mode;
+        }
         if previous_static_pack_cache_limit_bytes != self.config.static_pack_cache_limit_bytes
             || previous_pack_cache_bytes != self.config.pack_cache_bytes
             || previous_object_cache_bytes != self.config.object_cache_bytes
@@ -435,6 +483,8 @@ impl crate::Repository {
 
     fn apply_changed_values(&mut self) {
         self.refs.write_reflog = util::reflog_or_default(self.config.reflog, self.workdir().is_some());
+        self.refs.shared_repository_permissions = self.config.shared_repository_permissions;
+        self.objects.shared_repository_permissions = self.config.shared_repository_permissions;
         self.refs.namespace.clone_from(&self.config.refs_namespace);
     }
 }

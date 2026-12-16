@@ -1,6 +1,7 @@
 use crate::TestResult;
 use std::fs;
 
+use bstr::ByteSlice;
 use gix_config::{
     File,
     file::{includes, init},
@@ -91,6 +92,81 @@ fn multiple() -> TestResult {
     assert_eq!(config.boolean_by("diff", None, "renames")?, Some(true));
     assert_eq!(config.boolean_by("core", None, "a")?, Some(false));
 
+    Ok(())
+}
+
+#[test]
+fn multiple_paths_in_one_section() -> TestResult {
+    let root = crate::scripted_fixture_read_only("multi-path-includes.sh")?.join("config");
+    let config = File::from_paths_metadata(into_meta([root]), follow_options())?.expect("non-empty");
+    assert_eq!(
+        config.raw_values("core.value")?,
+        ["one", "two", "last"],
+        "a sibling follows the entire nested include"
+    );
+    assert!(
+        config.to_string().ends_with(
+            r#"value=two
+# note
+# last
+[core]
+value=last
+[remote "origin"]
+url=here
+"#
+        ),
+        "comments and included sections precede the next section of the root file"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResult {
+    let included = crate::scripted_fixture_read_only("make_include_case.sh")?.join("included");
+    let rooted: std::path::PathBuf = included.components().skip(1).collect();
+    let input = format!(
+        "
+[include]
+  path = \"{}\"
+",
+        escape_backslashes(&rooted)
+    );
+    let mut config = File::try_from(input.as_bytes().as_bstr())?;
+    config.resolve_includes(follow_options())?;
+    assert_eq!(
+        config.raw_value("test.marker")?,
+        "found",
+        "a rooted include opens on the current drive without requiring a source config path"
+    );
+    Ok(())
+}
+
+#[test]
+fn eof_continuations_end_before_the_next_include() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-eof-continuations.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("config")]), follow_options())?.expect("non-empty");
+    let mut serialized = Vec::new();
+    config.write_to(&mut serialized)?;
+    let reloaded = File::try_from(serialized.as_bstr())?;
+
+    for entry in fs::read_to_string(dir.join("expected"))?.lines() {
+        let (key, value) = entry.split_once(' ').expect("Git lists each key before its value");
+        assert_eq!(
+            reloaded.raw_value(key)?,
+            value,
+            "the reloaded value for {key} matches Git's separate parsing of includes"
+        );
+    }
+
+    let lf_section = config.section("lf", None)?.id();
+    serialized.clear();
+    config.write_to_filter(&mut serialized, |section| section.id() == lf_section)?;
+    assert_eq!(
+        serialized,
+        fs::read(dir.join("lf"))?,
+        "a continuation at the end of the output needs no extra terminator"
+    );
     Ok(())
 }
 

@@ -123,6 +123,7 @@ impl Stack {
     /// `objects` maybe used to lookup objects from an [id mapping][crate::stack::State::id_mappings_from_index()], with mappnigs
     ///
     /// Provide access to cached information for that `relative` path via the returned platform.
+    /// If loading a directory's patterns fails, none of that directory's patterns are added to the cache.
     pub fn at_path(
         &mut self,
         relative: impl ToNormalPathComponents,
@@ -148,7 +149,7 @@ impl Stack {
             id_mappings: &self.id_mappings,
             objects,
             case: self.case,
-            reject_temrinal_symlinks: self.reject_terminal_symlinks,
+            reject_terminal_symlinks: self.reject_terminal_symlinks,
             statistics: &mut self.statistics,
         };
         let result = self.stack.make_relative_path_current(relative, &mut delegate);
@@ -211,12 +212,6 @@ impl Stack {
     /// Return our state for applying changes.
     pub fn state_mut(&mut self) -> &mut State {
         &mut self.state
-    }
-
-    /// Change the `case` of the next match to the given one.
-    pub fn set_case(&mut self, case: gix_glob::pattern::Case) -> &mut Self {
-        self.case = case;
-        self
     }
 }
 

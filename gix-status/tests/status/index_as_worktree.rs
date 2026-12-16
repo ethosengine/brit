@@ -1,11 +1,13 @@
 use gix_error::Result;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
 };
 
 use bstr::BStr;
-use filetime::{FileTime, set_file_mtime};
 use gix_filter::eol::AutoCrlf;
 use gix_index as index;
 use gix_index::{Entry, entry};
@@ -201,7 +203,6 @@ fn fixture_filtered_detailed(
                 ..Default::default()
             },
         ),
-        should_interrupt: &AtomicBool::default(),
     };
     let options = Options {
         fs: fs_capabilities.map_or_else(|| gix_fs::Capabilities::probe(&git_dir), |new| new(&git_dir)),
@@ -219,6 +220,7 @@ fn fixture_filtered_detailed(
             odb,
             &mut gix_utils::progress::Discard,
             ctx,
+            || false,
             options,
         )
     } else {
@@ -232,6 +234,7 @@ fn fixture_filtered_detailed(
             &odb,
             &mut gix_utils::progress::Discard,
             ctx,
+            || false,
             options,
         )
     }
@@ -298,6 +301,155 @@ fn status_removed() -> EntryStatus {
     Change::Removed.into()
 }
 
+#[cfg(unix)]
+pub(super) const INACCESSIBLE_FIXTURE: &str = "status_inaccessible.sh";
+
+#[cfg(unix)]
+pub(super) fn mode_zero_blocks_reads(worktree: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::File::open(worktree.join("a-content")) {
+        Ok(_) => Ok(false), // Privileged users can read mode-000 files.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn entry_failure<'a>(
+    err: &'a gix_error::Error,
+    worktree: &std::path::Path,
+) -> (&'a std::path::Path, &'static str) {
+    assert!(err.is_permission_denied(), "the OS cause is retained: {err:#}");
+    let entry = err
+        .error()
+        .downcast_ref::<gix_status::EntryError>()
+        .expect("the top-level error identifies a recoverable worktree entry failure");
+    (
+        entry
+            .path
+            .strip_prefix(worktree)
+            .expect("the native path starts at the worktree root"),
+        entry.operation,
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn assert_entry_failures(errors: &[gix_error::Error], worktree: &std::path::Path) {
+    use std::path::Path;
+
+    assert_eq!(
+        errors
+            .iter()
+            .map(|err| entry_failure(err, worktree))
+            .collect::<Vec<_>>(),
+        [
+            (Path::new("a-content"), "open worktree file"),
+            (Path::new("c-metadata/file"), "read worktree metadata"),
+            (Path::new("d-parent/nested/file"), "access worktree path"),
+        ],
+        "each failure identifies the affected index path and the operation that failed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_errors_are_recoverable_only_if_the_visitor_continues() -> gix_error::TestResult {
+    use std::path::Path;
+
+    use index_as_worktree::VisitEntry;
+
+    #[derive(Default)]
+    struct Collect<'index> {
+        failures: Vec<gix_error::Error>,
+        entries: Vec<(&'index BStr, EntryStatus)>,
+    }
+
+    impl<'index> VisitEntry<'index> for Collect<'index> {
+        type ContentChange = ();
+        type SubmoduleStatus = ();
+
+        fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
+            self.failures.push(error);
+            Ok(())
+        }
+
+        fn visit_entry(
+            &mut self,
+            _: &'index [Entry],
+            _: &'index Entry,
+            _: usize,
+            path: &'index BStr,
+            status: EntryStatus,
+        ) {
+            self.entries.push((path, status));
+        }
+    }
+
+    fn scan<'index>(
+        index: &'index gix_index::State,
+        worktree: &Path,
+        visitor: &mut impl VisitEntry<'index, ContentChange = (), SubmoduleStatus = ()>,
+    ) -> Result<Outcome> {
+        index_as_worktree(
+            index,
+            worktree,
+            visitor,
+            FastEq,
+            SubmoduleStatusMock { dirty: false },
+            gix_object::find::Never,
+            &mut gix_utils::progress::Discard,
+            Context {
+                pathspec: default_pathspec(),
+                stack: attributes_stack(worktree, index),
+                filter: gix_filter::Pipeline::new(Default::default(), index.object_hash(), Default::default()),
+            },
+            || false,
+            Options {
+                stat: TEST_OPTIONS,
+                // With four entries, one worker puts the first failure and readable change in the same chunk.
+                thread_limit: Some(1),
+                ..Default::default()
+            },
+        )
+    }
+
+    let worktree = crate::scripted_fixture_read_only(INACCESSIBLE_FIXTURE)?;
+    if !mode_zero_blocks_reads(&worktree)? {
+        return Ok(());
+    }
+    let index = gix_index::File::at(
+        worktree.join(".git/index"),
+        gix_testtools::object_hash(),
+        false,
+        Default::default(),
+    )?;
+    let mut strict = Recorder::default();
+    let err = scan(&index, &worktree, &mut strict).expect_err("the default visitor propagates the first failure");
+    assert_eq!(
+        entry_failure(&err, &worktree),
+        (Path::new("a-content"), "open worktree file"),
+        "the default visitor returns the original first entry failure"
+    );
+    assert!(
+        strict.records.is_empty(),
+        "the default visitor does not receive later records"
+    );
+
+    let mut visitor = Collect::default();
+    let outcome = scan(&index, &worktree, &mut visitor)?;
+    assert_eq!(
+        outcome.entries_processed,
+        index.entries().len(),
+        "accepting errors allows the scan to finish"
+    );
+    assert!(
+        matches!(visitor.entries.as_slice(), [(path, EntryStatus::Change(Change::Modification { .. }))] if *path == "b-changed"),
+        "the readable sibling is modified; failed entries yield neither changes nor stat updates: {:?}",
+        visitor.entries
+    );
+    assert_entry_failures(&visitor.failures, &worktree);
+    Ok(())
+}
+
 #[test]
 fn hash_errors_preserve_io_kinds() {
     let mut diagnostics = Vec::new();
@@ -312,7 +464,7 @@ fn hash_errors_preserve_io_kinds() {
             &mut &b"x"[..],
             stream_len,
             &mut gix_utils::progress::Discard,
-            &AtomicBool::new(interrupted),
+            || interrupted,
         )
         .expect_err("a short stream or requested interruption prevents hashing");
         diagnostics.push(gix_testtools::redact_debug_snapshot(&err, &[]));
@@ -1136,7 +1288,6 @@ fn clean_filter_receives_worktree_relative_path_from_worktree_root() -> gix_test
                 ..Default::default()
             },
         ),
-        should_interrupt: &AtomicBool::default(),
     };
     ctx.filter.driver_state_mut().context.worktree_dir = Some(worktree.clone());
     let cleaned = RecordCleaned::default();
@@ -1149,6 +1300,7 @@ fn clean_filter_receives_worktree_relative_path_from_worktree_root() -> gix_test
         odb_at(&git_dir, object_hash),
         &mut gix_utils::progress::Discard,
         ctx,
+        || false,
         Options {
             fs: gix_fs::Capabilities::probe(&git_dir),
             stat: TEST_OPTIONS,
@@ -1426,6 +1578,7 @@ fn modified_with_symlinks_disabled() -> gix_testtools::TestResult {
 #[test]
 fn racy_git() -> gix_testtools::TestResult {
     let timestamp = 940040400;
+    let mtime = UNIX_EPOCH + Duration::from_secs(u64::from(timestamp));
     // we need a writable fixture because we have to mess with `mtimes` manually, because touch -d
     // respects the locale so the test wouldn't work depending on the timezone you
     // run your test in.
@@ -1460,10 +1613,10 @@ fn racy_git() -> gix_testtools::TestResult {
     // This case doesn't happen in the realworld (except for file corruption) but
     // makes sure we are actually hitting the right codepath.
     index.entries_mut()[0].stat.mtime.secs = timestamp;
-    set_file_mtime(
-        worktree.join("content"),
-        FileTime::from_unix_time(i64::from(timestamp), 0),
-    )?;
+    std::fs::File::options()
+        .write(true)
+        .open(worktree.join("content"))?
+        .set_modified(mtime)?;
     let mut recorder = Recorder::default();
 
     let count = Arc::new(AtomicUsize::new(0));
@@ -1472,7 +1625,6 @@ fn racy_git() -> gix_testtools::TestResult {
         pathspec: default_pathspec(),
         stack: attributes_stack(worktree, &index),
         filter: gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
-        should_interrupt: &AtomicBool::default(),
     };
     let out = index_as_worktree(
         &index,
@@ -1483,6 +1635,7 @@ fn racy_git() -> gix_testtools::TestResult {
         gix_object::find::Never,
         &mut gix_utils::progress::Discard,
         ctx.clone(),
+        || false,
         Options {
             fs,
             stat: TEST_OPTIONS,
@@ -1508,7 +1661,7 @@ fn racy_git() -> gix_testtools::TestResult {
     // Now we also backdate the index timestamp to match the artificially created
     // mtime above this is now a realistic realworld race-condition which should trigger racy git
     // and cause proper output.
-    index.set_timestamp(FileTime::from_unix_time(i64::from(timestamp), 0));
+    index.set_timestamp(mtime.into());
     let mut recorder = Recorder::default();
     let out = index_as_worktree(
         &index,
@@ -1519,6 +1672,7 @@ fn racy_git() -> gix_testtools::TestResult {
         gix_object::find::Never,
         &mut gix_utils::progress::Discard,
         ctx,
+        || false,
         Options {
             fs,
             stat: TEST_OPTIONS,
@@ -1623,8 +1777,8 @@ where
             pathspec: default_pathspec(),
             stack: attributes_stack(worktree, &index),
             filter: gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
-            should_interrupt: &AtomicBool::default(),
         },
+        || false,
         Options {
             fs: gix_fs::Capabilities::probe(&git_dir),
             stat: TEST_OPTIONS,
@@ -1706,6 +1860,106 @@ mod windows {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn status_follows_windows_junction_ancestors() -> gix_error::TestResult {
+        let worktree = gix_testtools::scripted_fixture_read_only("status_junction_ancestors.sh")?.join("worktree");
+        let git_dir = worktree.join(".git");
+        let baseline = std::fs::read_to_string(git_dir.join("status.baseline"))?;
+        assert_eq!(
+            baseline, " M tracked/modified\n",
+            "Git sees the modified file through the junction"
+        );
+        let index = gix_index::File::at(
+            git_dir.join("index"),
+            gix_testtools::object_hash(),
+            false,
+            Default::default(),
+        )?;
+
+        for fscache in [false, true] {
+            let (records, _) = fscache_status(
+                &index,
+                &worktree,
+                SubmoduleStatusMock { dirty: false },
+                Options {
+                    fscache,
+                    stat: TEST_OPTIONS,
+                    ..Options::default()
+                },
+            )?;
+            let changes: String = records
+                .into_iter()
+                .filter_map(|(path, _, status)| {
+                    let code = match status {
+                        EntryStatus::Change(Change::Modification {
+                            executable_bit_changed: false,
+                            content_change: Some(()),
+                            ..
+                        }) => " M",
+                        EntryStatus::Change(Change::Removed) => " D",
+                        EntryStatus::NeedsUpdate(_) => return None,
+                        status => panic!("unexpected status for {path}: {status:?}"),
+                    };
+                    Some(format!("{code} {path}\n"))
+                })
+                .collect();
+            assert_eq!(
+                changes, baseline,
+                "tracked files below a junction agree with Git (fscache={fscache})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_treats_windows_junction_leaves_as_directories() -> gix_error::TestResult {
+        let worktree = gix_testtools::scripted_fixture_read_only("status_junction_leaves.sh")?.join("worktree");
+        let git_dir = worktree.join(".git");
+        let baseline = std::fs::read_to_string(git_dir.join("status.baseline"))?;
+        let expected: Vec<_> = baseline.lines().collect();
+        assert_eq!(
+            expected,
+            [" D file", " M module"],
+            "Git reports the replaced file as deleted and the embedded repository as modified"
+        );
+        let index = gix_index::File::at(
+            git_dir.join("index"),
+            gix_testtools::object_hash(),
+            false,
+            Default::default(),
+        )?;
+
+        for fscache in [false, true] {
+            let (records, _) = fscache_status(
+                &index,
+                &worktree,
+                SubmoduleStatusMock { dirty: true },
+                Options {
+                    fscache,
+                    stat: TEST_OPTIONS,
+                    ..Default::default()
+                },
+            )?;
+            let changes: Vec<_> = records
+                .into_iter()
+                .map(|(path, _, status)| {
+                    let code = match status {
+                        EntryStatus::Change(Change::Removed) => " D",
+                        EntryStatus::Change(Change::SubmoduleModification(())) => " M",
+                        EntryStatus::Change(Change::Type { .. }) => " T",
+                        status => panic!("unexpected status for {path}: {status:?}"),
+                    };
+                    format!("{code} {path}")
+                })
+                .collect();
+            assert_eq!(
+                changes, expected,
+                "tracked junction leaves agree with Git (fscache={fscache})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fscache_preserves_live_status_on_misses() -> gix_error::TestResult {
         let worktree = gix_testtools::scripted_fixture_read_only("fscache.sh")?;
         let mut index = gix_index::State::new(gix_testtools::object_hash());
@@ -1730,6 +1984,7 @@ mod windows {
             results.push(fscache_status(
                 &index,
                 &worktree,
+                SubmoduleStatusMock { dirty: false },
                 Options {
                     fscache,
                     ..Default::default()
@@ -1754,13 +2009,13 @@ mod windows {
     fn fscache_status<'a>(
         index: &'a gix_index::State,
         worktree: &std::path::Path,
+        submodule: SubmoduleStatusMock,
         options: Options,
     ) -> Result<(Vec<Expectation<'a>>, Outcome)> {
         let ctx = Context {
             pathspec: default_pathspec(),
             stack: attributes_stack(worktree, index),
             filter: gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
-            should_interrupt: &AtomicBool::default(),
         };
         let mut recorder = Recorder::default();
         let outcome = index_as_worktree(
@@ -1768,10 +2023,11 @@ mod windows {
             worktree,
             &mut recorder,
             FastEq,
-            SubmoduleStatusMock { dirty: false },
+            submodule,
             gix_object::find::Never,
             &mut gix_utils::progress::Discard,
             ctx,
+            || false,
             Options {
                 thread_limit: Some(1),
                 ..options
@@ -1811,9 +2067,7 @@ mod windows {
             Mode::FILE,
             BStr::new("file"),
         );
-        index.set_timestamp(FileTime::from_system_time(
-            std::time::SystemTime::now() + std::time::Duration::from_mins(1),
-        ));
+        index.set_timestamp((std::time::SystemTime::now() + Duration::from_mins(1)).into());
         for executable_bit in [false, true] {
             let options = Options {
                 fs: gix_fs::Capabilities {
@@ -1829,6 +2083,7 @@ mod windows {
             let (live, live_outcome) = fscache_status(
                 &index,
                 &worktree,
+                SubmoduleStatusMock { dirty: false },
                 Options {
                     fscache: false,
                     ..options.clone()
@@ -1837,6 +2092,7 @@ mod windows {
             let (cached, cached_outcome) = fscache_status(
                 &index,
                 &worktree,
+                SubmoduleStatusMock { dirty: false },
                 Options {
                     fscache: true,
                     ..options
@@ -1879,7 +2135,10 @@ mod windows {
     fn fscache_preserves_timestamp_errors_and_early_returns() -> gix_error::TestResult {
         let (worktree, ()) = gix_testtools::scripted_fixture_read_only_with_post("fscache.sh", 3, |fixture| {
             if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
-                set_file_mtime(path.join("file"), FileTime::from_unix_time(-1, 0))?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(path.join("file"))?
+                    .set_modified(UNIX_EPOCH - Duration::from_secs(1))?;
             }
             Ok(())
         })?;
@@ -1896,6 +2155,7 @@ mod windows {
                 let result = fscache_status(
                     &index,
                     &worktree,
+                    SubmoduleStatusMock { dirty: false },
                     Options {
                         fscache,
                         ..Default::default()

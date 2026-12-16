@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-odb"
-version = "0.87.4"
+version = "0.88.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 license = "MIT OR Apache-2.0"
@@ -15,6 +15,11 @@ autotests = false
 [lib]
 doctest = true
 
+[[bench]]
+name = "dynamic"
+harness = false
+required-features = ["sha1", "gix-parallel/parallel"]
+
 [features]
 ## Enable support for the SHA-1 hash by enabling the respective feature in the `gix-hash` crate.
 sha1 = ["gix-hash/sha1", "gix-pack/sha1"]
@@ -22,6 +27,8 @@ sha1 = ["gix-hash/sha1", "gix-pack/sha1"]
 sha256 = ["gix-hash/sha256", "gix-pack/sha256"]
 ## Data structures implement `serde::Serialize` and `serde::Deserialize`.
 serde = ["dep:serde", "gix-hash/serde", "gix-object/serde", "gix-pack/serde"]
+## Expose deterministic synchronization hooks for tests of concurrent object-database behavior.
+test-support = []
 
 [dependencies]
 crc32fast = "1.5.0"
@@ -30,12 +37,12 @@ gix-utils = { version = "^0.5.5", path = "../gix-utils", registry = "elohim", fe
 gix-parallel = { version = "^0.50.2", path = "../gix-parallel", registry = "elohim" }
 gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim" }
 gix-zlib = { version = "^0.4.0", path = "../gix-zlib", registry = "elohim" }
-gix-hashtable = { version = "^0.18.4", path = "../gix-hashtable", registry = "elohim" }
-gix-hash = { version = "^0.28.4", path = "../gix-hash", registry = "elohim" }
+gix-hashtable = { version = "^0.19.0", path = "../gix-hashtable", registry = "elohim" }
+gix-hash = { version = "^0.29.0", path = "../gix-hash", registry = "elohim" }
 gix-path = { version = "^0.14.2", path = "../gix-path", registry = "elohim" }
 gix-quote = { version = "^0.10.4", path = "../gix-quote", registry = "elohim" }
-gix-object = { version = "^0.66.4", path = "../gix-object", registry = "elohim", features = ["stream"] }
-gix-pack = { version = "^0.77.2", path = "../gix-pack", registry = "elohim", default-features = false }
+gix-object = { version = "^0.67.0", path = "../gix-object", registry = "elohim", features = ["stream"] }
+gix-pack = { version = "^0.78.0", path = "../gix-pack", registry = "elohim", default-features = false }
 gix-fs = { version = "^1.0.1", path = "../gix-fs", registry = "elohim", features = ["walkdir", "unstable"] }
 serde = { version = "1.0.114", optional = true, default-features = false, features = [
     "derive",
@@ -50,16 +57,16 @@ document-features = { version = "0.2.0", optional = true }
 
 [dev-dependencies]
 insta = "1.46.3"
-gix-odb = { path = ".", features = ["sha1", "sha256"] }
+gix-odb = { path = ".", features = ["sha1", "sha256", "test-support"] }
 gix-hash = { path = "../gix-hash" }
 gix-testtools = { path = "../tests/tools", default-features = false, features = ["sha1", "sha256"] }
 gix-date = { path = "../gix-date" }
-gix-pack = { path = "../gix-pack", features = ["sha1"] }
+gix-pack = { path = "../gix-pack", features = ["sha1", "pack-cache-lru-static"] }
 gix-actor = { path = "../gix-actor" }
 pretty_assertions = "1.0.0"
-filetime = "0.2.29"
 maplit = "1.0.2"
 crossbeam-channel = "0.5.15"
+criterion = "0.8.2"
 
 [[test]]
 name = "odb"
@@ -68,6 +75,11 @@ path = "tests/odb/main.rs"
 [[test]]
 name = "threaded"
 path = "tests/threaded.rs"
+required-features = ["gix-parallel/parallel"]
+
+[[test]]
+name = "threaded_dynamic_scenarios"
+path = "tests/threaded_dynamic_scenarios.rs"
 required-features = ["gix-parallel/parallel"]
 
 [package.metadata.docs.rs]

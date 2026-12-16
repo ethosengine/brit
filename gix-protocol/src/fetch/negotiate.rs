@@ -162,7 +162,9 @@ where
         {
             remote_ref_target_known[mapping_idx] = true;
             cutoff_date = cutoff_date.unwrap_or_default().max(commit.commit_time).into();
-        } else if want_id.is_some_and(|maybe_annotated_tag| objects.exists(maybe_annotated_tag)) {
+        } else if let Some(maybe_annotated_tag) = want_id
+            && objects.exists(maybe_annotated_tag)?
+        {
             remote_ref_target_known[mapping_idx] = true;
         }
     }
@@ -392,7 +394,7 @@ pub mod one_round {
     #[derive(Clone, Debug)]
     pub struct State {
         /// The amount of haves to send the next round.
-        /// It's initialized with the standard window size for negotations.
+        /// It's initialized with the standard window size for negotiations.
         pub haves_to_send: usize,
         /// Is turned `true` if the remote as confirmed any common commit so far.
         pub(super) seen_ack: bool,

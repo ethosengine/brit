@@ -4,7 +4,7 @@ lints.workspace = true
 name = "gitoxide-core"
 description = "The library implementing all capabilities of the gitoxide CLI"
 repository = "https://github.com/GitoxideLabs/gitoxide"
-version = "0.64.16"
+version = "0.65.0"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 license = "MIT OR Apache-2.0"
 edition = "2024"
@@ -62,12 +62,12 @@ gix-sequencer = { version = "^0.0.1", path = "../gix-sequencer", registry = "elo
 anyhow = "1.0.102"
 gix-config-value = { version = "^0.21.4", path = "../gix-config-value", registry = "elohim" }
 # deselect everything else (like "performance") as this should be controllable by the parent application.
-gix = { version = "^0.90.6", path = "../gix", registry = "elohim", default-features = false, features = ["anyhow", "merge", "blob-diff", "blame", "revision", "mailmap", "excludes", "attributes", "worktree-mutation", "credentials", "interrupt", "status", "dirwalk", "command", "notify", "fsmonitor-daemon"] }
-gix-pack = { version = "^0.77.3", path = "../gix-pack", registry = "elohim", default-features = false, features = ["pack-cache-lru-dynamic", "pack-cache-lru-static", "generate", "streaming-input"] }
-gix-transport = { version = "^0.62.2", path = "../gix-transport", registry = "elohim", default-features = false }
-gix-archive = { version = "^0.39.2", path = "../gix-archive", registry = "elohim", optional = true, features = ["tar", "tar_gz"] }
-gix-status = { version = "^0.37.3", path = "../gix-status", registry = "elohim" }
-gix-fsck = { version = "^0.27.4", path = "../gix-fsck", registry = "elohim" }
+gix = { version = "^0.91.0", path = "../gix", registry = "elohim", default-features = false, features = ["unstable", "fsck", "anyhow", "merge", "blob-diff", "blame", "revision", "mailmap", "excludes", "attributes", "worktree-mutation", "credentials", "interrupt", "status", "dirwalk", "command", "notify", "fsmonitor-daemon"] }
+gix-pack = { version = "^0.78.0", path = "../gix-pack", registry = "elohim", default-features = false, features = ["pack-cache-lru-dynamic", "pack-cache-lru-static", "generate", "streaming-input"] }
+gix-transport = { version = "^0.63.0", path = "../gix-transport", registry = "elohim", default-features = false }
+gix-archive = { version = "^0.40.0", path = "../gix-archive", registry = "elohim", optional = true, features = ["tar", "tar_gz"] }
+gix-status = { version = "^0.38.0", path = "../gix-status", registry = "elohim" }
+gix-fsck = { version = "^0.28.0", path = "../gix-fsck", registry = "elohim" }
 serde = { version = "1.0.114", default-features = false, features = ["derive"] }
 bytesize = "2.3.1"
 tempfile = "3.26.0"
@@ -83,8 +83,8 @@ futures-io = { version = "0.3.32", optional = true }
 blocking = { version = "1.6.2", optional = true }
 
 # for 'organize' functionality
-dua-core = { version = "6.1.0", optional = true }
-gix-url = { version = "^0.40.4", path = "../gix-url", registry = "elohim", optional = true }
+dua-core = { version = "7.1.0", optional = true }
+gix-url = { version = "^0.41.0", registry = "elohim", path = "../gix-url", optional = true }
 
 # for 'hours'
 crossbeam-channel = { version = "0.5.15", optional = true }
@@ -92,7 +92,7 @@ smallvec = { version = "1.15.1", optional = true }
 
 # for 'query' and 'corpus'
 # Use patched bundled SQLite (RUSTSEC-2026-0459).
-rusqlite = { version = "0.43.0", optional = true, features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", optional = true, features = ["bundled", "fallible_uint"] }
 
 # for 'corpus'
 parking_lot = { version = "0.13.0", optional = true }

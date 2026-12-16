@@ -7,7 +7,10 @@ use crate::{Entry, EntryRef, walk::ForDeletionMode};
 pub enum Property {
     /// The entry was named `.git`, matched according to the case-sensitivity rules of the repository.
     DotGit,
-    /// The entry is a directory, and that directory is empty.
+    /// The entry represents a physically empty directory or an untracked directory collapsed as empty.
+    ///
+    /// In non-deletion walks, a collapsed untracked directory counts as empty when all of its
+    /// untracked entries are themselves empty directories. The tree can contain ignored files and directories.
     EmptyDirectory,
     /// The entry is a directory, it is empty and the current working directory.
     ///
@@ -38,21 +41,19 @@ pub enum Kind {
     Symlink,
     /// The entry is an ordinary directory.
     ///
-    /// Note that since we don't check for bare repositories, this could in fact be a collapsed
-    /// bare repository. To be sure, check it again with [`gix_discover::is_git()`] and act accordingly.
+    /// An ordinary walk can classify bare repositories as directories unless configured to find them.
     Directory,
-    /// The entry is a directory which *contains* a `.git` folder, or a submodule entry in the index.
+    /// The entry is a repository directory, a worktree containing `.git`, or a submodule entry in the index.
     Repository,
 }
 
 /// The kind of entry as obtained from a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum Status {
-    /// The entry was removed from the walk due to its other properties, like [Property] or [PathspecMatch]
+    /// The entry was removed from the walk due to another constraint, such as a [Property], [PathspecMatch],
+    /// or a deletion boundary.
     ///
-    /// Note that entries flagged as `DotGit` directory will always be considered `Pruned`, but if they are
-    /// also ignored, in delete mode, they will be considered `Ignored` instead. This way, it's easier to remove them
-    /// while they will not be available for any interactions in read-only mode.
+    /// A nested `DotGit` file or symlink can be marked `Ignored` when ignored during a deletion walk.
     Pruned,
     /// The entry is tracked in Git.
     Tracked,
@@ -196,7 +197,9 @@ impl Status {
                 ft.is_recursable_dir()
             }
         });
-        if !is_dir_on_disk {
+        // A tracked directory cannot be a deletion candidate. Check its children independently,
+        // since an exclusion can match just the directory name.
+        if !is_dir_on_disk || pathspec_match == Some(PathspecMatch::Excluded) && *self != Status::Tracked {
             return false;
         }
         match self {

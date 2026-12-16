@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{ErrorKind, ErrorKind::AlreadyExists},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use gix_object::{Data, bstr::ByteSlice};
@@ -171,7 +171,7 @@ fn checkout_does_not_follow_terminal_symlinks() -> TestResult {
                     objects,
                     &progress::Discard,
                     &progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                     gix_worktree_state::checkout::Options {
                         // Exercise regular files and the symlink-as-file fallback with the same collisions.
                         fs: gix_fs::Capabilities {
@@ -309,7 +309,7 @@ fn delayed_symlinks_do_not_reuse_replaced_directory_prefixes() -> gix_testtools:
                 objects,
                 &progress::Discard,
                 &progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
                 gix_worktree_state::checkout::Options {
                     fs: capabilities,
                     destination_is_initially_empty,
@@ -521,7 +521,7 @@ fn bounded_checkout_preserves_delayed_paths_and_refuses_forgotten_outputs() -> T
             odb_at(source.join(".git/objects"))?,
             opts.clone(),
             &budget,
-            &AtomicBool::new(false),
+            &std::sync::atomic::AtomicBool::new(false),
         )?;
         assert_eq!(outcome.files_updated, baseline.files_updated);
         assert_eq!(outcome.bytes_written, baseline.bytes_written);
@@ -548,7 +548,7 @@ fn bounded_checkout_preserves_delayed_paths_and_refuses_forgotten_outputs() -> T
                 odb_at(source.join(".git/objects"))?,
                 opts,
                 &budget,
-                &AtomicBool::new(false),
+                &std::sync::atomic::AtomicBool::new(false),
             )
             .expect_err("forgotten delayed content cannot become a successful checkout");
             assert!(err.is_corrupted());
@@ -922,7 +922,7 @@ fn deferred_symlink_overwrites_preserve_existing_links_until_ready() -> TestResu
             objects,
             &progress::Discard,
             &progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
             opts.clone(),
         )
         .expect_err("the second link's missing blob aborts checkout before the first can be retried");
@@ -1303,7 +1303,7 @@ fn checkout_index_in_tmp_dir_opts(
         db,
         &progress::Discard,
         &progress::Discard,
-        &AtomicBool::default(),
+        &|| false,
         opts,
     )?;
     Ok((source_tree, destination, index, outcome))

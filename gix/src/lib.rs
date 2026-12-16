@@ -22,14 +22,19 @@
 //!
 //! ### The Trust Model
 //!
-//! It is very simple - based on the ownership of the repository compared to the user of the current process [Trust](sec::Trust)
-//! is assigned. This can be [overridden](open::Options::with_trust()) as well. Further, git configuration files track their trust level
-//! per section based on and sensitive values like paths to executables or certain values will be skipped if they are from a source
-//! that isn't [fully](sec::Trust::Full) trusted.
+//! By default, `gix` determines the initial [trust level](sec::Trust) by checking whether the repository
+//! is owned by the current user. When opening a repository directly, use [`open::Options::with_trust()`]
+//! to supply a trust level you have already determined. This skips the initial ownership check but still
+//! considers `safe.directory` and the ownership of the final worktree. Pass `None` to use the default.
 //!
-//! That way, data can safely be obtained without risking to execute untrusted executables.
+//! Use [`open::Options::with_enforced_trust()`] only as an I/O optimization when you already know that
+//! the repository and its configured worktree are trustworthy. It sets the final trust level, skipping
+//! repository and worktree ownership checks as well as `safe.directory` approval.
 //!
-//! Note that it's possible to let `gix` act like `git` or `git2` by setting the [open::Options::bail_if_untrusted()] option.
+//! Configuration sections carry their own trust level. Sensitive configuration reads, such as lookups
+//! of executable paths, can filter out untrusted sources without rejecting the repository outright.
+//! To reject repositories whose final trust level is [`Reduced`](sec::Trust::Reduced), set
+//! [`open::Options::bail_if_untrusted()`] to `true`.
 //!
 //! ### The prelude and extensions
 //!
@@ -139,7 +144,11 @@ pub use gix_date as date;
 #[cfg(feature = "dirwalk")]
 pub use gix_dir as dir;
 pub use gix_error as error;
+/// Filesystem utilities re-exported from `gix-fs`.
+#[gix_macros::unstable(since = "2023-04-16")]
 pub use gix_fs as fs;
+#[cfg(feature = "fsck")]
+pub use gix_fsck as fsck;
 #[cfg(feature = "fsmonitor")]
 pub use gix_fsmonitor as fsmonitor;
 pub use gix_glob as glob;
@@ -206,18 +215,22 @@ mod types;
 #[cfg(any(feature = "excludes", feature = "attributes"))]
 pub use types::AttributeStack;
 pub use types::{
-    Blob, Commit, Head, Id, Object, ObjectDetached, Reference, Remote, Repository, Tag, ThreadSafeRepository, Tree,
-    Worktree,
+    Blob, Commit, Head, HeadOwned, Id, Object, ObjectDetached, Reference, Remote, Repository, Tag,
+    ThreadSafeRepository, Tree, Worktree,
 };
 #[cfg(feature = "attributes")]
 pub use types::{Pathspec, PathspecDetached, Submodule};
 
+#[cfg(feature = "dirwalk")]
+pub mod clean;
 ///
 pub mod clone;
 pub mod commit;
 ///
 #[cfg(feature = "dirwalk")]
 pub mod dirwalk;
+#[cfg(feature = "worktree-mutation")]
+pub mod discard;
 pub mod head;
 pub mod id;
 pub mod object;
@@ -228,8 +241,6 @@ pub mod repository;
 #[cfg(feature = "attributes")]
 pub mod submodule;
 pub mod tag;
-#[cfg(any(feature = "dirwalk", feature = "status"))]
-pub(crate) mod util;
 
 ///
 pub mod progress;
@@ -274,23 +285,20 @@ pub fn discover(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
     ThreadSafeRepository::discover(directory).map(Into::into)
 }
 
-/// Try to open a git repository in `directory` and search upwards through its parents until one is found,
-/// using `open_options` regardless of the trust level of the discovered repository.
-/// The detected trust level is retained, so repositories with reduced trust still restrict their behavior accordingly.
+/// Search upwards from `directory` for a Git repository and open it with `open_options`, regardless of its trust level.
+/// The search does not apply environment overrides to discovery.
+///
+/// [`discover::upwards::Options::trust`] determines whether a repository meets the search's trust requirements.
+/// Use [`discover::upwards::TrustPolicy::Assume`] to skip ownership checks during the search.
+/// Once a repository is found, its discovered trust is used as initial trust for opening unless overridden by
+/// [`open::Options::with_trust()`] or [`open::Options::with_enforced_trust()`]. Unless trust is enforced,
+/// opening still considers `safe.directory` and the ownership of the final worktree.
 pub fn discover_opts(
     directory: impl AsRef<std::path::Path>,
     options: discover::upwards::Options<'_>,
     open_options: open::Options,
 ) -> Result<Repository> {
-    ThreadSafeRepository::discover_opts(
-        directory,
-        options,
-        sec::trust::Mapping {
-            full: open_options.clone_with_trust(),
-            reduced: open_options,
-        },
-    )
-    .map(Into::into)
+    discover::discover_with_open_options(directory.as_ref(), options, open_options, false)
 }
 
 /// Try to discover a git repository directly from the environment.
@@ -300,11 +308,25 @@ pub fn discover_with_environment_overrides(directory: impl AsRef<std::path::Path
     ThreadSafeRepository::discover_with_environment_overrides(directory).map(Into::into)
 }
 
+/// Open the repository selected by `GIT_DIR`, or search upwards from `directory`, using `open_options` in either case.
+///
+/// This honors the environment overrides described in [`ThreadSafeRepository::discover_with_environment_overrides_opts()`].
+/// If `GIT_DIR` is set, there is no upward search and `options` do not apply. The selected repository is opened
+/// using ownership-derived trust unless `open_options` supplies trust explicitly. Otherwise, trust follows the
+/// same policy as [`discover_opts()`].
+pub fn discover_with_environment_overrides_opts(
+    directory: impl AsRef<std::path::Path>,
+    options: discover::upwards::Options<'_>,
+    open_options: open::Options,
+) -> Result<Repository> {
+    discover::discover_with_open_options(directory.as_ref(), options, open_options, true)
+}
+
 /// Try to open a git repository directly from the environment.
 ///
 /// See [`ThreadSafeRepository::open_with_environment_overrides()`].
 pub fn open_with_environment_overrides(directory: impl Into<std::path::PathBuf>) -> Result<Repository> {
-    ThreadSafeRepository::open_with_environment_overrides(directory, Default::default()).map(Into::into)
+    ThreadSafeRepository::open_with_environment_overrides(directory, |options, _| options).map(Into::into)
 }
 
 /// See [`ThreadSafeRepository::init()`], but returns a [`Repository`] instead.
@@ -336,17 +358,15 @@ pub fn init_bare(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
 ///
 /// Like `git clone --bare`, branches are stored in `refs/heads/`, with no default fetch refspec,
 /// remote-tracking `HEAD`, or branch upstream configuration. For a non-bare clone without checkout
-/// (like `git clone --no-checkout`), use [`prepare_clone()`] followed by
-/// [`fetch_only()`][clone::PrepareFetch::fetch_only()]
+/// (like `git clone --no-checkout`), use [`prepare_clone()`] followed by `PrepareFetch::fetch_only()`
 /// with the `blocking-network-client` or `async-network-client-async-std` feature enabled.
 /// This creates `path/.git` and fetches the repository without populating the working tree.
 ///
 /// See [`clone::PrepareFetch::new()`] for a function to take full control over all options.
-pub fn prepare_clone_bare<Url, E>(url: Url, path: impl AsRef<std::path::Path>) -> Result<clone::PrepareFetch>
-where
-    Url: std::convert::TryInto<gix_url::Url, Error = E>,
-    E: std::error::Error + Send + Sync + 'static,
-{
+pub fn prepare_clone_bare(
+    url: impl gix_utils::AsBStr,
+    path: impl AsRef<std::path::Path>,
+) -> Result<clone::PrepareFetch> {
     clone::PrepareFetch::new(
         url,
         path,
@@ -360,11 +380,7 @@ where
 /// (but amended with using configuration from the git installation to ensure all authentication options are honored).
 ///
 /// See [`clone::PrepareFetch::new()`] for a function to take full control over all options.
-pub fn prepare_clone<Url, E>(url: Url, path: impl AsRef<std::path::Path>) -> Result<clone::PrepareFetch>
-where
-    Url: std::convert::TryInto<gix_url::Url, Error = E>,
-    E: std::error::Error + Send + Sync + 'static,
-{
+pub fn prepare_clone(url: impl gix_utils::AsBStr, path: impl AsRef<std::path::Path>) -> Result<clone::PrepareFetch> {
     clone::PrepareFetch::new(
         url,
         path,
@@ -375,7 +391,6 @@ where
 }
 
 fn open_opts_with_git_binary_config() -> open::Options {
-    use gix_sec::trust::DefaultForLevel;
     let mut opts = open::Options::default_for_level(gix_sec::Trust::Full);
     opts.permissions.config.git_binary = true;
     opts
@@ -411,14 +426,25 @@ pub fn open_opts(directory: impl Into<std::path::PathBuf>, options: open::Option
 /// `git_dir` supplies context for `includeIf.gitdir` conditions and does not have to exist. Without it, these
 /// conditions aren't matched. Repository-local and branch-dependent configuration isn't available at this stage.
 pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Result<config::File> {
+    use gix_error::{ResultExt, message};
+
+    let current_dir = (options.current_dir.is_none()
+        && options.permissions.config.includes
+        && git_dir.is_some_and(std::path::Path::is_relative))
+    .then(|| gix_fs::current_dir(false))
+    .transpose()
+    .or_raise(|| message("Could not obtain the current directory"))?;
     let environment = options.permissions.env;
     let git_install_dir = path::install_dir().ok();
     let home = gix_path::env::home_dir().and_then(|home| environment.home.check_opt(home));
     config::cache::load(
         None,
         &mut Vec::new(),
-        git_dir,
-        None,
+        gix_config::file::includes::conditional::Context {
+            git_dir,
+            current_dir: options.current_dir.as_deref().or(current_dir.as_deref()),
+            branch_name: None,
+        },
         git_install_dir.as_deref(),
         home.as_deref(),
         options.git_installation_config_path.as_deref(),
@@ -533,6 +559,9 @@ pub mod worktree;
 
 pub mod revision;
 
+#[cfg(feature = "revision")]
+pub mod contains;
+
 #[cfg(feature = "attributes")]
 pub mod filter;
 
@@ -560,12 +589,3 @@ pub mod shallow;
 pub mod discover;
 
 pub mod env;
-
-#[cfg(feature = "attributes")]
-fn is_dir_to_mode(is_dir: bool) -> gix_index::entry::Mode {
-    if is_dir {
-        gix_index::entry::Mode::DIR
-    } else {
-        gix_index::entry::Mode::FILE
-    }
-}

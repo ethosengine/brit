@@ -35,11 +35,11 @@ mod convert;
 pub use convert::*;
 
 mod util;
-pub use util::{is_absolute, windows_drive_prefix};
+pub use util::{is_absolute, is_valid_windows_drive_path, windows_drive_prefix};
 
 ///
 pub mod realpath;
-pub use realpath::function::{realpath, realpath_opts};
+pub use realpath::function::{realpath, realpath_opts, realpath_opts_visit_symlinks, realpath_strict};
 
 /// Information about the environment in terms of locations of resources.
 pub mod env;
