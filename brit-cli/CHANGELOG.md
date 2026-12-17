@@ -9,6 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); ver
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-17
+
+- Update to Gitoxide 0.91. Repeated lookups across pack files keep recently
+  used indexes near the front of the search order.
+- Honor shared repository permissions for received packs and shallow metadata.
+- Keep object reads bounded and retry lookups when pack files change during a read.
+
 ## 0.3.24 — 2026-12-15
 
 - `show --name-only` lists paths that differ from every merge parent. Combined patches
