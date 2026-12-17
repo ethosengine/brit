@@ -72,7 +72,7 @@
           "steps": [
             "Test the planner without building Git tooling",
             "Select checks and distribute them across platforms",
-            "Apply Brit's inherited-CI contract to the planned jobs"
+            "Apply the Brit CI contract to the planned jobs"
           ]
         },
         {

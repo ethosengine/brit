@@ -81,8 +81,9 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - name: linux / beta
             rust: beta
-          - name: macOS / stable
-            os: macos-latest
+          # Match Brit's macOS runner in .epr-meta/readiness.json.
+          - name: macOS Intel / stable
+            os: macos-15-intel
           - name: windows / stable-x86_64-msvc
             os: windows-latest
             target: x86_64-pc-windows-msvc

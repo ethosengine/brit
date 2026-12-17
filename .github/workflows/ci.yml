@@ -146,7 +146,7 @@ jobs:
       # Brit: `.epr-meta/readiness.json` declares each planned job required, deferred,
       # replaced by a first-party job, or disabled. An undeclared job is refused. Required
       # jobs form `matrix` for `run`; deferred jobs form `deferred` for `run-deferred`.
-      - name: Apply Brit's inherited-CI contract to the planned jobs
+      - name: Apply the Brit CI contract to the planned jobs
         id: contract
         run: python3 scripts/ci/inherited_ci_policy.py --planned "$RUNNER_TEMP/qa-planned.txt" --github-output "$GITHUB_OUTPUT"
 
