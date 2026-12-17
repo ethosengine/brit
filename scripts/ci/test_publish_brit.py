@@ -291,6 +291,14 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(publish_brit.PublishError, "index dependency.*imara-diff"):
                 publish_brit.existing_decision(self.registry.url, "gix-diff", "0.67.1", archive, item)
 
+    def test_nexus_alias_is_rejected_before_packaging_even_for_external_dependencies(self):
+        edge = {"name": "cookie", "rename": "cookie_crate", "optional": True, "kind": None}
+        item = package("gix-reqwest", "0.1.0", Path("/fake"), [edge])
+        with self.assertRaisesRegex(publish_brit.PublishError, "Nexus loses dependency alias cookie_crate"):
+            publish_brit.validate_canonical_sources(item)
+        edge["kind"] = "dev"
+        publish_brit.validate_canonical_sources(item)
+
     def test_successful_upload_with_broken_index_has_no_verified_receipt(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -300,7 +308,7 @@ class RegistryTests(unittest.TestCase):
             )
             item = package("brit-cli", "0.1.2", root / "cli", [{
                 "name": "gix-imara-diff", "path": None, "registry": None,
-                "kind": None, "optional": True, "rename": "imara-diff",
+                "kind": None, "optional": True, "rename": None,
             }])
             metadata = {"packages": [item, package("brit-build-ref", "0.1.1", root / "build-ref")]}
             uploads = []
@@ -316,8 +324,8 @@ class RegistryTests(unittest.TestCase):
                 checksum = publish_brit.hashlib.sha256(name.encode()).hexdigest()
                 self.registry.records["/" + publish_brit.sparse_path(name)] = [{
                     "name": name, "vers": "0.1.2", "cksum": checksum,
-                    "deps": [{"name": "gix-imara-diff", "kind": "normal", "optional": True}],
-                    "features": {"blob": ["dep:imara-diff"]},
+                    "deps": [],
+                    "features": {"blob": ["dep:gix-imara-diff"]},
                 }]
                 return mock.Mock(returncode=0)
 

@@ -148,7 +148,7 @@ curl = { version = "0.4.49", optional = true, default-features = false }
 
 # for http-client-reqwest
 # Git HTTP bodies are byte streams and don't need response charset decoding.
-gix-reqwest = { version = "^0.1.0", registry = "elohim", path = "../gix-reqwest", optional = true, default-features = false, features = ["blocking", "http2", "socks"] }
+gix-reqwest = { version = "^0.1.1", registry = "elohim", path = "../gix-reqwest", optional = true, default-features = false, features = ["blocking", "http2", "socks"] }
 hyper-util = { version = "0.1.20", optional = true, default-features = false, features = ["client-proxy"] }
 
 ## If used in conjunction with `async-client`, the `connect()` method will become available along with supporting the git protocol over TCP,

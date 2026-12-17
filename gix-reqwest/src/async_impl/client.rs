@@ -49,7 +49,7 @@ use crate::{IntoUrl, Method, Proxy, Url};
 use http::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use hyper_util::client::legacy::connect::HttpConnector;
 #[cfg(feature = "__native-tls")]
-use native_tls_crate::TlsConnector;
+use native_tls::TlsConnector;
 use pin_project_lite::pin_project;
 #[cfg(feature = "http3")]
 use quinn::TransportConfig;

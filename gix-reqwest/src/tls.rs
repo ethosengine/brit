@@ -91,7 +91,7 @@ pub struct CertificateRevocationList {
 #[derive(Clone)]
 pub struct Certificate {
     #[cfg(feature = "__native-tls")]
-    native: native_tls_crate::Certificate,
+    native: native_tls::Certificate,
     #[cfg(feature = "__rustls")]
     original: Cert,
 }
@@ -115,9 +115,9 @@ pub struct Identity {
 
 enum ClientCert {
     #[cfg(feature = "__native-tls")]
-    Pkcs12(native_tls_crate::Identity),
+    Pkcs12(native_tls::Identity),
     #[cfg(feature = "__native-tls")]
-    Pkcs8(native_tls_crate::Identity),
+    Pkcs8(native_tls::Identity),
     #[cfg(feature = "__rustls")]
     Pem {
         key: rustls_pki_types::PrivateKeyDer<'static>,
@@ -166,7 +166,7 @@ impl Certificate {
     pub fn from_der(der: &[u8]) -> crate::Result<Certificate> {
         Ok(Certificate {
             #[cfg(feature = "__native-tls")]
-            native: native_tls_crate::Certificate::from_der(der).map_err(crate::error::builder)?,
+            native: native_tls::Certificate::from_der(der).map_err(crate::error::builder)?,
             #[cfg(feature = "__rustls")]
             original: Cert::Der(der.to_owned()),
         })
@@ -191,7 +191,7 @@ impl Certificate {
     pub fn from_pem(pem: &[u8]) -> crate::Result<Certificate> {
         Ok(Certificate {
             #[cfg(feature = "__native-tls")]
-            native: native_tls_crate::Certificate::from_pem(pem).map_err(crate::error::builder)?,
+            native: native_tls::Certificate::from_pem(pem).map_err(crate::error::builder)?,
             #[cfg(feature = "__rustls")]
             original: Cert::Pem(pem.to_owned()),
         })
@@ -231,7 +231,7 @@ impl Certificate {
     */
 
     #[cfg(feature = "__native-tls")]
-    pub(crate) fn add_to_native_tls(self, tls: &mut native_tls_crate::TlsConnectorBuilder) {
+    pub(crate) fn add_to_native_tls(self, tls: &mut native_tls::TlsConnectorBuilder) {
         tls.add_root_certificate(self.native);
     }
 
@@ -305,7 +305,7 @@ impl Identity {
     pub fn from_pkcs12_der(der: &[u8], password: &str) -> crate::Result<Identity> {
         Ok(Identity {
             inner: ClientCert::Pkcs12(
-                native_tls_crate::Identity::from_pkcs12(der, password)
+                native_tls::Identity::from_pkcs12(der, password)
                     .map_err(crate::error::builder)?,
             ),
         })
@@ -339,7 +339,7 @@ impl Identity {
     pub fn from_pkcs8_pem(pem: &[u8], key: &[u8]) -> crate::Result<Identity> {
         Ok(Identity {
             inner: ClientCert::Pkcs8(
-                native_tls_crate::Identity::from_pkcs8(pem, key).map_err(crate::error::builder)?,
+                native_tls::Identity::from_pkcs8(pem, key).map_err(crate::error::builder)?,
             ),
         })
     }
@@ -416,7 +416,7 @@ impl Identity {
     #[cfg(feature = "__native-tls")]
     pub(crate) fn add_to_native_tls(
         self,
-        tls: &mut native_tls_crate::TlsConnectorBuilder,
+        tls: &mut native_tls::TlsConnectorBuilder,
     ) -> crate::Result<()> {
         match self.inner {
             ClientCert::Pkcs12(id) | ClientCert::Pkcs8(id) => {
@@ -562,12 +562,12 @@ impl Version {
     pub const TLS_1_3: Version = Version(InnerVersion::Tls1_3);
 
     #[cfg(feature = "__native-tls")]
-    pub(crate) fn to_native_tls(self) -> Option<native_tls_crate::Protocol> {
+    pub(crate) fn to_native_tls(self) -> Option<native_tls::Protocol> {
         match self.0 {
-            InnerVersion::Tls1_0 => Some(native_tls_crate::Protocol::Tlsv10),
-            InnerVersion::Tls1_1 => Some(native_tls_crate::Protocol::Tlsv11),
-            InnerVersion::Tls1_2 => Some(native_tls_crate::Protocol::Tlsv12),
-            InnerVersion::Tls1_3 => Some(native_tls_crate::Protocol::Tlsv13),
+            InnerVersion::Tls1_0 => Some(native_tls::Protocol::Tlsv10),
+            InnerVersion::Tls1_1 => Some(native_tls::Protocol::Tlsv11),
+            InnerVersion::Tls1_2 => Some(native_tls::Protocol::Tlsv12),
+            InnerVersion::Tls1_3 => Some(native_tls::Protocol::Tlsv13),
         }
     }
 
@@ -591,7 +591,7 @@ pub(crate) enum TlsBackend {
     #[cfg(feature = "__native-tls")]
     NativeTls,
     #[cfg(feature = "__native-tls")]
-    BuiltNativeTls(native_tls_crate::TlsConnector),
+    BuiltNativeTls(native_tls::TlsConnector),
     #[cfg(feature = "__rustls")]
     Rustls,
     #[cfg(feature = "__rustls")]

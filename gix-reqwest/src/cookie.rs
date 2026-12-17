@@ -1,6 +1,7 @@
 //! HTTP Cookies
 
 use crate::header::{HeaderValue, SET_COOKIE};
+use ::cookie as cookie_crate;
 use bytes::Bytes;
 use std::convert::TryInto;
 use std::fmt;

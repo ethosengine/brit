@@ -1,6 +1,6 @@
 [package]
 name = "gix-reqwest"
-version = "0.1.0"
+version = "0.1.1"
 description = "An HTTP client with patches for gitoxide, maintained as a fork of reqwest."
 keywords = ["http", "request", "client"]
 categories = ["web-programming::http-client", "wasm"]
@@ -69,14 +69,14 @@ rustls-no-provider = ["dep:rustls-platform-verifier", "__rustls"]
 
 native-tls = ["__native-tls", "__native-tls-alpn"]
 native-tls-no-alpn = ["__native-tls"]
-native-tls-vendored = ["__native-tls", "native-tls-crate?/vendored", "__native-tls-alpn"]
-native-tls-vendored-no-alpn = ["__native-tls", "native-tls-crate?/vendored"]
+native-tls-vendored = ["__native-tls", "native-tls?/vendored", "__native-tls-alpn"]
+native-tls-vendored-no-alpn = ["__native-tls", "native-tls?/vendored"]
 
 blocking = ["dep:futures-channel", "futures-channel?/sink", "dep:futures-util", "futures-util?/io", "futures-util?/sink", "tokio/sync"]
 
 charset = ["dep:encoding_rs", "dep:mime"]
 
-cookies = ["dep:cookie_crate", "dep:cookie_store"]
+cookies = ["dep:cookie", "dep:cookie_store"]
 
 gzip = ["tower-http/decompression-gzip"]
 brotli = ["tower-http/decompression-br"]
@@ -115,8 +115,8 @@ __rustls = ["dep:hyper-rustls", "dep:tokio-rustls", "dep:rustls", "__tls"]
 __rustls-aws-lc-rs = ["hyper-rustls?/aws-lc-rs", "tokio-rustls?/aws-lc-rs", "rustls?/aws-lc-rs", "rustls?/prefer-post-quantum", "quinn?/rustls-aws-lc-rs"]
 
 # Enables common native-tls code.
-__native-tls = ["dep:hyper-tls", "dep:native-tls-crate", "__tls", "dep:tokio-native-tls"]
-__native-tls-alpn = ["native-tls-crate?/alpn", "hyper-tls?/alpn"]
+__native-tls = ["dep:hyper-tls", "dep:native-tls", "__tls", "dep:tokio-native-tls"]
+__native-tls-alpn = ["native-tls?/alpn", "hyper-tls?/alpn"]
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["std"] }
@@ -158,7 +158,7 @@ mime = { version = "0.3.16", optional = true }
 
 # native-tls
 hyper-tls = { version = "0.6", optional = true }
-native-tls-crate = { version = "0.2.16", optional = true, package = "native-tls" }
+native-tls = { version = "0.2.16", optional = true }
 tokio-native-tls = { version = "0.3.0", optional = true }
 
 # default rustls
@@ -168,7 +168,7 @@ tokio-rustls = { version = "0.26", optional = true, default-features = false, fe
 rustls-platform-verifier = { version = ">=0.6.0, <0.8.0", optional = true }
 
 ## cookies
-cookie_crate = { version = "0.18.3", package = "cookie", optional = true }
+cookie = { version = "0.18.3", optional = true }
 cookie_store = { version = "0.22.0", optional = true }
 
 ## stream

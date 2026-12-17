@@ -535,9 +535,9 @@ fn use_preconfigured_tls_with_bogus_backend() {
 #[cfg(feature = "__native-tls")]
 #[test]
 fn use_preconfigured_native_tls_default() {
-    extern crate native_tls_crate;
+    extern crate native_tls;
 
-    let tls = native_tls_crate::TlsConnector::builder()
+    let tls = native_tls::TlsConnector::builder()
         .build()
         .expect("tls builder");
 

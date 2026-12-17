@@ -56,6 +56,12 @@ def validate_canonical_sources(package: dict) -> None:
     """
     local_names: dict[str, int] = {}
     for edge in package["dependencies"]:
+        # Nexus discards explicit_name_in_toml. Reject before any immutable upload.
+        if edge.get("kind") != "dev" and edge.get("rename") not in (None, edge["name"]):
+            raise PublishError(
+                f"{package['name']}: Nexus loses dependency alias {edge['rename']} for {edge['name']}; "
+                "use the package name in Cargo and alias the import in Rust"
+            )
         if edge.get("path") is not None:
             local_names[edge["name"]] = local_names.get(edge["name"], 0) + 1
     if not any(count > 1 for count in local_names.values()):
