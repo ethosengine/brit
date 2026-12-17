@@ -126,6 +126,13 @@
         },
         {
           "job": "run",
+          "name": "odb-threaded-scenarios@linux-x86_64",
+          "steps": [
+            "Run the selected checks"
+          ]
+        },
+        {
+          "job": "run",
           "name": "tests@linux-x86_64",
           "steps": [
             "Run the selected checks"
