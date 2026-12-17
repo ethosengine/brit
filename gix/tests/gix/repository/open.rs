@@ -2302,9 +2302,14 @@ mod object_refresh {
             config.set_raw_value("gitoxide.objects.refreshAfter", "50")?;
             config.commit()?;
         }
-        assert!(
+        assert_eq!(
+            repo.config_snapshot().integer("gitoxide.objects.cacheLimit"),
+            Some(1024)
+        );
+        assert_eq!(
             repo.objects.has_object_cache(),
-            "retrying the same cache limit with a valid refresh duration enables the live cache"
+            cfg!(feature = "max-performance"),
+            "retrying with a valid duration applies the cache limit when configured caching is available"
         );
         assert_eq!(
             repo.objects.refresh_mode(),

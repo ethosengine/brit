@@ -1517,18 +1517,15 @@ mod into_iter {
             let worktree = repo.workdir().expect("the fixture has a worktree");
             let diagnostic =
                 gix_testtools::redact_debug_snapshot(&err.into_exn(), &[(&worktree.to_string_lossy(), "<worktree>")]);
-            insta::with_settings!({ filters => vec![(r#"command="(?:\\.|[^"\\])*""#, r#"command="<command>""#)] }, {
-                insta::assert_debug_snapshot!(diagnostic, "cancellation retains the required filter failure", @r#"
-                Interrupted
+            insta::assert_debug_snapshot!(diagnostic, "cancellation retains the filter exit status without command arguments", @r#"
+            Interrupted
 
-                Caused by:
-                    0: Could not apply clean filter at "<worktree>/file"
-                    1: I/O error (Other)
-                    2: Could not apply clean filter 'gate'
-                    3: I/O error (Other)
-                    4: Driver process failed, command="<command>", exit_code=7, exit_status="exit status: 7", program="/bin/sh"
-                "#);
-            });
+            Caused by:
+                0: Could not apply clean filter at "<worktree>/file"
+                1: Could not convert worktree file to Git format
+                2: Could not apply clean filter 'gate'
+                3: Clean filter failed, exit_code=7, exit_status="exit status: 7", program="/bin/sh"
+            "#);
         }
         Ok(())
     }

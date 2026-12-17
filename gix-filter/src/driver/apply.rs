@@ -467,7 +467,7 @@ impl State {
         use gix_error::{ResultExt, message};
         use gix_utils::stream;
         use std::io::Seek;
-        let Some(Process::SingleFile { mut child, .. }) =
+        let Some(Process::SingleFile { mut child, command }) =
             self.maybe_launch_process(driver, operation, ctx.rela_path)?
         else {
             return Ok(src);
@@ -493,7 +493,7 @@ impl State {
             let out = result?;
             if !status.success() {
                 if driver.required || (self.fail_on_clean_filter_error && matches!(operation, Operation::Clean)) {
-                    bail!(message!("{operation:?} filter failed"));
+                    bail!(message!("{operation:?} filter failed").with_command_status(&command, status));
                 }
                 return Ok(None);
             }

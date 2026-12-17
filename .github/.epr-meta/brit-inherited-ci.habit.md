@@ -100,3 +100,5 @@ second. The compile error and the three tests are corrected at their cause; no l
 changes class. `advisories` and `size` failed as deferred jobs.
 
 DELTA 2026-12-17 (RED preserved). Run 50064726557 started four deferred jobs inside Debian before the host Rust step. Both matrices now start on the host and enter 32-bit Debian only for the selected checks. The qualifier guards this boundary, with 12 tests passing locally. No job changed class.
+
+DELTA 2026-12-17 (RED preserved). Run 50068382593 passed the pack-index journey, lint and both 32-bit platforms. Feature cases 2 and 9 exposed a missing streaming driver exit status and a cache assertion that assumed max-performance. Local reruns after repair passed 32 status cases (one ignored), four refresh cases without max-performance and five with it. HTTP run 50068382761 failed resolving private workspace metadata. Supply the same read-only Cargo environment as CI.
