@@ -113,16 +113,16 @@ required-features = ["async-client"]
 
 [dependencies]
 thiserror = { version = "2.0.18", optional = true }
-gix-trace = { version = "^0.3.2", path = "../gix-trace", registry = "elohim" }
-gix-utils = { version = "^0.5.5", path = "../gix-utils", registry = "elohim", features = ["bstr"] }
-gix-command = { version = "^0.12.4", path = "../gix-command", registry = "elohim" }
-gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim" }
-gix-path = { version = "^0.14.2", path = "../gix-path", registry = "elohim" }
+gix-trace = { version = "^0.3.3", path = "../gix-trace", registry = "elohim" }
+gix-utils = { version = "^0.5.8", path = "../gix-utils", registry = "elohim", features = ["bstr"] }
+gix-command = { version = "^0.12.7", path = "../gix-command", registry = "elohim" }
+gix-error = { version = "^0.5.4", path = "../gix-error", registry = "elohim" }
+gix-path = { version = "^0.14.3", path = "../gix-path", registry = "elohim" }
 gix-url = { version = "^0.41.0", path = "../gix-url", registry = "elohim" }
 gix-sec = { version = "^0.17.0", path = "../gix-sec", registry = "elohim" }
-gix-packetline = { version = "^0.24.3", path = "../gix-packetline", registry = "elohim" }
+gix-packetline = { version = "^0.24.4", path = "../gix-packetline", registry = "elohim" }
 gix-credentials = { version = "^0.43.0", path = "../gix-credentials", registry = "elohim", optional = true }
-gix-quote = { version = "^0.10.4", path = "../gix-quote", registry = "elohim" }
+gix-quote = { version = "^0.10.7", path = "../gix-quote", registry = "elohim" }
 
 serde = { version = "1.0.114", optional = true, default-features = false, features = [
     "std",

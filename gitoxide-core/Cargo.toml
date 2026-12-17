@@ -60,7 +60,7 @@ serde = ["gix/serde", "bytesize/serde"]
 [dependencies]
 gix-sequencer = { version = "^0.0.1", path = "../gix-sequencer", registry = "elohim", features = ["serde"] }
 anyhow = "1.0.102"
-gix-config-value = { version = "^0.21.4", path = "../gix-config-value", registry = "elohim" }
+gix-config-value = { version = "^0.21.7", path = "../gix-config-value", registry = "elohim" }
 # deselect everything else (like "performance") as this should be controllable by the parent application.
 gix = { version = "^0.91.0", path = "../gix", registry = "elohim", default-features = false, features = ["unstable", "fsck", "anyhow", "merge", "blob-diff", "blame", "revision", "mailmap", "excludes", "attributes", "worktree-mutation", "credentials", "interrupt", "status", "dirwalk", "command", "notify", "fsmonitor-daemon"] }
 gix-pack = { version = "^0.78.0", path = "../gix-pack", registry = "elohim", default-features = false, features = ["pack-cache-lru-dynamic", "pack-cache-lru-static", "generate", "streaming-input"] }
@@ -100,7 +100,7 @@ sysinfo = { version = "0.40.3", optional = true, default-features = false, featu
 serde_json = { version = "1.0.150" }
 
 # for 'tracing'
-gix-trace = { version = "^0.3.2", path = "../gix-trace", registry = "elohim", features = ["forest-ansi"], optional = true }
+gix-trace = { version = "^0.3.3", path = "../gix-trace", registry = "elohim", features = ["forest-ansi"], optional = true }
 tracing-subscriber = { version = "0.3.22", optional = true }
 tracing = { version = "0.1.43", optional = true }
 

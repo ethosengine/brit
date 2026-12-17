@@ -22,15 +22,15 @@ sha256 = ["gix-ref/sha256"]
 serde = ["dep:serde", "bstr/serde", "gix-sec/serde", "gix-ref/serde", "gix-glob/serde", "gix-config-value/serde"]
 
 [dependencies]
-gix-trace = { version = "^0.3.2", path = "../gix-trace", registry = "elohim" }
-gix-parallel = { version = "^0.50.2", path = "../gix-parallel", registry = "elohim" }
-gix-config-value = { version = "^0.21.4", path = "../gix-config-value", registry = "elohim" }
-gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim", features = ["bstr"] }
-gix-path = { version = "^0.14.2", path = "../gix-path", registry = "elohim" }
+gix-trace = { version = "^0.3.3", path = "../gix-trace", registry = "elohim" }
+gix-parallel = { version = "^0.50.3", path = "../gix-parallel", registry = "elohim" }
+gix-config-value = { version = "^0.21.7", path = "../gix-config-value", registry = "elohim" }
+gix-error = { version = "^0.5.4", path = "../gix-error", registry = "elohim", features = ["bstr"] }
+gix-path = { version = "^0.14.3", path = "../gix-path", registry = "elohim" }
 gix-sec = { version = "^0.17.0", path = "../gix-sec", registry = "elohim" }
 gix-ref = { version = "^0.70.0", path = "../gix-ref", registry = "elohim" }
 gix-glob = { version = "^0.30.0", path = "../gix-glob", registry = "elohim" }
-gix-utils = { version = "^0.5.5", path = "../gix-utils", registry = "elohim", features = ["bstr"] }
+gix-utils = { version = "^0.5.8", path = "../gix-utils", registry = "elohim", features = ["bstr"] }
 
 unicode-bom = { version = "2.0.3" }
 bstr = { version = "1.12.0", default-features = false, features = ["std"] }

@@ -21,18 +21,18 @@ sha1 = ["gix-hash/sha1"]
 sha256 = ["gix-hash/sha256"]
 
 [dependencies]
-gix-trace = { version = "^0.3.2", path = "../gix-trace", registry = "elohim" }
-gix-utils = { version = "^0.5.5", path = "../gix-utils", registry = "elohim", features = ["io-pipe", "stream"] }
+gix-trace = { version = "^0.3.3", path = "../gix-trace", registry = "elohim" }
+gix-utils = { version = "^0.5.8", path = "../gix-utils", registry = "elohim", features = ["io-pipe", "stream"] }
 gix-hash = { version = "^0.29.0", path = "../gix-hash", registry = "elohim" }
 gix-object = { version = "^0.67.0", path = "../gix-object", registry = "elohim", features = ["stream"] }
 gix-attributes = { version = "^0.38.0", path = "../gix-attributes", registry = "elohim" }
-gix-parallel = { version = "^0.50.2", path = "../gix-parallel", registry = "elohim", features = ["parallel"] }
+gix-parallel = { version = "^0.50.3", path = "../gix-parallel", registry = "elohim", features = ["parallel"] }
 gix-filter = { version = "^0.37.0", path = "../gix-filter", registry = "elohim" }
 gix-traverse = { version = "^0.65.0", path = "../gix-traverse", registry = "elohim" }
-gix-fs = { version = "^1.0.1", path = "../gix-fs", registry = "elohim", features = ["unstable"] }
-gix-path = { version = "^0.14.2", path = "../gix-path", registry = "elohim" }
+gix-fs = { version = "^1.0.4", path = "../gix-fs", registry = "elohim", features = ["unstable"] }
+gix-path = { version = "^0.14.3", path = "../gix-path", registry = "elohim" }
 
-gix-error = { version = "^0.5.3", path = "../gix-error", registry = "elohim" }
+gix-error = { version = "^0.5.4", path = "../gix-error", registry = "elohim" }
 parking_lot = "0.13.0"
 
 [dev-dependencies]
