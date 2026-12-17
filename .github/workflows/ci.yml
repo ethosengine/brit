@@ -176,33 +176,6 @@ jobs:
       # Brit: coverage-guided selection is opt-in through the repository variable QA_COVERAGE (on or shadow).
       GIX_QA_COVERAGE: ${{ needs.plan.outputs.narrowed == 'false' && (vars.QA_COVERAGE == 'on' || vars.QA_COVERAGE == 'shadow') && (contains(matrix.tasks, 'native-tests') || contains(matrix.tasks, 'isolated-tests') || contains(matrix.tasks, 'feature-tests')) && (github.event_name == 'pull_request' && (vars.QA_COVERAGE == 'shadow' && 'shadow' || 'prune') || github.ref == 'refs/heads/main' && 'collect') || 'off' }}
     steps:
-      # Native 32-bit containers need libraries for the runner's 64-bit Node.js.
-      - name: Install container prerequisites
-        if: matrix.container != ''
-        shell: bash
-        env:
-          RUNNER_ARCHITECTURE: ${{ matrix.runner_architecture }}
-        run: |
-          prerequisites=(
-            build-essential
-            ca-certificates
-            cmake
-            curl
-            git
-            jq
-            libssl-dev
-            "libstdc++6:$RUNNER_ARCHITECTURE"
-            pkgconf
-            python3-minimal
-            # Brit: commit-signature journeys need ssh-keygen, terminal recovery tests need
-            # the standard-library pty module, and bounded-checkout probes use GNU time.
-            openssh-client
-            python3
-            time
-          )
-          dpkg --add-architecture "$RUNNER_ARCHITECTURE"
-          apt-get update
-          apt-get install --no-install-recommends -y -- "${prerequisites[@]}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -340,6 +313,7 @@ jobs:
             --mount "type=bind,src=$cargo_home,dst=$cargo_home" --workdir "$GITHUB_WORKSPACE" \
             --env "CARGO_HOME=$cargo_home" --env "QA_UID=$(id -u)" --env "QA_GID=$(id -g)" \
             --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB \
+            --env CARGO_REGISTRIES_ELOHIM_INDEX --env CARGO_REGISTRIES_ELOHIM_TOKEN --env CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS \
             --env CI --env GITHUB_ACTIONS --env GIX_QA_COVERAGE --env CARGO_TERM_COLOR \
             --env CLICOLOR --env CARGO_INCREMENTAL --env CARGO_PROFILE_DEV_DEBUG --env CARGO_PROFILE_DEV_STRIP \
             "$QA_CONTAINER" bash tests/it/qa/run-32-bit.sh || {
@@ -386,7 +360,6 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.deferred) }}
     continue-on-error: ${{ !matrix.blocking }}
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }} # zizmor: ignore[unpinned-images] SHA256 pins in tests/it/src/qa/catalog.rs.
     permissions:
       contents: read # Required to check out the repository.
       actions: read # Required to find and download the base commit's coverage artifacts.
@@ -399,33 +372,6 @@ jobs:
       # Brit: coverage-guided selection is opt-in through the repository variable QA_COVERAGE (on or shadow).
       GIX_QA_COVERAGE: ${{ needs.plan.outputs.narrowed == 'false' && (vars.QA_COVERAGE == 'on' || vars.QA_COVERAGE == 'shadow') && (contains(matrix.tasks, 'native-tests') || contains(matrix.tasks, 'isolated-tests') || contains(matrix.tasks, 'feature-tests')) && (github.event_name == 'pull_request' && (vars.QA_COVERAGE == 'shadow' && 'shadow' || 'prune') || github.ref == 'refs/heads/main' && 'collect') || 'off' }}
     steps:
-      # Native 32-bit containers need libraries for the runner's 64-bit Node.js.
-      - name: Install container prerequisites
-        if: matrix.container != ''
-        shell: bash
-        env:
-          RUNNER_ARCHITECTURE: ${{ matrix.runner_architecture }}
-        run: |
-          prerequisites=(
-            build-essential
-            ca-certificates
-            cmake
-            curl
-            git
-            jq
-            libssl-dev
-            "libstdc++6:$RUNNER_ARCHITECTURE"
-            pkgconf
-            python3-minimal
-            # Brit: commit-signature journeys need ssh-keygen, terminal recovery tests need
-            # the standard-library pty module, and bounded-checkout probes use GNU time.
-            openssh-client
-            python3
-            time
-          )
-          dpkg --add-architecture "$RUNNER_ARCHITECTURE"
-          apt-get update
-          apt-get install --no-install-recommends -y -- "${prerequisites[@]}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -563,6 +509,7 @@ jobs:
             --mount "type=bind,src=$cargo_home,dst=$cargo_home" --workdir "$GITHUB_WORKSPACE" \
             --env "CARGO_HOME=$cargo_home" --env "QA_UID=$(id -u)" --env "QA_GID=$(id -g)" \
             --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB \
+            --env CARGO_REGISTRIES_ELOHIM_INDEX --env CARGO_REGISTRIES_ELOHIM_TOKEN --env CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS \
             --env CI --env GITHUB_ACTIONS --env GIX_QA_COVERAGE --env CARGO_TERM_COLOR \
             --env CLICOLOR --env CARGO_INCREMENTAL --env CARGO_PROFILE_DEV_DEBUG --env CARGO_PROFILE_DEV_STRIP \
             "$QA_CONTAINER" bash tests/it/qa/run-32-bit.sh || {

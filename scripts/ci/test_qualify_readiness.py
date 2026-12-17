@@ -156,6 +156,11 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("needs.plan.outputs.deferred != ''", deferred_job)
         self.assertIn('fromJSON(needs.plan.outputs.deferred)', deferred_job)
         self.assertIn('continue-on-error: ${{ !matrix.blocking }}', deferred_job)
+        # The hosted runner owns Rust and Docker. Only the selected checks enter Debian.
+        for job in (blocks['run'], deferred_job):
+            self.assertNotIn('\n    container:', job)
+            self.assertNotIn('Install container prerequisites', job)
+            self.assertEqual(job.count('bash tests/it/qa/run-32-bit.sh'), 1)
         def shared(block):
             body = block.split('\n    permissions:\n', 1)[1]
             return re.sub(r'(?:\n  #[^\n]*|\n)*\Z', '', body)

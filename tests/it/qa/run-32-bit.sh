@@ -10,7 +10,8 @@ fi
 dpkg --add-architecture "$RUNNER_ARCHITECTURE"
 prerequisites=(build-essential ca-certificates cmake curl git jq libssl-dev "libstdc++6:$RUNNER_ARCHITECTURE" pkgconf python3-minimal)
 # Signing tests skip themselves unless `gpg`, `gpgsm` and `ssh-keygen` can be run.
-prerequisites+=(gnupg openssh-client)
+# Brit terminal recovery uses pty and bounded-checkout probes use GNU time.
+prerequisites+=(gnupg openssh-client python3 time)
 if [[ $QA_XZ == true ]]; then
     prerequisites+=(liblzma-dev)
 fi

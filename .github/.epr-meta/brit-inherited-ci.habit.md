@@ -98,3 +98,5 @@ that left main red at fd6c86b36), a status fault test that needed a tracked file
 written in the same second as the index, and a first fsmonitor fence inside one
 second. The compile error and the three tests are corrected at their cause; no leg
 changes class. `advisories` and `size` failed as deferred jobs.
+
+DELTA 2026-12-17 (RED preserved). Run 50064726557 started four deferred jobs inside Debian before the host Rust step. Both matrices now start on the host and enter 32-bit Debian only for the selected checks. The qualifier guards this boundary, with 12 tests passing locally. No job changed class.
