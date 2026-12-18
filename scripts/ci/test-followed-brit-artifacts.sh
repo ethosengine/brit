@@ -12,9 +12,6 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EM
 mkdir -p "$fixture/bin" "$fixture/source/scripts/ci"
 test -x "$script_dir/build-brit-linux.sh"
 cp "$script_dir/build-brit-linux.sh" "$fixture/source/scripts/ci/"
-for tool in gcc-13 rustc; do
-  printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/$tool"
-done
 git -C "$fixture/source" init -q --initial-branch=main
 git -C "$fixture/source" commit -qm fixture --allow-empty
 export SOURCE_SHA
@@ -22,6 +19,17 @@ SOURCE_SHA=$(git -C "$fixture/source" rev-parse HEAD)
 export CARGO_TARGET_DIR="$fixture/target" GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1
 export FIXTURE_ROOT="$fixture"
 export GH_REPO=fixture/brit SOURCE_RUN=42 SOURCE_ATTEMPT=2
+export BRIT_CONTAINER_RUNTIME=podman
+cat > "$fixture/bin/podman" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == run && " $* " == *" --platform linux/amd64 "* ]]
+[[ "$*" =~ docker.io/library/rust@sha256:[0-9a-f]{64} ]]
+[[ "$*" == *"$CARGO_TARGET_DIR:/brit/target:Z"* ]]
+[[ "${FIXTURE_IMAGE_FAIL:-0}" = 0 ]] || exit 42
+# Execute the real command list with a fake cargo and no host toolchain requirement.
+sed 's|CARGO_TARGET_DIR=/brit/target|CARGO_TARGET_DIR="$FIXTURE_ROOT/target"|; /^rustc -vV$/d; /^gcc --version$/d; /^ld --version$/d' | bash -seu
+SH
 cat > "$fixture/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -90,6 +98,10 @@ if FIXTURE_API_FAIL=1 step "Require the triggering run's Tests pass verdict"; th
   echo 'unavailable verdict accepted' >&2; exit 1
 fi
 step "Require the triggering run's Tests pass verdict"
+if FIXTURE_IMAGE_FAIL=1 step 'Build the followed executables'; then
+  echo 'unavailable image did not stop the build' >&2; exit 1
+fi
+test ! -d "$fixture/target/x86_64-unknown-linux-gnu"
 step 'Build the followed executables'
 step 'Verify and checksum the source-pinned bytes'
 step 'Stage and publish the source build prerelease'
