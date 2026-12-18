@@ -78,13 +78,16 @@ fn refs(remote: &Path) -> Result<String> {
 fn matching_lease_keeps_ancestry_protection_even_with_force() -> Result<()> {
     for stock in [true, false] {
         let (repo, remote, old, _) = fixture()?;
-        push(
+        hook(repo.path(), "echo invoked >hook-ran")?;
+        let stderr = push(
             repo.path(),
             stock,
             &["--force", &lease(&old), "origin", "main:refs/heads/main"],
             stock,
         )?;
         if !stock {
+            ensure!(stderr.contains("fast-forward"), "unexpected refusal: {stderr}");
+            ensure!(!repo.path().join("hook-ran").exists());
             assert_eq!(git(remote.path(), &["rev-parse", "main"])?, old);
             continue;
         }
@@ -231,13 +234,16 @@ fn missing_advertised_object_cannot_establish_ancestry() -> Result<()> {
             .args(["cat-file", "-e", &expected])
             .output()?;
         ensure!(!absent.status.success(), "fixture must not contain expected object");
-        push(
+        hook(repo.path(), "echo invoked >hook-ran")?;
+        let stderr = push(
             repo.path(),
             stock,
             &["--force", &lease(&expected), "origin", "main:refs/heads/main"],
             stock,
         )?;
         if !stock {
+            ensure!(stderr.contains("fast-forward"), "unexpected refusal: {stderr}");
+            ensure!(!repo.path().join("hook-ran").exists());
             assert_eq!(git(remote.path(), &["rev-parse", "main"])?, expected);
             continue;
         }
@@ -433,6 +439,18 @@ fn unsupported_lease_forms_refuse_without_remote_or_hook_changes() -> Result<()>
         push(repo.path(), false, &[form, "origin", "main:refs/heads/main"], false)?;
     }
     let valid = lease(&old);
+    for flag in ["--mirror", "--tags", "--prune", "--follow-tags"] {
+        let stderr = push(
+            repo.path(),
+            false,
+            &[&valid, flag, "origin", "main:refs/heads/main"],
+            false,
+        )?;
+        ensure!(
+            stderr.contains("explicit leases support only one existing branch update"),
+            "{flag}: {stderr}"
+        );
+    }
     for args in [
         vec![valid.as_str(), "origin", ":refs/heads/main"],
         vec![valid.as_str(), "origin", "main:main"],
@@ -467,6 +485,7 @@ fn matching_lease_alone_refuses_replacement_before_the_hook() -> Result<()> {
     for (extra, spec) in [
         (None, "main:refs/heads/main"),
         (None, "+main:refs/heads/main"),
+        (Some("--force"), "+main:refs/heads/main"),
         (Some("--no-verify"), "main:refs/heads/main"),
         (Some("--dry-run"), "main:refs/heads/main"),
     ] {
@@ -525,6 +544,37 @@ fn divergent_branches_ignore_replacements_and_cached_ancestry() -> Result<()> {
             ensure!(stderr.contains("fast-forward"), "unexpected refusal: {stderr}");
             assert_eq!(refs(remote.path())?, before);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_ancestry_alone_cannot_authorize_a_leased_branch_or_notes_update() -> Result<()> {
+    // The graph contains a real chain, then its middle commit is lost. No replace
+    // ref or shallow boundary can implicitly disable the cache in this fixture.
+    for name in ["refs/heads/main", "refs/notes/brit/devices/fixture/build/x"] {
+        let (repo, remote, old, _) = fixture()?;
+        git(repo.path(), &["reset", "--hard", &old])?;
+        git(remote.path(), &["update-ref", name, &old])?;
+        let middle = repo.commit_file("middle", "lost commit")?;
+        let tip = repo.commit_file("tip", "tip")?;
+        git(repo.path(), &["update-ref", name, &tip])?;
+        git(repo.path(), &["commit-graph", "write", "--reachable"])?;
+        let objects = repo.path().join(".git/objects");
+        ensure!(objects.join("info/commit-graph").is_file());
+        fs::remove_file(objects.join(&middle[..2]).join(&middle[2..]))?;
+        hook(repo.path(), "echo invoked >hook-ran")?;
+        let before = refs(remote.path())?;
+        let spec = format!("{name}:{name}");
+        let expected = lease(&old);
+        let mut args = vec!["origin", &spec];
+        if name.starts_with("refs/heads/") {
+            args.insert(0, &expected);
+        }
+        let stderr = push(repo.path(), false, &args, false)?;
+        ensure!(stderr.contains("fast-forward"), "{name}: {stderr}");
+        ensure!(!repo.path().join("hook-ran").exists());
+        assert_eq!(refs(remote.path())?, before);
     }
     Ok(())
 }

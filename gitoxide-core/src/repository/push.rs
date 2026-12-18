@@ -24,8 +24,8 @@ pub struct Options {
     pub force: bool,
     pub force_with_lease: Option<String>,
     pub force_if_includes: bool,
-    /// Keep the fast-forward check under an explicit lease: the lease asks whether the remote is
-    /// where this push expects it, and this asks whether the pushed commit contains it.
+    /// Explicit fast-forward-only mode also excludes force, mirror and deletion.
+    /// Leases already preserve ancestry on their own.
     pub ff_only: bool,
     pub atomic: bool,
     pub prune: bool,
@@ -455,7 +455,7 @@ pub(crate) mod function {
         );
         anyhow::ensure!(
             !(opts.ff_only && opts.mirror),
-            "--ff-only refuses every non-fast-forward update and cannot be combined with --mirror, which forces"
+            "--ff-only refuses every non-fast-forward update and cannot be combined with --mirror"
         );
         anyhow::ensure!(
             !(opts.ff_only && opts.ref_specs.iter().any(|spec| spec.first() == Some(&b'+'))),
