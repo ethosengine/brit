@@ -102,3 +102,55 @@ fn show_of_an_unknown_cid_fails() {
         .unwrap();
     assert!(!show.status.success());
 }
+
+#[test]
+fn stdin_signature_preserves_noncanonical_body_and_help_limits_the_claim() {
+    use std::{io::Write, process::Stdio};
+    let help = Command::new(bin())
+        .args(["derivation", "put", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains("does not prove execution"));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "--initial-branch=main"]);
+    git(repo, &["commit", "--allow-empty", "-m", "init"]);
+    // CBOR integer 1 in a non-minimal representation.
+    let body = [0x18, 0x01];
+    let scope = ["--device", "did:key:z6MkT", "--key", "bafyreikey"];
+    let mut child = Command::new(bin())
+        .arg("--repo")
+        .arg(repo)
+        .args(["derivation", "put"])
+        .args(scope)
+        .args(["--body-file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&body).unwrap();
+    let put = child.wait_with_output().unwrap();
+    assert!(put.status.success());
+    let cid = String::from_utf8(put.stdout).unwrap();
+    let verified = Command::new(bin())
+        .arg("--repo")
+        .arg(repo)
+        .args(["derivation", "show"])
+        .args(scope)
+        .arg(cid.trim())
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let row: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(row["bodyHex"], "1801");
+}

@@ -75,15 +75,19 @@ fn refs(remote: &Path) -> Result<String> {
 }
 
 #[test]
-fn matching_lease_replaces_non_fast_forward_like_git() -> Result<()> {
+fn matching_lease_keeps_ancestry_protection_even_with_force() -> Result<()> {
     for stock in [true, false] {
         let (repo, remote, old, _) = fixture()?;
         push(
             repo.path(),
             stock,
-            &[&lease(&old), "origin", "main:refs/heads/main"],
-            true,
+            &["--force", &lease(&old), "origin", "main:refs/heads/main"],
+            stock,
         )?;
+        if !stock {
+            assert_eq!(git(remote.path(), &["rev-parse", "main"])?, old);
+            continue;
+        }
         assert_eq!(git(remote.path(), &["rev-parse", "main"])?, repo.head_id()?);
     }
     Ok(())
@@ -207,7 +211,7 @@ fn stale_lease_refuses_before_hook_even_with_force_or_no_verify() -> Result<()> 
 }
 
 #[test]
-fn advertised_expected_object_need_not_exist_locally() -> Result<()> {
+fn missing_advertised_object_cannot_establish_ancestry() -> Result<()> {
     for stock in [true, false] {
         let (repo, remote, _, _) = fixture()?;
         repo.commit_file("local-second", "second unsent commit")?;
@@ -230,9 +234,13 @@ fn advertised_expected_object_need_not_exist_locally() -> Result<()> {
         push(
             repo.path(),
             stock,
-            &[&lease(&expected), "origin", "main:refs/heads/main"],
-            true,
+            &["--force", &lease(&expected), "origin", "main:refs/heads/main"],
+            stock,
         )?;
+        if !stock {
+            assert_eq!(git(remote.path(), &["rev-parse", "main"])?, expected);
+            continue;
+        }
         assert_eq!(git(remote.path(), &["rev-parse", "main"])?, repo.head_id()?);
         git(remote.path(), &["fsck", "--full"])?;
         assert_eq!(
@@ -247,6 +255,8 @@ fn advertised_expected_object_need_not_exist_locally() -> Result<()> {
 fn matching_dry_run_preserves_remote_and_runs_hook() -> Result<()> {
     for stock in [true, false] {
         let (repo, remote, old, _) = fixture()?;
+        git(repo.path(), &["reset", "--hard", &old])?;
+        repo.commit_file("next", "fast-forward")?;
         let before = refs(remote.path())?;
         hook(repo.path(), "cat >hook-input")?;
         push(
@@ -317,6 +327,8 @@ fn stale_noop_refuses_before_hook_including_dry_run() -> Result<()> {
 fn hook_rejection_preserves_remote_and_no_verify_only_bypasses_hook() -> Result<()> {
     for stock in [true, false] {
         let (repo, remote, old, _) = fixture()?;
+        git(repo.path(), &["reset", "--hard", &old])?;
+        repo.commit_file("next", "fast-forward")?;
         let before = refs(remote.path())?;
         hook(repo.path(), "cat >hook-input; echo invoked >hook-ran; exit 1")?;
         push(
@@ -344,6 +356,8 @@ fn hook_rejection_preserves_remote_and_no_verify_only_bypasses_hook() -> Result<
 fn competing_writer_during_hook_is_rejected_by_transport() -> Result<()> {
     for stock in [true, false] {
         let (repo, remote, old, base) = fixture()?;
+        git(repo.path(), &["reset", "--hard", &old])?;
+        repo.commit_file("next", "fast-forward")?;
         // base is already in the remote object store. A competing writer advances
         // the ref after advertisement, in the hook, without a second push process.
         hook(
@@ -442,5 +456,75 @@ fn unsupported_lease_forms_refuse_without_remote_or_hook_changes() -> Result<()>
     }
     ensure!(!repo.path().join("hook-ran").exists());
     assert_eq!(refs(remote.path())?, before);
+    Ok(())
+}
+
+#[test]
+fn matching_lease_alone_refuses_replacement_before_the_hook() -> Result<()> {
+    let (repo, remote, old, _) = fixture()?;
+    let before = refs(remote.path())?;
+    hook(repo.path(), "echo invoked >hook-ran")?;
+    for (extra, spec) in [
+        (None, "main:refs/heads/main"),
+        (None, "+main:refs/heads/main"),
+        (Some("--no-verify"), "main:refs/heads/main"),
+        (Some("--dry-run"), "main:refs/heads/main"),
+    ] {
+        let expected = lease(&old);
+        let mut args = vec![expected.as_str()];
+        args.extend(extra);
+        args.extend(["origin", spec]);
+        let stderr = push(repo.path(), false, &args, false)?;
+        ensure!(stderr.contains("fast-forward"), "unexpected refusal: {stderr}");
+        assert_eq!(refs(remote.path())?, before);
+        ensure!(!repo.path().join("hook-ran").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_lease_advances_once_with_the_forge_unavailable() -> Result<()> {
+    let (repo, peer, old, _) = fixture()?;
+    git(repo.path(), &["remote", "rename", "origin", "peer"])?;
+    let unavailable = peer.path().join("missing-forge.git");
+    git(
+        repo.path(),
+        &["remote", "add", "origin", unavailable.to_str().expect("temp path")],
+    )?;
+    git(repo.path(), &["reset", "--hard", &old])?;
+    let next = repo.commit_file("next", "peer change")?;
+    let expected = lease(&old);
+    let args = ["--ff-only", &expected, "peer", "main:refs/heads/main"];
+    push(repo.path(), false, &args, true)?;
+    assert_eq!(git(peer.path(), &["rev-parse", "main"])?, next);
+    repo.commit_file("later", "stale proposal")?;
+    let stderr = push(repo.path(), false, &args, false)?;
+    ensure!(stderr.contains("stale"), "unexpected refusal: {stderr}");
+    assert_eq!(git(peer.path(), &["rev-parse", "main"])?, next);
+    ensure!(!unavailable.exists());
+    Ok(())
+}
+
+#[test]
+fn divergent_branches_ignore_replacements_and_cached_ancestry() -> Result<()> {
+    for graph in [false, true] {
+        let (repo, remote, old, _) = fixture()?;
+        let local = repo.head_id()?;
+        if graph {
+            git(repo.path(), &["commit-graph", "write", "--reachable"])?;
+            repo.commit_file("newer", "outside the graph")?;
+        }
+        git(repo.path(), &["replace", "--graft", &local, &old])?;
+        let before = refs(remote.path())?;
+        for option in [None, Some(lease(&old))] {
+            let mut args = vec!["origin", "main:refs/heads/main"];
+            if let Some(arg) = &option {
+                args.insert(0, arg);
+            }
+            let stderr = push(repo.path(), false, &args, false)?;
+            ensure!(stderr.contains("fast-forward"), "unexpected refusal: {stderr}");
+            assert_eq!(refs(remote.path())?, before);
+        }
+    }
     Ok(())
 }

@@ -138,6 +138,7 @@ done
 
 {
   printf 'format=brit-binary-archive-v1\n'
+  printf 'archive_format=%s\n' "$extension"
   printf 'binary=%s\n' "$expected_name"
   printf 'binary_sha256=%s\n' "$binary_sha"
   printf 'claims_sha256=%s\n' "$claims_sha"
@@ -164,11 +165,7 @@ done
   printf 'profile=%s\n' "$profile"
 } > "$archive_base/BUILD-INFO.txt"
 
-if [ "$extension" = zip ]; then
-  7z a -tzip "$archive_base.zip" "$archive_base" >/dev/null
-else
-  tar -czf "$archive_base.tar.gz" -- "$archive_base"
-fi
+python3 "$(dirname -- "$0")/brit_archive.py" "$archive_base" "$extension"
 asset="$archive_base.$extension"
 asset_sha=$(sha256_file "$asset")
 printf '%s  %s\n' "$asset_sha" "$asset" > "$asset.sha256"

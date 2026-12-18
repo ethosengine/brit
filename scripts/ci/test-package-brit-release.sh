@@ -96,7 +96,7 @@ for target in x86_64-apple-darwin aarch64-apple-darwin; do
   release_tools_match_receipt "extracted/$archive"
 done
 
-if command -v 7z >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+if command -v unzip >/dev/null 2>&1; then
   bash "$script_dir/package-brit-release.sh" \
     "$fixture_dir/brit.exe" "$fixture_dir/source" \
     brit-max-pure-v0.1.1-x86_64-pc-windows-msvc \
@@ -120,8 +120,28 @@ if command -v 7z >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
   unzip -q brit-max-pure-v0.1.1-x86_64-pc-windows-msvc.zip -d extracted
   release_tools_match_receipt extracted/brit-max-pure-v0.1.1-x86_64-pc-windows-msvc .exe
 else
-  echo "ZIP fixture skipped: 7z or unzip unavailable" >&2
+  echo "ZIP fixture skipped: unzip unavailable" >&2
 fi
+
+# A second producer may have a different uid, umask, time zone and clock.
+for asset in *.tar.gz *.zip; do
+  [ -f "$asset" ] || continue
+  case "$asset" in
+    *.zip) extension=zip ;;
+    *) extension=tar.gz ;;
+  esac
+  base=${asset%.$extension}
+  grep -Fx "archive_format=$extension" "$base/BUILD-INFO.txt"
+  mkdir -p replay
+  cp -R "$base" replay/
+  (
+    cd replay
+    chmod -R go-rwx "$base"
+    touch -t 200101020304 "$base" "$base"/*
+    TZ=Pacific/Honolulu python3 "$script_dir/brit_archive.py" "$base" "$extension"
+    cmp "../$asset" "$asset"
+  )
+done
 
 release_package_rejects_invalid_tool() {
   if bash "$script_dir/package-brit-release.sh" "$fixture_dir/invalid/brit" "$fixture_dir/source" \

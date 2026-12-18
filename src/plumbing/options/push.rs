@@ -52,7 +52,9 @@ pub struct Platform {
     /// Require the remote ref's current value to match before updating.
     ///
     /// Supports `refs/heads/<branch>:<full-expected-oid>` for one explicitly
-    /// selected existing branch. Implicit leases and creation are not supported.
+    /// selected existing branch. A matching lease still requires a fast-forward.
+    /// Unlike Git, Brit keeps this protection even with `--force` or `--no-verify`.
+    /// Implicit leases and creation are not supported.
     ///
     /// `require_equals = true` so that `--force-with-lease` on its own
     /// doesn't greedily consume the next positional argument — git's

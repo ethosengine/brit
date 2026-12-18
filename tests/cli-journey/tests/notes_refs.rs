@@ -52,6 +52,38 @@ fn note(repo: &TestRepo, reference: &str, body: &str) -> Result<()> {
 }
 
 #[test]
+fn divergent_notes_ignore_replacements_and_cached_ancestry() -> Result<()> {
+    for graph in [false, true] {
+        let repo = TestRepo::new("notes-ancestry")?;
+        let remote = bare_remote(&[&repo])?;
+        let spec = format!("{DEVICE}:{DEVICE}");
+        note(&repo, DEVICE, "remote")?;
+        git_ok(repo.path(), &["push", "origin", &spec])?;
+        let before = git_ok(remote.path(), &["rev-parse", DEVICE])?;
+        let old = std::str::from_utf8(&before)?.trim();
+        git_ok(repo.path(), &["update-ref", "-d", DEVICE])?;
+        note(&repo, DEVICE, "independent history")?;
+        let tip = git_ok(repo.path(), &["rev-parse", DEVICE])?;
+        if graph {
+            git_ok(repo.path(), &["commit-graph", "write", "--reachable"])?;
+            note(&repo, DEVICE, "outside the graph")?;
+        }
+        git_ok(
+            repo.path(),
+            &["replace", "--graft", std::str::from_utf8(&tip)?.trim(), old],
+        )?;
+        let output = brit(repo.path(), &["push", "origin", &spec])?;
+        ensure!(
+            !output.status.success() && output.stderr.contains("fast-forward"),
+            "{}",
+            output.stderr
+        );
+        assert_eq!(git_ok(remote.path(), &["rev-parse", DEVICE])?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn notes_transfer_help_describes_the_single_refspec() -> gix_testtools::TestResult {
     let fixture = tempfile::tempdir()?;
     for command in ["fetch", "push"] {

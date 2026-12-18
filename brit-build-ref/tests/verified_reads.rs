@@ -817,12 +817,17 @@ fn find_returns_a_valid_red_attestation() {
 }
 
 #[test]
-fn find_keeps_valid_rows_beside_a_dropped_one_and_ignores_other_closures() {
+fn find_keeps_only_verified_rows_matching_both_step_and_input() {
     let tmp = repo();
     let a = commit(tmp.path(), "a");
     put_build(tmp.path(), STEP, "closure-1", true, &a);
     let b = commit(tmp.path(), "b");
     put_build(tmp.path(), STEP, "closure-2", true, &b);
+    let other = commit(tmp.path(), "same input, different method");
+    put_build(tmp.path(), "gate:other", "closure-1", true, &other);
+    let (other_rows, _) = find(tmp.path(), "gate:other", "closure-1");
+    assert_eq!(other_rows.len(), 1);
+    assert_eq!(other_rows[0]["commit"], other.as_str());
     let t = commit(tmp.path(), "t");
     write_note_bytes(tmp.path(), STEP_REF, &t, b"not json at all");
 

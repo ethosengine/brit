@@ -781,6 +781,9 @@ pub(crate) mod function {
                     gix::progress::Discard,
                     &std::sync::atomic::AtomicBool::new(false),
                     |updates| {
+                        // Local replacement refs must never authorize rewriting a remote tip.
+                        let mut actual = repo.clone();
+                        actual.objects.ignore_replacements = true;
                         if let Some(transfer) = &notes {
                             let [update] = updates else {
                                 return Err(std::io::Error::other(notes_refspec::ONE_REF_FORM).into());
@@ -793,16 +796,8 @@ pub(crate) mod function {
                             {
                                 return Err(std::io::Error::other(notes_refspec::ONE_REF_FORM).into());
                             }
-                            let mut actual = repo.clone();
-                            actual.objects.ignore_replacements = true;
                             if actual.find_header(update.new_oid)?.kind() != gix::object::Kind::Commit {
                                 return Err(std::io::Error::other(format!("notes ref {name} must point to a commit")).into());
-                            }
-                            if !update.old_oid.is_null() && update.old_oid != update.new_oid
-                                && !notes_refspec::is_fast_forward(&actual, update.old_oid, update.new_oid).unwrap_or(false)
-                            {
-                                return Err(FeedbackCode::PushUnverifiedFastForward.because(format!("refusing unverified fast-forward update of {name}"))
-                                    .into());
                             }
                         } else if updates.iter().any(|update| notes_refspec::is_notes(update.remote.as_bstr()))
                         {
@@ -814,8 +809,8 @@ pub(crate) mod function {
                             lease.validate_updates(updates)?;
                         }
                         // Hook bypass and global force never bypass a lease refusal.
-                        // With --ff-only a matching lease still needs a fast-forward.
-                        if notes.is_none() && !opts.force && (lease.is_none() || opts.ff_only) {
+                        // Leases always retain ancestry protection, even under global force.
+                        if notes.is_some() || lease.is_some() || !opts.force {
                             for update in updates.iter().filter(|update| update.old_oid != update.new_oid) {
                                 // A deletion is the furthest a branch can move from a fast-forward.
                                 if opts.ff_only && !update.old_oid.is_null() && update.new_oid.is_null() {
@@ -836,11 +831,9 @@ pub(crate) mod function {
                                     ))
                                     .into());
                                 }
-                                let fast_forward = repo
-                                        .merge_base(update.old_oid, update.new_oid)
-                                        .ok()
-                                        .flatten()
-                                        .is_some_and(|base| base.as_ref() == update.old_oid.as_ref());
+                                let fast_forward =
+                                    notes_refspec::is_fast_forward(&actual, update.old_oid, update.new_oid)
+                                        .unwrap_or(false);
                                 if !fast_forward {
                                     return Err(FeedbackCode::PushUnverifiedFastForward.because(format!(
                                         "refusing unverified fast-forward update of {}; fetch remote history and retry, or use git push for force/refspec policy",

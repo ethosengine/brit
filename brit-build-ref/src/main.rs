@@ -73,6 +73,9 @@ enum TopCommand {
 #[derive(Subcommand)]
 enum DerivationCmd {
     /// Sign a `DerivationRecord` body and store the note; prints its CID.
+    ///
+    /// Signs the exact bytes, including noncanonical input. This proves a key holder's
+    /// assertion. It does not prove execution. Readers must verify before decoding.
     Put {
         /// The device DID whose derivation ref this appends to.
         #[arg(long, env = "BRIT_DEVICE_DID")]
