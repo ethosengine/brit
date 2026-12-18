@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-status"
-version = "0.38.0"
+version = "0.38.1"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "A crate of the gitoxide project dealing with 'git status'-like functionality"
@@ -37,7 +37,7 @@ gix-worktree = { version = "^0.60.0", path = "../gix-worktree", registry = "eloh
 gix-pathspec = { version = "^0.23.0", path = "../gix-pathspec", registry = "elohim" }
 
 gix-dir = { version = "^0.33.0", path = "../gix-dir", registry = "elohim", optional = true }
-gix-diff = { version = "^0.71.0", path = "../gix-diff", registry = "elohim", default-features = false, features = ["blob"], optional = true }
+gix-diff = { version = "^0.71.1", path = "../gix-diff", registry = "elohim", default-features = false, features = ["blob"], optional = true }
 
 filetime = "0.2.29"
 bstr = { version = "1.12.0", default-features = false }
