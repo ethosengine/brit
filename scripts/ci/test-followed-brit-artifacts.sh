@@ -9,7 +9,12 @@ for name in ${!GIT_@}; do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_NAME='Brit Fixture' GIT_AUTHOR_EMAIL=fixture@example.invalid
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-mkdir -p "$fixture/bin" "$fixture/source"
+mkdir -p "$fixture/bin" "$fixture/source/scripts/ci"
+test -x "$script_dir/build-brit-linux.sh"
+cp "$script_dir/build-brit-linux.sh" "$fixture/source/scripts/ci/"
+for tool in gcc-13 rustc; do
+  printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/$tool"
+done
 git -C "$fixture/source" init -q --initial-branch=main
 git -C "$fixture/source" commit -qm fixture --allow-empty
 export SOURCE_SHA
@@ -20,12 +25,14 @@ export GH_REPO=fixture/brit SOURCE_RUN=42 SOURCE_ATTEMPT=2
 cat > "$fixture/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-mkdir -p "$CARGO_TARGET_DIR/release-github"
+[[ " $* " == *" --target x86_64-unknown-linux-gnu "* ]]
+out="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release-github"
+mkdir -p "$out"
 while [ "$#" -gt 0 ]; do
   if [ "$1" = --bin ]; then
     shift
-    printf '#!/bin/sh\nprintf "source HEAD: %%s\\n" "$SOURCE_SHA"\n' > "$CARGO_TARGET_DIR/release-github/$1"
-    chmod +x "$CARGO_TARGET_DIR/release-github/$1"
+    printf '#!/bin/sh\nprintf "source HEAD: %%s\\n" "$SOURCE_SHA"\n' > "$out/$1"
+    chmod +x "$out/$1"
   fi
   shift
 done
