@@ -86,3 +86,9 @@ for workflow in brit-release.yml brit-build-artifacts.yml; do
   ' "$repo_root/.github/workflows/$workflow"
 done
 echo 'cpu-publication-boundary=qualified before candidate upload or release creation'
+
+# The tagged archive and the source build consumed by devices must use one recipe.
+for workflow in brit-release.yml brit-build-artifacts.yml; do
+  test "$(grep -c '^ *bash scripts/ci/build-brit-linux.sh$' "$repo_root/.github/workflows/$workflow")" -eq 1
+done
+bash -n "$repo_root/scripts/ci/build-brit-linux.sh"

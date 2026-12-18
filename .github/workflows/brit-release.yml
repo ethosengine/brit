@@ -113,17 +113,14 @@ jobs:
       - name: Build Brit, companion tools, and the qualified Linux retained-copy helper
         run: |
           set -euo pipefail
-          # C dependencies do not inherit Rust's target CPU. Pin both explicitly.
           if [ "$RUNNER_OS" = Linux ]; then
-            export RUSTFLAGS='-C target-cpu=x86-64-v2' CFLAGS='-march=x86-64-v2'
-          fi
-          cargo build --locked -p brit-cli --bin brit --profile "$PROFILE" \
-            --target "$TARGET" --no-default-features --features "$FEATURE"
-          cargo build --locked -p brit-build-ref -p brit-verify --bin brit-build-ref --bin brit-verify \
-            --profile "$PROFILE" --target "$TARGET"
-          if [ "$RUNNER_OS" = Linux ]; then
-            cargo build --locked -p brit-cli --bin brit-rebase-retained --profile "$PROFILE" \
+            test "$FEATURE" = max-pure && test "$PROFILE" = release-github && test "$TARGET" = x86_64-unknown-linux-gnu || exit 1
+            bash scripts/ci/build-brit-linux.sh
+          else
+            cargo build --locked -p brit-cli --bin brit --profile "$PROFILE" \
               --target "$TARGET" --no-default-features --features "$FEATURE"
+            cargo build --locked -p brit-build-ref -p brit-verify --bin brit-build-ref --bin brit-verify \
+              --profile "$PROFILE" --target "$TARGET"
           fi
       - name: Smoke the built executable on its host
         run: |

@@ -12,7 +12,7 @@ expected object ID from the peer and one explicit branch destination.
 brit push --ff-only --force-with-lease=refs/heads/dev:"$expected" peer HEAD:refs/heads/dev
 ```
 
-Brit checks branch and notes ancestry using the stored commits, ignoring
+Brit checks notes and leased or unforced branch updates using stored commits, ignoring
 local replacement refs and cached graph data. The peer still needs to
 authenticate the proposed head and enforce its own update policy. A bare
 repository test establishes transfer and stale-tip refusal only.
@@ -26,3 +26,11 @@ fixes member order, modes, owners and timestamps so a change of staging
 directory, clock or umask leaves identical payloads reproducible with the
 same compression toolchain. Comparing builds across producers also requires
 comparing the actual executable bytes.
+
+On Linux x86-64 both publication routes use `bash scripts/ci/build-brit-linux.sh`
+from the checkout root with an absolute external `CARGO_TARGET_DIR`. It uses
+Rust 1.100.0, GCC and G++ 13, the x86-64-v2 CPU baseline and one locked
+max-pure build for all four executables. The compiler maps the checkout,
+Cargo home, Rustup home and target directory to stable paths. Compare all
+four binaries in `$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release-github`.
+The system libraries and compiler patch releases still depend on the host.
