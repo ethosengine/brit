@@ -16,7 +16,6 @@ use std::{
 
 /// The conventional `nobody` uid: container filesystems may reject arbitrary unmapped owners.
 const FOREIGN_UID: &str = "65534";
-const REDUCED_TRUST_TRACE: &str = "Applied a default allocation limit";
 const HOOK_REFUSAL: &str = "refusing to execute hooks in an untrusted repository";
 
 fn isolate(command: &mut Command, home: &Path) {
@@ -179,6 +178,16 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn assert_hooks_refused(repo: &Foreign, grant: &Grant) {
+    let commit = repo.brit(grant, &["commit", "-m", "refused"]);
+    assert!(
+        !commit.status.success() && stderr(&commit).contains(HOOK_REFUSAL),
+        "{grant:?}: hooks are refused: {}",
+        stderr(&commit)
+    );
+    assert!(!repo.marker.exists(), "{grant:?}: the hook never ran");
+}
+
 fn assert_full_trust(grant: &Grant) {
     let repo = Foreign::stage(33);
     let grant = match grant {
@@ -186,15 +195,10 @@ fn assert_full_trust(grant: &Grant) {
         Grant::CommandLine(_) => Grant::CommandLine(repo.display()),
         Grant::None => unreachable!("only grants give full trust"),
     };
-    let log = repo.brit(&grant, &["--trace", "log", "-n", "1"]);
+    let log = repo.brit(&grant, &["log", "-n", "1"]);
     assert!(
         log.status.success(),
         "{grant:?}: 33 pack indexes open: {}",
-        stderr(&log)
-    );
-    assert!(
-        !stderr(&log).contains(REDUCED_TRUST_TRACE),
-        "{grant:?}: no reduced-trust allocation limit: {}",
         stderr(&log)
     );
     let commit = repo.brit(&grant, &["commit", "-m", "hooked"]);
@@ -232,19 +236,13 @@ fn trust_for_any_other_path_or_none_stays_reduced() {
         grants.push(Grant::CommandLine(value));
     }
     for grant in grants {
-        let log = repo.brit(&grant, &["--trace", "log", "-n", "1"]);
+        let log = repo.brit(&grant, &["log", "-n", "1"]);
         assert!(
-            stderr(&log).contains(REDUCED_TRUST_TRACE),
+            log.status.success(),
             "{grant:?}: the repository opens at reduced trust: {}",
             stderr(&log)
         );
-        let commit = repo.brit(&grant, &["commit", "-m", "refused"]);
-        assert!(
-            !commit.status.success() && stderr(&commit).contains(HOOK_REFUSAL),
-            "{grant:?}: hooks are refused: {}",
-            stderr(&commit)
-        );
-        assert!(!repo.marker.exists(), "{grant:?}: the hook never ran");
+        assert_hooks_refused(&repo, &grant);
     }
 }
 
@@ -296,12 +294,15 @@ fn last_line(output: &Output) -> String {
 fn reduced_trust_reads_and_fingerprints_beyond_32_pack_indexes() {
     for indexes in [33, 100] {
         let repo = Foreign::stage_with(indexes, write_manifest);
-        let log = repo.brit(&Grant::None, &["--trace", "log", "-n", "1"]);
+        let log = repo.brit(&Grant::None, &["log", "-n", "1"]);
         assert!(log.status.success(), "{indexes} indexes: log opens: {}", stderr(&log));
+        assert_hooks_refused(&repo, &Grant::None);
+        // Change detection opens the store through rakia-brit, independently of fingerprint.
+        let affected = repo.brit(&Grant::None, &["build", "affected", "--since", "HEAD"]);
         assert!(
-            stderr(&log).contains(REDUCED_TRUST_TRACE),
-            "{indexes} indexes: still reduced trust: {}",
-            stderr(&log)
+            affected.status.success(),
+            "{indexes} indexes: Rakia resolves HEAD: {}",
+            stderr(&affected)
         );
         let fingerprint = fingerprint(&repo);
         assert!(

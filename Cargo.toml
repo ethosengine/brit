@@ -573,3 +573,7 @@ cargo-machete = "0.9.1"
 cargo-auditable = "0.7.6"
 just = "1.58.0"
 cargo-diet = "1.2.7"
+
+# Use Brit’s Gix for the crates.io dependency of rakia-brit as well.
+[patch.crates-io]
+gix = { path = "gix" }

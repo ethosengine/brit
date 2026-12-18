@@ -39,13 +39,10 @@ eprfs-storage = { version = "=0.3.4", registry = "elohim" }
 tokio = { version = "1", features = ["rt"] }
 brit-graph = { version = "0.2.16", registry = "elohim", path = "../brit-graph", features = ["repo"] }
 gitoxide = { version = "^0.62.0", registry = "elohim", path = "..", default-features = false }
-# rakia lives in a separate repo (ethosengine/rakia) and is published to the
-# internal Nexus registry by rakia's own pipeline. Consumed here as a registry
-# dependency so brit's standalone CI can resolve it. For monorepo development
-# against a local rakia checkout, a `paths` override in .cargo/config.toml
-# redirects these to ../rakia (and is silently ignored where it's absent).
-rakia-core = { version = "0.1.2", registry = "elohim" }
-rakia-brit = { version = "0.1.2", registry = "elohim" }
+# Rakia publishes both crates together to Nexus. Version 0.1.3 is the first
+# adapter compatible with the workspace Gix 0.91 API.
+rakia-core = { version = "0.1.3", registry = "elohim" }
+rakia-brit = { version = "0.1.3", registry = "elohim" }
 
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
