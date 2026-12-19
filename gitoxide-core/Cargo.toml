@@ -4,7 +4,7 @@ lints.workspace = true
 name = "gitoxide-core"
 description = "The library implementing all capabilities of the gitoxide CLI"
 repository = "https://github.com/GitoxideLabs/gitoxide"
-version = "0.65.2"
+version = "0.65.3"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 license = "MIT OR Apache-2.0"
 edition = "2024"
@@ -62,9 +62,9 @@ gix-sequencer = { version = "^0.0.1", path = "../gix-sequencer", registry = "elo
 anyhow = "1.0.102"
 gix-config-value = { version = "^0.21.7", path = "../gix-config-value", registry = "elohim" }
 # deselect everything else (like "performance") as this should be controllable by the parent application.
-gix = { version = "^0.91.1", path = "../gix", registry = "elohim", default-features = false, features = ["unstable", "fsck", "anyhow", "merge", "blob-diff", "blame", "revision", "mailmap", "excludes", "attributes", "worktree-mutation", "credentials", "interrupt", "status", "dirwalk", "command", "notify", "fsmonitor-daemon"] }
+gix = { version = "^0.91.2", path = "../gix", registry = "elohim", default-features = false, features = ["unstable", "fsck", "anyhow", "merge", "blob-diff", "blame", "revision", "mailmap", "excludes", "attributes", "worktree-mutation", "credentials", "interrupt", "status", "dirwalk", "command", "notify", "fsmonitor-daemon"] }
 gix-pack = { version = "^0.78.1", path = "../gix-pack", registry = "elohim", default-features = false, features = ["pack-cache-lru-dynamic", "pack-cache-lru-static", "generate", "streaming-input"] }
-gix-transport = { version = "^0.63.0", path = "../gix-transport", registry = "elohim", default-features = false }
+gix-transport = { version = "^0.63.1", path = "../gix-transport", registry = "elohim", default-features = false }
 gix-archive = { version = "^0.40.0", path = "../gix-archive", registry = "elohim", optional = true, features = ["tar", "tar_gz"] }
 gix-status = { version = "^0.38.1", path = "../gix-status", registry = "elohim" }
 gix-fsck = { version = "^0.28.0", path = "../gix-fsck", registry = "elohim" }

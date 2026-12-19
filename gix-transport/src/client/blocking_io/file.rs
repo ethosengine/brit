@@ -271,6 +271,40 @@ fn supervise_stderr(
 }
 
 impl client::blocking_io::Transport for SpawnProcessOnDemand {
+    fn finish_receive(&mut self) {
+        use std::time::{Duration, Instant};
+
+        if self.ssh_cmd.is_some() {
+            return;
+        }
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Status precedes post-receive and quarantine cleanup. Drain trailing
+        // sidebands so a verbose hook cannot fill the pipe. A descendant can
+        // inherit stdout, so never wait for EOF on the calling thread.
+        let (mut stdout, stdin) = connection.into_inner();
+        drop(stdin);
+        let _drain = std::thread::Builder::new().spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if start.elapsed() < Duration::from_secs(2) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    child.kill().ok();
+                    child.wait().ok();
+                    return;
+                }
+            }
+        }
+    }
+
     fn handshake<'a>(
         &mut self,
         service: Service,
@@ -371,6 +405,38 @@ pub fn connect(
 mod tests {
     mod local {
         use crate::{Protocol, Service, client::blocking_io::file::SpawnProcessOnDemand};
+
+        #[cfg(unix)]
+        #[test]
+        fn unfinished_receives_cancel_immediately_and_completed_ones_have_a_deadline() -> std::io::Result<()> {
+            use std::{process::Stdio, time::Instant};
+
+            use crate::client::{blocking_io::Transport, git::blocking_io::Connection};
+
+            for complete in [false, true] {
+                let mut transport = SpawnProcessOnDemand::new_local("/repo".into(), Protocol::V1, false);
+                let mut child = std::process::Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                transport.connection = Some(Connection::new_for_spawned_process(
+                    Box::new(child.stdout.take().expect("piped")),
+                    child.stdin.take().expect("piped"),
+                    Protocol::V1,
+                    transport.path.clone(),
+                    false,
+                ));
+                transport.child = Some(child);
+                let start = Instant::now();
+                if complete {
+                    transport.finish_receive();
+                }
+                drop(transport);
+                assert!(start.elapsed().as_secs() < if complete { 8 } else { 2 });
+            }
+            Ok(())
+        }
 
         #[test]
         fn fallback_command_prefers_the_core_dir_program_and_can_always_run_git_itself() {

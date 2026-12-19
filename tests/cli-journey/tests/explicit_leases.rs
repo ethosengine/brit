@@ -599,3 +599,37 @@ fn fast_forward_packs_real_objects_despite_replacements() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn completed_receive_releases_quarantine_before_returning() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (repo, remote, old, _) = fixture()?;
+    git(repo.path(), &["reset", "--hard", &old])?;
+    repo.commit_file("proposal", "new objects")?;
+    let hook = remote.path().join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\ncat >/dev/null\nexit 1\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    let lease = format!("--force-with-lease=refs/heads/main:{old}");
+    let args = ["--ff-only", lease.as_str(), "origin", "main:refs/heads/main"];
+    for _ in 0..3 {
+        let diagnostic = push(repo.path(), false, &args, false)?;
+        ensure!(diagnostic.contains("pre-receive hook declined"), "{diagnostic}");
+        ensure!(git(remote.path(), &["rev-parse", "main"])? == old);
+        for entry in fs::read_dir(remote.path().join("objects"))? {
+            ensure!(!entry?.file_name().to_string_lossy().starts_with("tmp_objdir-incoming-"));
+        }
+    }
+    fs::remove_file(hook)?;
+    let post = remote.path().join("hooks/post-receive");
+    fs::write(
+        &post,
+        "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=65536 count=16 2>/dev/null || exit 1\ntouch finished\n",
+    )?;
+    fs::set_permissions(&post, fs::Permissions::from_mode(0o755))?;
+    push(repo.path(), false, &args, true)?;
+    ensure!(remote.path().join("finished").exists());
+    ensure!(git(remote.path(), &["rev-parse", "main"])? == repo.head_id()?);
+    Ok(())
+}

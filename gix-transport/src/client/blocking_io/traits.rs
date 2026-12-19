@@ -26,6 +26,9 @@ pub struct SetServiceResponse<'a> {
 /// Thus the consumer of this trait will not have to deal with packet lines at all.
 /// **Note that**  whenever a `Read` trait or `Write` trait is produced, it must be exhausted.
 pub trait Transport: TransportWithoutIO {
+    /// Allow a local receiver to finish after a complete push status report, including rejection.
+    fn finish_receive(&mut self) {}
+
     /// Initiate connection to the given service and send the given `extra_parameters` along with it.
     ///
     /// `extra_parameters` are interpreted as `key=value` pairs if the second parameter is `Some` or as `key`
@@ -74,6 +77,10 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
     ) -> Result<RequestWriter<'_>, Error> {
         self.deref_mut().request(write_mode, on_into_read, trace)
     }
+
+    fn finish_receive(&mut self) {
+        self.deref_mut().finish_receive();
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for &mut T {
@@ -92,6 +99,10 @@ impl<T: Transport + ?Sized> Transport for &mut T {
         trace: bool,
     ) -> Result<RequestWriter<'_>, Error> {
         self.deref_mut().request(write_mode, on_into_read, trace)
+    }
+
+    fn finish_receive(&mut self) {
+        self.deref_mut().finish_receive();
     }
 }
 

@@ -206,7 +206,11 @@ mod blocking {
         // timeout, refused or reset connection) for the reader; a process transport
         // leaves the remote's last words on stdout. Prefer the remote's own report.
         match (written, parse_report(&mut reader)) {
-            (_, Ok(report)) => Ok(Outcome { report }),
+            (_, Ok(report)) => {
+                drop(reader);
+                transport.finish_receive();
+                Ok(Outcome { report })
+            }
             (Ok(()), Err(err)) => Err(err),
             // A streamed HTTP body loses its cause inside the client; say so rather than
             // passing the dropped channel off as the reason.

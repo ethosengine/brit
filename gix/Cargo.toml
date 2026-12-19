@@ -5,7 +5,7 @@ name = "gix"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 description = "Interact with git repositories just like git would"
 license = "MIT OR Apache-2.0"
-version = "0.91.1"
+version = "0.91.2"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 edition = "2024"
 include = ["/src/**/*", "/LICENSE-*"]
@@ -490,8 +490,8 @@ gix-archive = { version = "^0.40.0", path = "../gix-archive", registry = "elohim
 gix-blame = { version = "^0.21.1", path = "../gix-blame", registry = "elohim", optional = true }
 
 # For communication with remotes
-gix-protocol = { version = "^0.69.1", path = "../gix-protocol", registry = "elohim" }
-gix-transport = { version = "^0.63.0", path = "../gix-transport", registry = "elohim", optional = true }
+gix-protocol = { version = "^0.69.2", path = "../gix-protocol", registry = "elohim" }
+gix-transport = { version = "^0.63.1", path = "../gix-transport", registry = "elohim", optional = true }
 
 # Just to get the progress-tree feature
 prodash = { version = "31.0.1", optional = true, features = ["progress-tree"] }
