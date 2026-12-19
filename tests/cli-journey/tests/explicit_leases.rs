@@ -578,3 +578,24 @@ fn cached_ancestry_alone_cannot_authorize_a_leased_branch_or_notes_update() -> R
     }
     Ok(())
 }
+
+#[test]
+fn fast_forward_packs_real_objects_despite_replacements() -> Result<()> {
+    for leased in [false, true] {
+        let (repo, remote, old, _) = fixture()?;
+        let other = repo.head_id()?;
+        git(repo.path(), &["reset", "--hard", &old])?;
+        let tip = repo.commit_file("real", "real work")?;
+        git(repo.path(), &["replace", &tip, &other])?;
+        let expected = lease(&old);
+        let mut args = vec!["--ff-only", "origin", "main:refs/heads/main"];
+        if leased {
+            args.insert(0, &expected);
+        }
+        push(repo.path(), false, &args, true)?;
+        assert_eq!(git(remote.path(), &["rev-parse", "refs/heads/main"])?, tip);
+        assert_eq!(git(remote.path(), &["show", "refs/heads/main:real"])?, "real work");
+        git(remote.path(), &["fsck", "--strict"])?;
+    }
+    Ok(())
+}

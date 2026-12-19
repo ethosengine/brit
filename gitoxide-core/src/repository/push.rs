@@ -240,7 +240,7 @@ pub(crate) mod function {
     const POST_HOOK_GUARD_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
     pub fn push<P>(
-        repo: gix::Repository,
+        mut repo: gix::Repository,
         _progress: P,
         _out: impl std::io::Write,
         _err: impl std::io::Write,
@@ -250,6 +250,10 @@ pub(crate) mod function {
         P: gix::NestedProgress,
         P::SubProgress: 'static,
     {
+        // The remote needs the objects named by the update, even when local
+        // replacement refs change the visible history. Use the same object
+        // view for ref resolution, ancestry checks and pack construction.
+        repo.objects.ignore_replacements = true;
         if notes_refspec::single(&opts.ref_specs)?.is_some() {
             if opts.delete {
                 anyhow::bail!(FeedbackCode::PushDeletion.because(notes_refspec::ONE_REF_FORM));
@@ -781,9 +785,6 @@ pub(crate) mod function {
                     gix::progress::Discard,
                     &std::sync::atomic::AtomicBool::new(false),
                     |updates| {
-                        // Local replacement refs must never authorize rewriting a remote tip.
-                        let mut actual = repo.clone();
-                        actual.objects.ignore_replacements = true;
                         if let Some(transfer) = &notes {
                             let [update] = updates else {
                                 return Err(std::io::Error::other(notes_refspec::ONE_REF_FORM).into());
@@ -796,7 +797,7 @@ pub(crate) mod function {
                             {
                                 return Err(std::io::Error::other(notes_refspec::ONE_REF_FORM).into());
                             }
-                            if actual.find_header(update.new_oid)?.kind() != gix::object::Kind::Commit {
+                            if repo.find_header(update.new_oid)?.kind() != gix::object::Kind::Commit {
                                 return Err(std::io::Error::other(format!("notes ref {name} must point to a commit")).into());
                             }
                         } else if updates.iter().any(|update| notes_refspec::is_notes(update.remote.as_bstr()))
@@ -832,7 +833,7 @@ pub(crate) mod function {
                                     .into());
                                 }
                                 let fast_forward =
-                                    notes_refspec::is_fast_forward(&actual, update.old_oid, update.new_oid)
+                                    notes_refspec::is_fast_forward(&repo, update.old_oid, update.new_oid)
                                         .unwrap_or(false);
                                 if !fast_forward {
                                     return Err(FeedbackCode::PushUnverifiedFastForward.because(format!(
