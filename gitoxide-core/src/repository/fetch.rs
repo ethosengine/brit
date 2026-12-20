@@ -338,12 +338,29 @@ pub(crate) mod function {
         if !output.status.success() {
             return None;
         }
-        let data: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-        let standing = data.get("standing")?;
-        if standing.pointer("/roster/via")?.as_str()? != "bound" {
-            return None;
+        standing_device(&output.stdout)
+    }
+
+    fn standing_device(bytes: &[u8]) -> Option<String> {
+        // epr resolves this DID from the local key. The optional roster
+        // describes the human's standing, not which device owns the ref.
+        let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        Some(data.pointer("/standing/device")?.as_str()?.to_owned())
+    }
+
+    #[test]
+    fn local_device_is_independent_of_human_standing_basis() {
+        for standing in [
+            serde_json::json!({"device": "did:key:zAlice"}),
+            serde_json::json!({"device": "did:key:zAlice", "roster": {"via":"bound"}}),
+            serde_json::json!({"device": "did:key:zAlice", "roster": {"via":"chain-root"}}),
+        ] {
+            let bytes = serde_json::json!({"standing": standing}).to_string();
+            assert_eq!(standing_device(bytes.as_bytes()).as_deref(), Some("did:key:zAlice"));
         }
-        Some(standing.get("device")?.as_str()?.to_owned())
+        for missing in [b"invalid".as_slice(), br#"{"standing":null}"#, br#"{"standing":{}}"#] {
+            assert_eq!(standing_device(missing), None);
+        }
     }
 
     fn protect_derivation(name: &[u8], device: impl FnOnce() -> Option<String>) -> gix::Result<()> {
