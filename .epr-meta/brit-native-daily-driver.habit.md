@@ -363,3 +363,5 @@ DELTA 2026-12-19 (RED preserved). Published 0.4.2 left a quarantine after a leas
 DELTA 2026-12-19 (RED preserved). Main 83e7c2c1 passed Tests pass but Nexus refused the changed Cargo.lock in gix-fs 1.0.4. Restoring the three unrelated resolution changes from 0502d5fb made the locked gix-fs payload equivalent under publish_brit.py. Publication and the isolated consumer still require main CI.
 
 DELTA 2026-12-20 (RED preserved). A future derivation frame with an added field failed the hold test at 8cc1150d. Epoch-first dispatch passed all 12 derivation ref tests including strict rejection of unsigned frame extensions. All 176 brit-epr tests and all-target Clippy passed locally.
+
+DELTA 2026-12-20 (RED preserved). Derivation fetch refuses an unbound or matching device and skips identity lookup for other notes. The duplicate epoch vector and all 177 brit-epr tests passed. All 69 gitoxide-core library tests and Clippy passed with sha1, blocking-client and serde. Without serde the library tests also passed and Clippy found two pre-existing index/entries.rs warnings.

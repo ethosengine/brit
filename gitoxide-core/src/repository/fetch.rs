@@ -326,6 +326,60 @@ pub(crate) mod function {
     use super::Options;
     use crate::{OutputFormat, repository::notes_refspec};
 
+    // The repository signer identifies the producer. The device standing
+    // identifies the ref Ark appends to, independently of that signing key.
+    fn bound_device(repo: &gix::Repository) -> Option<String> {
+        let root = repo.workdir()?;
+        let output = std::process::Command::new("epr")
+            .current_dir(root)
+            .args(["actor", "current", "--device", "--json", "--root", "."])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let standing = data.get("standing")?;
+        if standing.pointer("/roster/via")?.as_str()? != "bound" {
+            return None;
+        }
+        Some(standing.get("device")?.as_str()?.to_owned())
+    }
+
+    fn protect_derivation(name: &[u8], device: impl FnOnce() -> Option<String>) -> gix::Result<()> {
+        // The ref store may live on a case-insensitive filesystem.
+        let folded = name.to_ascii_lowercase();
+        let Some(target) = folded
+            .strip_prefix(b"refs/notes/brit/devices/")
+            .and_then(|n| n.strip_suffix(b"/derivation"))
+        else {
+            return Ok(());
+        };
+        let Some(did) = device().filter(|value| {
+            value
+                .strip_prefix("did:key:z")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+        }) else {
+            bail!(validation("derivation fetch requires a bound local device"));
+        };
+        let own = did.replace(':', "%3A");
+        if target.eq_ignore_ascii_case(own.as_bytes()) {
+            bail!(validation("cannot fetch into this device's derivation ref"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn derivation_fetch_requires_a_different_bound_device() {
+        let target = b"refs/notes/brit/devices/did%3Akey%3AzAlice/derivation";
+        for did in [None, Some(""), Some("unknown"), Some("did:key:zAlice")] {
+            assert!(protect_derivation(target, || did.map(str::to_owned)).is_err());
+        }
+        assert!(protect_derivation(&target.to_ascii_uppercase(), || Some("did:key:zAlice".into())).is_err());
+        assert!(protect_derivation(target, || Some("did:key:zBob".into())).is_ok());
+        assert!(protect_derivation(b"refs/notes/brit/devices/did%3Akey%3AzAlice/build/gate", || panic!()).is_ok());
+    }
+
     pub fn fetch<P>(
         repo: gix::Repository,
         mut progress: P,
@@ -392,6 +446,7 @@ pub(crate) mod function {
                     "notes fetch requires complete history and accepts no depth options"
                 ));
             }
+            protect_derivation(name.as_bstr(), || bound_device(&repo))?;
             let res = fetch_notes(&repo, remote_selector, name.as_ref(), dry_run, &mut progress)?;
             if handshake_info {
                 writeln!(out, "Handshake Information\n\t{:?}", res.handshake).or_error()?;

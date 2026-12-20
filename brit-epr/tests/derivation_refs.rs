@@ -279,3 +279,18 @@ fn current_frame_rejects_unsigned_ext_and_unknown_fields() {
     let cid = mgr.put_derivation_note(DEVICE, KEY, &note).unwrap();
     assert!(matches!(mgr.get_derivation_note(DEVICE, KEY, &cid).unwrap(), Lookup::Verified(back) if back == note));
 }
+
+#[test]
+fn repeated_epoch_is_invalid_even_when_the_first_epoch_is_unknown() {
+    let tmp = repo();
+    let mgr = BritRefManager::new(tmp.path()).unwrap();
+    let note = DerivationNote::sign(b"body".to_vec(), &key(&tmp));
+    let mut bytes = serde_ipld_dagcbor::to_vec(&note).unwrap();
+    bytes.splice(..1, [0xa6, 0x65, b'e', b'p', b'o', b'c', b'h', 9]);
+    let cid = brit_epr::engine::cid::BritCid::compute(&bytes).to_string();
+    plant(tmp.path(), &cid, &bytes);
+    assert!(matches!(
+        mgr.get_derivation_note(DEVICE, KEY, &cid).unwrap(),
+        Lookup::Unverifiable { .. }
+    ));
+}

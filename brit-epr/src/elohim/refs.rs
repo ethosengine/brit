@@ -455,7 +455,8 @@ fn derivation_segment(ref_name: &str, what: &str, segment: &str) -> Result<(), R
 
 /// A derivation note: strict dag-cbor decode, stored bytes equal to their canonical encoding,
 /// the CID recomputed over them, and the signature over the body as stored. An epoch or scheme
-/// this reader does not implement is held.
+/// this reader does not implement is held. An unknown epoch is held before
+/// checking its storage path, since its CID rules may differ.
 fn read_derivation(bytes: &[u8], cid: &str) -> Admission<DerivationNote> {
     // Dispatch before checking the current frame's fields. Extensions belong
     // inside the signed body. At this epoch even an unsigned frame-level ext
