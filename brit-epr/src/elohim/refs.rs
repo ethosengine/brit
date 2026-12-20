@@ -32,7 +32,7 @@ use crate::{
         build::{BuildBody, BuildNote},
         covenant::{decode_covenant_record, CovenantClause, CovenantClauseKind, CovenantRecord},
         deploy::{DeployBody, DeployNote},
-        derivation::{DerivationCheck, DerivationNote},
+        derivation::{DerivationCheck, DerivationNote, DERIVATION_NOTE_EPOCH},
         note::{decode_note, peek_epoch, Decoded, NoteBody, VersionedNote},
         validation::{ValidationBody, ValidationNote},
     },
@@ -457,6 +457,26 @@ fn derivation_segment(ref_name: &str, what: &str, segment: &str) -> Result<(), R
 /// the CID recomputed over them, and the signature over the body as stored. An epoch or scheme
 /// this reader does not implement is held.
 fn read_derivation(bytes: &[u8], cid: &str) -> Admission<DerivationNote> {
+    // Dispatch before checking the current frame's fields. Extensions belong
+    // inside the signed body. At this epoch even an unsigned frame-level ext
+    // would give the same signed body another stored identity.
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        epoch: u16,
+    }
+    match serde_ipld_dagcbor::from_slice::<Frame>(bytes) {
+        Ok(Frame { epoch }) if epoch != DERIVATION_NOTE_EPOCH => {
+            return Admission::Held {
+                reason: HeldReason::Epoch(epoch),
+            };
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Admission::Invalid {
+                reason: format!("derivation epoch does not decode: {e}"),
+            }
+        }
+    }
     let note: DerivationNote = match serde_ipld_dagcbor::from_slice(bytes) {
         Ok(note) => note,
         Err(e) => {

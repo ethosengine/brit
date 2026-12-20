@@ -361,3 +361,5 @@ DELTA 2026-12-18 (RED preserved). Station C candidate keeps ancestry protection 
 DELTA 2026-12-19 (RED preserved). Published 0.4.2 left a quarantine after a leased pre-receive refusal. The 0.4.3 working build passed three consecutive refusals with the ref unchanged, then completed a 1 MiB post-receive write and advanced the ref. The independent private fixture also passed locally. Cross-device qualification remains open.
 
 DELTA 2026-12-19 (RED preserved). Main 83e7c2c1 passed Tests pass but Nexus refused the changed Cargo.lock in gix-fs 1.0.4. Restoring the three unrelated resolution changes from 0502d5fb made the locked gix-fs payload equivalent under publish_brit.py. Publication and the isolated consumer still require main CI.
+
+DELTA 2026-12-20 (RED preserved). A future derivation frame with an added field failed the hold test at 8cc1150d. Epoch-first dispatch passed all 12 derivation ref tests including strict rejection of unsigned frame extensions. All 176 brit-epr tests and all-target Clippy passed locally.

@@ -237,3 +237,45 @@ fn appends_under_another_key_keep_every_earlier_key() {
         Lookup::Verified(_)
     ));
 }
+
+#[test]
+fn future_frame_with_an_extra_field_is_held_before_strict_decode() {
+    let tmp = repo();
+    let mgr = BritRefManager::new(tmp.path()).unwrap();
+    let mut note = DerivationNote::sign(b"body".to_vec(), &key(&tmp));
+    note.epoch = 9;
+    let mut bytes = serde_ipld_dagcbor::to_vec(&note).unwrap();
+    // Canonical six-entry map with a new one-letter field before "key".
+    assert_eq!(bytes[0], 0xa5);
+    bytes.splice(..1, [0xa6, 0x61, b'x', 1]);
+    let cid = brit_epr::engine::cid::BritCid::compute(&bytes).to_string();
+    plant(tmp.path(), &cid, &bytes);
+    assert!(matches!(
+        mgr.get_derivation_note(DEVICE, KEY, &cid).unwrap(),
+        Lookup::Held {
+            reason: HeldReason::Epoch(9),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn current_frame_rejects_unsigned_ext_and_unknown_fields() {
+    let tmp = repo();
+    let mgr = BritRefManager::new(tmp.path()).unwrap();
+    let k = key(&tmp);
+    let note = DerivationNote::sign(b"body".to_vec(), &k);
+    for field in [b"ext", b"foo"] {
+        let mut bytes = serde_ipld_dagcbor::to_vec(&note).unwrap();
+        bytes.splice(..1, [0xa6, 0x63, field[0], field[1], field[2], 0xa0]);
+        let cid = brit_epr::engine::cid::BritCid::compute(&bytes).to_string();
+        plant(tmp.path(), &cid, &bytes);
+        assert!(matches!(
+            mgr.get_derivation_note(DEVICE, KEY, &cid).unwrap(),
+            Lookup::Unverifiable { .. }
+        ));
+    }
+    // An unrelated invalid entry cannot occupy the valid note's own path.
+    let cid = mgr.put_derivation_note(DEVICE, KEY, &note).unwrap();
+    assert!(matches!(mgr.get_derivation_note(DEVICE, KEY, &cid).unwrap(), Lookup::Verified(back) if back == note));
+}
