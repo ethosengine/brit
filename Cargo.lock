@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "brit-build-ref"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "brit-epr",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "brit-cli"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anstream",
  "anyhow",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "brit-epr"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "blake3",
  "cid",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "brit-graph"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "brit-epr",
  "gix",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide"
-version = "0.62.3"
+version = "0.62.4"
 dependencies = [
  "anstream",
  "anyhow",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide-core"
-version = "0.65.3"
+version = "0.65.4"
 dependencies = [
  "anyhow",
  "async-io",

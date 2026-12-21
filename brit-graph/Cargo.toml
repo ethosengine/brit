@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "brit-graph"
-version = "0.2.18"
+version = "0.2.19"
 description = "EPR-native graph engine — DAG construction, affected tracking, topological planning"
 repository = "https://github.com/ethosengine/brit"
 authors = ["Matthew Dowell <matthew@ethosengine.com>"]
@@ -14,7 +14,7 @@ rust-version = "1.100"
 doctest = false
 
 [dependencies]
-brit-epr = { version = "0.2.13", registry = "elohim", path = "../brit-epr", default-features = false }
+brit-epr = { version = "0.2.14", registry = "elohim", path = "../brit-epr", default-features = false }
 # Step-glob meaning is globset's glob-to-regex translation; the pinned-regex
 # unit test (step_glob_settings_pin_an_escaped_pattern) notices a change on upgrade.
 globset = { version = "0.4.19", optional = true }
