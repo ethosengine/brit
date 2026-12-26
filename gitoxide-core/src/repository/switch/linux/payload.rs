@@ -394,7 +394,7 @@ pub(super) fn store(repo: &gix::Repository, state: &mut Manifest, mut source: Sp
             metadata.is_file()
                 && metadata.nlink() == 1
                 && metadata.uid() == fs::metadata(&root)?.uid()
-                && metadata.mode() & 0o077 == 0,
+                && super::transaction::owner_only(&metadata),
             "foreign checkout pack"
         );
         let offset = metadata.len();

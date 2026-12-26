@@ -103,6 +103,11 @@ pub(super) fn decode(bytes: &[u8], mut read: impl FnMut(&str) -> Result<Vec<u8>>
     Ok(state)
 }
 
+/// Whether neither the group nor others have any permission: the lowest six mode bits are clear.
+pub(super) fn owner_only(metadata: &fs::Metadata) -> bool {
+    metadata.mode().trailing_zeros() >= 6
+}
+
 pub(super) fn member(root: &Path, name: &str) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -110,7 +115,7 @@ pub(super) fn member(root: &Path, name: &str) -> Result<fs::File> {
         .open(root.join(name))?;
     let m = file.metadata()?;
     ensure!(
-        m.is_file() && m.uid() == fs::metadata(root)?.uid() && m.mode() & 0o077 == 0 && m.nlink() == 1,
+        m.is_file() && m.uid() == fs::metadata(root)?.uid() && owner_only(&m) && m.nlink() == 1,
         "unsafe private checkout member {name}"
     );
     Ok(file)
