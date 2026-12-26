@@ -770,7 +770,8 @@ mod linux {
 
         #[test]
         fn directory_gap_is_recoverable_in_both_directions() -> Result<()> {
-            for directory_first in [false, true] {
+            // `started`: the marker is durable, and the original is still in place.
+            for (directory_first, started) in [(false, false), (true, false), (false, true), (true, true)] {
                 for abort in [false, true] {
                     let repo = TestRepo::new("transition-gap")?;
                     let root = repo.path();
@@ -784,14 +785,16 @@ mod linux {
                     git(root, &["rm", "-r", "shape"])?;
                     repo.commit_file(destination, "target\n")?;
                     git(root, &["switch", "main"])?;
-                    let point = if directory_first {
+                    let point = if started {
+                        "transition-started"
+                    } else if directory_first {
                         "file-published#2"
                     } else {
                         "file-published"
                     };
                     let mut paused = pause(root, &["switch", "destination"], point)?;
                     interrupt(&mut paused, "-KILL")?;
-                    ensure!(!root.join("shape").exists());
+                    assert_eq!(root.join("shape").exists(), started);
                     success(root, &["switch", if abort { "--abort" } else { "--continue" }])?;
                     assert_eq!(
                         fs::read_to_string(root.join(if abort { source } else { destination }))?,
@@ -918,7 +921,10 @@ mod linux {
             ] {
                 let (small_ix, small) = measure(args, 1000, 50)?;
                 let (big_ix, big) = measure(args, 4000, 50)?;
-                ensure!(big <= small + 5 * (big_ix - small));
+                ensure!(
+                    big <= small + 5 * (big_ix - small_ix),
+                    "index {small_ix} to {big_ix} bytes, writes {small} to {big}"
+                );
                 let (_, twice) = measure(args, 1000, 100)?;
                 ensure!(twice <= small + 50 * 2048);
                 let (_, base) = measure(args, 400, 5)?;
