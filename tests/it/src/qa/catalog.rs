@@ -140,6 +140,24 @@ pub fn tasks(metadata: &Value, selection: &Value, platform: &str) -> Result<Vec<
     Ok(tasks)
 }
 
+/// The channel `rust-toolchain.toml` names.
+fn pinned_toolchain() -> Result<&'static str> {
+    include_str!("../../../../rust-toolchain.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("channel = \"")?.strip_suffix('"'))
+        .ok_or_raise(|| message("rust-toolchain.toml needs a channel"))
+}
+
+/// Run `commands` on the pinned toolchain. Brit: checks that deny warnings would otherwise fail
+/// every change from the day a stable release adds a lint; raising the pin adopts new lints.
+fn pinned(mut commands: Vec<Command>) -> Result<Vec<Command>> {
+    let toolchain = pinned_toolchain()?;
+    for command in &mut commands {
+        command.env.insert("RUSTUP_TOOLCHAIN".into(), toolchain.into());
+    }
+    Ok(commands)
+}
+
 fn unfiltered_tasks(metadata: &Value, selection: &Value, platform: &str) -> Result<Vec<Task>> {
     let (os, arch) = parts(platform)?;
     // Validate even empty selections before adding mandatory policy checks.
@@ -259,7 +277,7 @@ fn unfiltered_tasks(metadata: &Value, selection: &Value, platform: &str) -> Resu
         return Ok(out);
     }
     // Clippy performs the default compilation check too; do not schedule cargo check again.
-    out.push(Task::new("lint", "lint", &["lint", "check"], core("lint")?));
+    out.push(Task::new("lint", "lint", &["lint", "check"], pinned(core("lint")?)?));
     let checks = core("feature-checks")?;
     if !checks.is_empty() {
         out.push(Task::new("feature-builds", "features", &["check"], checks));
@@ -362,7 +380,7 @@ fn unfiltered_tasks(metadata: &Value, selection: &Value, platform: &str) -> Resu
     }
     let docs = core("docs")?;
     if !docs.is_empty() {
-        out.push(Task::new("docs", "docs", &["docs"], docs));
+        out.push(Task::new("docs", "docs", &["docs"], pinned(docs)?));
     }
     if os != "windows" {
         let journey = core("journey")?;
@@ -1264,6 +1282,44 @@ mod tests {
                 .args
                 .ends_with(&["-p".into(), "new-isolated-library".into()]),
             "new crates need no central name registration"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checks_that_deny_warnings_use_the_pinned_toolchain() -> gix_error::TestResult {
+        let pin = pinned_toolchain()?;
+        assert_ne!(
+            pin, "stable",
+            "a moving pin would bring new lints without a change here"
+        );
+        let tasks = tasks(&metadata(), &json!({"mode":"exhaustive","packages":[]}), "linux-x86_64")?;
+        for id in ["lint", "docs"] {
+            let task = tasks.iter().find(|task| task.id == id).expect("warning-denying task");
+            assert!(!task.commands.is_empty(), "{id} has work");
+            for command in &task.commands {
+                assert_eq!(
+                    command.env.get("RUSTUP_TOOLCHAIN").map(String::as_str),
+                    Some(pin),
+                    "{id}: a new stable release must not fail an unrelated change"
+                );
+            }
+            assert_eq!(
+                serde_json::to_value(&task.requirements.rust_toolchains)?,
+                json!([pin]),
+                "{id}: the job installs the toolchain it uses"
+            );
+        }
+        let native = tasks
+            .iter()
+            .find(|task| task.id == "native-tests")
+            .expect("native tests");
+        assert!(
+            native
+                .commands
+                .iter()
+                .all(|command| !command.env.contains_key("RUSTUP_TOOLCHAIN")),
+            "tests keep running on the newest stable toolchain"
         );
         Ok(())
     }

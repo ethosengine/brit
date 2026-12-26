@@ -65,10 +65,12 @@ python3 scripts/ci/inherited_ci_policy.py --planned "$planned" --github-output "
 ```
 
 Planned jobs run on the `stable` toolchain, as upstream runs them; first-party jobs
-keep the `rust-toolchain.toml` pin. Two edits keep the scheduler usable in this
+keep the `rust-toolchain.toml` pin. The planned lint and docs jobs also use the pin,
+because they deny warnings: a new stable release would otherwise fail every change
+until its new lints are cleaned up. Raising the pin adopts them. Three edits keep the scheduler usable in this
 fork and are marked `Brit:` in place: its workflow check accepts first-party jobs
-beside the planned ones, and `ci.yml` passes the planner's output through the
-milestone before the matrix starts.
+beside the planned ones, its lint and docs tasks name the pin, and `ci.yml` passes
+the planner's output through the milestone before the matrix starts.
 
 The foundation's new CI contract must itself run on the tested revision before
 that revision qualifies. A green run from before this contract cannot prove it.

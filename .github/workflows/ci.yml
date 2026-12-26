@@ -95,7 +95,8 @@ jobs:
       narrowed: ${{ steps.contract.outputs.narrowed }}
     env:
       # Brit: `rust-toolchain.toml` pins the first-party jobs. The inherited checks run on
-      # stable, as upstream runs them; the scheduler selects any other toolchain itself.
+      # stable, as upstream runs them. The scheduler selects any other toolchain itself, and
+      # runs the lint and docs jobs, which deny warnings, on the pin.
       RUSTUP_TOOLCHAIN: stable
       QA_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || github.event_name == 'pull_request' && 'fast' || 'exhaustive' }}
       QA_TESTS: ${{ inputs.tests }}
