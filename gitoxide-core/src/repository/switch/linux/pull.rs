@@ -73,6 +73,8 @@ pub fn execute(repo: gix::Repository, remote: &str, branch: &BStr) -> Result<()>
     }
     let mut state = Manifest {
         version: VERSION,
+        plan: None,
+        staging_bytes: 0,
         payloads: BTreeMap::new(),
         scratch: None,
         budget: None,
@@ -92,6 +94,7 @@ pub fn execute(repo: gix::Repository, remote: &str, branch: &BStr) -> Result<()>
             metadata,
             directories: Vec::new(),
             objects: Vec::new(),
+            inventory: None,
             keeps: Vec::new(),
         }),
         merge: None,
@@ -110,7 +113,18 @@ pub fn execute(repo: gix::Repository, remote: &str, branch: &BStr) -> Result<()>
         target_oid: source_oid,
         started: BTreeSet::new(),
         changes: Vec::new(),
-        index: unchanged(&repo, &repo.index_path())?,
+        index: {
+            let before = payload::fingerprint(&repo.index_path())?;
+            ensure!(
+                matches!(before, State::Absent | State::StoredFile { .. }),
+                "unsafe pull index"
+            );
+            Change {
+                path: raw(&absolute(&repo, &repo.index_path()))?,
+                after: before.clone(),
+                before,
+            }
+        },
         head: unchanged(&repo, &git_dir.join("HEAD"))?,
         reflog: unchanged(&repo, &git_dir.join("logs/HEAD"))?,
         log_directory: unchanged(&repo, &git_dir.join("logs"))?,
@@ -219,7 +233,7 @@ fn resume_fetch_inner(repo: &gix::Repository, state: &mut Manifest, abort: bool)
     refs_match(repo, state)?;
     ensure!(
         snapshot(&repo.git_dir().join("HEAD"))? == state.head.before
-            && snapshot(&repo.index_path())? == state.index.before,
+            && payload::fingerprint(&repo.index_path())? == state.index.before,
         "source metadata changed during fetch"
     );
     if (abort || state.aborting) && !state.pull.as_ref().context("pull state")?.fetch_decision {
@@ -348,6 +362,12 @@ fn resume_fetch_inner(repo: &gix::Repository, state: &mut Manifest, abort: bool)
             }
         }
         pull.objects = synchronize_objects(repo)?;
+        pull.inventory = Some(transaction::write_part(
+            &journal(repo),
+            "inventory",
+            &serde_json::to_vec(&pull.objects)?,
+        )?);
+        checkpoint("inventory-durable")?;
         pull.fetched = true;
         save(repo, state)?;
         checkpoint("objects-durable")?;
@@ -427,9 +447,9 @@ pub(super) fn integrate(
                 set_bytes(change, format!("{source_oid}\n").into_bytes());
             }
         }
-        state.preparing = false;
         let mut locks = lock_resources(&repo, &mut state)?;
-        save(&repo, &state)?;
+        transaction::begin_pack(&repo, &mut state)?;
+        transaction::seal(&repo, &mut state)?;
         finish(&repo, &mut state, &mut locks)?;
         println!("Already up to date.");
         return Ok(());

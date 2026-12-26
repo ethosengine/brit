@@ -1245,23 +1245,21 @@ fn check_trace(events: &[Event], baseline_len: usize, root: &Path, root_id: Iden
         let manifest = durable.state(root_id, Path::new(".git/brit-switch/manifest.json"));
         let mut active_manifest = None;
         if let State::File { bytes, .. } = manifest {
-            let envelope: Envelope = serde_json::from_slice(&bytes)?;
-            assert_eq!(
-                digest(&envelope.payload)?,
-                envelope.checksum,
-                "durable manifest checksum at boundary {position}"
-            );
-            let state: Manifest = serde_json::from_slice(&envelope.payload)?;
+            let member = |name: &str| -> Result<Vec<u8>> {
+                let resource = Path::new(".git/brit-switch").join(name);
+                let State::File { bytes, .. } = durable.state(root_id, &resource) else {
+                    panic!("missing durable {name} at boundary {position}");
+                };
+                Ok(bytes)
+            };
+            let state = transaction::decode(&bytes, member)?;
             active_manifest = Some(state.clone());
-            if !state.preparing {
-                for (hash, size) in &state.payloads {
-                    let name = Path::new(".git/brit-switch").join(format!("payload-{hash}"));
-                    let State::File { bytes, .. } = durable.state(root_id, &name) else {
-                        panic!("prepared journal requires durable payload {hash} at boundary {position}");
-                    };
-                    assert_eq!(bytes.len() as u64, *size);
+            if !state.preparing && !state.payloads.is_empty() {
+                let pack = member(transaction::PACK)?;
+                for (hash, span) in &state.payloads {
+                    let bytes = &pack[span.offset as usize..(span.offset + span.size) as usize];
                     assert_eq!(
-                        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)?.to_string(),
+                        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)?.to_string(),
                         *hash
                     );
                 }

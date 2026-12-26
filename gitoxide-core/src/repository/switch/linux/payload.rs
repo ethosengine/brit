@@ -142,13 +142,15 @@ impl PartialEq for State {
     }
 }
 
-fn usage(root: &Path) -> Result<u64> {
+pub(super) fn usage(root: &Path) -> Result<u64> {
     let mut size = 0u64;
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {
         stream::check(&gix::interrupt::IS_INTERRUPTED)?;
         for entry in fs::read_dir(directory)? {
             stream::check(&gix::interrupt::IS_INTERRUPTED)?;
+            #[cfg(feature = "switch-test-faults")]
+            transaction::measure("visit", 1)?;
             let path = entry?.path();
             let metadata = fs::symlink_metadata(&path)?;
             if metadata.is_dir() {
@@ -216,7 +218,12 @@ pub(crate) fn check_growth(root: &Path, requested: u64) -> Result<()> {
     if !metered() {
         return Ok(());
     }
-    let live = usage(root)?;
+    check_total(root, usage(root)?, requested)
+}
+
+fn check_total(root: &Path, live: u64, requested: u64) -> Result<()> {
+    #[cfg(feature = "switch-test-faults")]
+    transaction::measure("scratch", live.saturating_add(requested))?;
     if let Some(limit) = crate::repository::replay::disk::growth_limit(root, live) {
         let limit = limit?;
         let total = live.saturating_add(requested);
@@ -284,31 +291,61 @@ pub(crate) fn open(root: &Path, size: u64, hash: &str) -> Result<fs::File> {
     Ok(file)
 }
 
-pub(super) fn validate(root: &Path, state: &Manifest) -> Result<()> {
+/// One immutable range of the checkout pack, addressed by its blob checksum.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Span {
+    pub(super) offset: u64,
+    pub(super) size: u64,
+}
+
+pub(super) fn range(
+    root: &Path,
+    spans: &BTreeMap<String, Span>,
+    size: u64,
+    hash: &str,
+) -> Result<std::io::Take<fs::File>> {
+    let span = spans.get(hash).context("undeclared recovery payload")?;
+    ensure!(span.size == size, "recovery payload size mismatch");
+    let mut file = transaction::member(root, transaction::PACK)?;
+    let length = file.metadata()?.len();
     ensure!(
-        state.version == VERSION || state.payloads.is_empty(),
-        "legacy journal contains recovery payloads"
+        span.offset.checked_add(size).is_some_and(|end| end <= length),
+        "short recovery payload"
     );
+    file.seek(std::io::SeekFrom::Start(span.offset))?;
+    Ok(file.take(size))
+}
+
+pub(super) fn validate(root: &Path, state: &Manifest) -> Result<()> {
     check_growth(root, 0)?;
-    for (hash, size) in &state.payloads {
-        ensure!(
-            hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "invalid recovery payload identity"
-        );
-        if state.preparing && !present(&root.join(format!("payload-{hash}")))? {
-            continue;
-        }
-        open(root, *size, hash)?;
+    if state.preparing {
+        return Ok(());
     }
-    for change in &state.changes {
+    for change in state.changes.iter().chain(std::iter::once(&state.index)) {
         for image in [&change.before, &change.after] {
             if let State::StoredFile { size, checksum, .. } = image {
                 ensure!(
-                    state.payloads.get(checksum) == Some(size),
+                    state.payloads.get(checksum).is_some_and(|s| s.size == *size),
                     "undeclared recovery payload"
                 );
             }
         }
+    }
+    for (hash, span) in &state.payloads {
+        let check =
+            range(root, &state.payloads, span.size, hash).and_then(|mut source| checksum(&mut source, span.size));
+        if check.as_deref().ok() == Some(hash.as_str()) {
+            continue;
+        }
+        // After decision either verified copy can finish index publication.
+        if state.decision
+            && matches!(&state.index.after,State::StoredFile{checksum,..} if checksum==hash)
+            && (fingerprint(&path(&state.index.path)?)? == state.index.after
+                || transaction::ready(root, hash, span.size)?)
+        {
+            continue;
+        }
+        bail!("corrupt recovery payload {hash}; evidence retained; restore exact bytes before continuing");
     }
     Ok(())
 }
@@ -323,7 +360,7 @@ pub(super) fn snapshot(
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return super::snapshot(path),
     };
-    let _charge = charge(budget, &journal(repo))?;
+    let _charge = budget.charge(state.staging_bytes)?;
     let mut source = budget.spool()?;
     stream::copy(&mut fs::File::open(path)?, &mut source, &gix::interrupt::IS_INTERRUPTED)?;
     source.rewind()?;
@@ -336,11 +373,40 @@ pub(super) fn store(repo: &gix::Repository, state: &mut Manifest, mut source: Sp
     let hash = checksum(&mut source, size)?;
     source.rewind()?;
     let root = journal(repo);
-    state.payloads.insert(hash.clone(), size);
-    // Intent licenses exactly this private name before any durable payload appears.
-    save(repo, state)?;
+    // The durable intent owns one staging file. Until seal, no live file
+    // depends on any range, so a torn append is discarded on restart.
     checkpoint("payload-intent")?;
-    persist(&root, source, size, &hash)?;
+    if let Some(span) = state.payloads.get(&hash) {
+        ensure!(span.size == size, "payload size changed");
+    } else {
+        let pack = root.join(transaction::PACK);
+        check_total(&root, state.staging_bytes, size)?;
+        state.staging_bytes = state
+            .staging_bytes
+            .checked_add(size)
+            .context("checkout pack overflow")?;
+        let mut out = fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&pack)?;
+        let metadata = out.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.nlink() == 1
+                && metadata.uid() == fs::metadata(&root)?.uid()
+                && metadata.mode() & 0o077 == 0,
+            "foreign checkout pack"
+        );
+        let offset = metadata.len();
+        io_fault("write", &pack)?;
+        ensure!(
+            stream::copy(&mut source, &mut out, &gix::interrupt::IS_INTERRUPTED)? == size,
+            "short recovery payload"
+        );
+        #[cfg(feature = "switch-test-faults")]
+        transaction::measure("pack", size)?;
+        state.payloads.insert(hash.clone(), Span { offset, size });
+    }
     checkpoint("payload-persisted")?;
     Ok(State::StoredFile {
         mode,
@@ -401,17 +467,30 @@ pub(super) fn publish(
     root: &Path,
     staging: &Path,
     destination: &Path,
-    mode: u32,
-    size: u64,
-    hash: &str,
+    image: &State,
     actual: &State,
+    pack: Option<&BTreeMap<String, Span>>,
 ) -> Result<()> {
-    let mut source = open(root, size, hash)?;
+    let State::StoredFile {
+        mode,
+        size,
+        checksum: hash,
+    } = image
+    else {
+        bail!("expected stored file for publication")
+    };
+    let (mode, size, hash) = (*mode, *size, hash.as_str());
+    let mut source = match pack {
+        Some(spans) => range(root, spans, size, hash)?,
+        None => open(root, size, hash)?.take(size),
+    };
     let staged = staging.join("publication");
     if fs::symlink_metadata(&staged).is_ok() {
         fs::remove_file(&staged)?;
     }
-    check_growth(root, size)?;
+    if pack.is_none() {
+        check_growth(root, size)?;
+    }
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -425,6 +504,8 @@ pub(super) fn publish(
         written == size && checksum(&mut file, size)? == hash,
         "recovery payload changed during publication"
     );
+    #[cfg(feature = "switch-test-faults")]
+    transaction::measure("publication", written)?;
     file.set_permissions(fs::Permissions::from_mode(mode))?;
     sync_file(&file, &staged)?;
     sync_dir(staging)?;

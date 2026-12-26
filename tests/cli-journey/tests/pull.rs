@@ -529,6 +529,7 @@ mod recovery {
             for point in [
                 "fetch-pinned",
                 "fetch-received",
+                "inventory-durable",
                 "objects-durable",
                 "fetch-decision",
                 "fetch-head-published",
@@ -770,64 +771,98 @@ mod recovery {
     }
 
     #[test]
-    fn legacy_switch_journals_remain_recoverable_without_discriminator() -> Result<()> {
-        use std::io::Write;
-        for version in [1, 2] {
-            for action in ["--continue", "--abort"] {
-                let f = fixture()?;
-                git(f.local.path(), &["fetch", "origin"])?;
-                git(f.local.path(), &["branch", "destination", "origin/main"])?;
-                let before = index(f.local.path())?;
-                let mut child = pause(f.local.path(), &["switch", "destination"], "journal-prepared")?;
-                interrupt(&mut child, "-KILL")?;
-                let path = f.local.path().join(".git/brit-switch/manifest.json");
-                let mut envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-                let payload: Vec<u8> = serde_json::from_value(envelope["payload"].clone())?;
-                let mut manifest: serde_json::Value = serde_json::from_slice(&payload)?;
-                // Reconstruct the legacy wire format, including inline file images.
-                for change in manifest["changes"].as_array_mut().expect("changes") {
-                    for side in ["before", "after"] {
-                        if let Some(stored) = change[side].get("StoredFile") {
-                            let hash = stored["checksum"].as_str().expect("payload hash");
-                            let bytes = fs::read(path.parent().expect("journal").join(format!("payload-{hash}")))?;
-                            change[side] = serde_json::json!({"File": {"mode": stored["mode"], "bytes": bytes}});
-                        }
-                    }
-                }
-                for hash in manifest["payloads"].as_object().expect("payload inventory").keys() {
-                    fs::remove_file(path.parent().expect("journal").join(format!("payload-{hash}")))?;
-                }
-                let fields = manifest.as_object_mut().expect("manifest object");
-                fields.remove("pull");
-                fields.remove("payloads");
-                fields.remove("scratch");
-                manifest["version"] = serde_json::json!(version);
-                let payload = serde_json::to_vec(&manifest)?;
-                let mut hash = Command::new("sha1sum")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()?;
-                hash.stdin.take().expect("piped SHA1 input").write_all(&payload)?;
-                let digest = hash.wait_with_output()?;
-                ensure!(digest.status.success());
-                let digest = String::from_utf8(digest.stdout)?;
-                envelope["payload"] = serde_json::to_value(payload)?;
-                envelope["checksum"] = serde_json::json!(digest.split_whitespace().next().expect("SHA1 digest"));
-                fs::write(&path, serde_json::to_vec(&envelope)?)?;
-                success(f.local.path(), &["switch", action])?;
-                assert_eq!(
-                    f.local.head_id()?,
-                    if action == "--continue" {
-                        f.target.clone()
-                    } else {
-                        f.original.clone()
-                    }
-                );
-                if action == "--abort" {
-                    assert_eq!(index(f.local.path())?, before);
-                }
-                ensure!(!path.exists());
-            }
+    fn fetch_restart_never_adopts_an_edited_index_or_moved_remote() -> Result<()> {
+        for point in ["fetch-received", "inventory-durable"] {
+            let f = fixture()?;
+            let root = f.local.path();
+            interrupted(&f, point)?;
+            f.remote.commit_file("later", "later\n")?;
+            let before = index(root)?;
+            let foreign = index(f.remote.path())?;
+            fs::write(root.join(".git/index"), &foreign)?;
+            let edited = run(root, true, &["pull", "--continue"])?;
+            ensure!(!edited.status.success());
+            ensure!(String::from_utf8_lossy(&edited.stderr).contains("source metadata changed"));
+            assert_eq!(index(root)?, foreign);
+            fs::write(root.join(".git/index"), before)?;
+            let moved = run(root, true, &["pull", "--continue"])?;
+            ensure!(!moved.status.success());
+            ensure!(String::from_utf8_lossy(&moved.stderr).contains("remote branch moved"));
+            assert_eq!(f.local.head_id()?, f.original);
+            ensure!(root.join(".git/brit-switch/manifest.json").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_bound_inventory_blocks_fetch_publication() -> Result<()> {
+        let f = fixture()?;
+        interrupted(&f, "objects-durable")?;
+        let root = f.local.path();
+        let inventory = root.join(".git/brit-switch/inventory");
+        let before = fs::read(root.join(".git/FETCH_HEAD"))?;
+        fs::write(&inventory, b"damaged")?;
+        for action in ["--continue", "--abort"] {
+            let out = run(root, true, &["pull", action])?;
+            ensure!(!out.status.success());
+            ensure!(String::from_utf8_lossy(&out.stderr).contains("corrupt fetch inventory"));
+            assert_eq!(fs::read(&inventory)?, b"damaged");
+            assert_eq!(fs::read(root.join(".git/FETCH_HEAD"))?, before);
+            assert_eq!(f.local.head_id()?, f.original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loose_object_inventory_is_written_once() -> Result<()> {
+        let f = fixture()?;
+        let root = f.local.path();
+        let loose = root.join("loose");
+        fs::create_dir(&loose)?;
+        for i in 0..2000 {
+            fs::write(loose.join(i.to_string()), format!("loose-{i}"))?;
+        }
+        git(root, &["add", "loose"])?;
+        git(root, &["reset", "--", "loose"])?;
+        let trace = tempfile::NamedTempFile::new()?;
+        let out = command(root, true)
+            .args(["pull", "--ff-only", "origin", "main"])
+            .env("BRIT_CHECKOUT_TRACE", trace.path())
+            .output()?;
+        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let bytes = fs::read_to_string(trace.path())?;
+        assert_eq!(bytes.lines().filter(|l| l.starts_with("inventory ")).count(), 1);
+        for line in bytes.lines().filter_map(|line| line.strip_prefix("control ")) {
+            ensure!(line.parse::<u64>()? < 100_000, "control included the object inventory");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_switch_journal_requires_original_binary() -> Result<()> {
+        let f = fixture()?;
+        let journal = f.local.path().join(".git/brit-switch");
+        fs::create_dir(&journal)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o700))?;
+        let manifest = journal.join("manifest.json");
+        // A correctly checksummed v3 envelope must refuse before its body is interpreted.
+        let payload = br#"{"version":3}"#;
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(payload);
+        let legacy = serde_json::to_vec(&serde_json::json!({
+            "checksum": hasher.try_finalize()?.to_string(),
+            "payload": payload,
+        }))?;
+        fs::write(&manifest, &legacy)?;
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600))?;
+        let before = index(f.local.path())?;
+        for action in ["--continue", "--abort"] {
+            let output = run(f.local.path(), true, &["switch", action])?;
+            ensure!(!output.status.success());
+            ensure!(String::from_utf8_lossy(&output.stderr).contains("originating Brit"));
+            assert_eq!(fs::read(&manifest)?, legacy);
+            assert_eq!(index(f.local.path())?, before);
         }
         Ok(())
     }

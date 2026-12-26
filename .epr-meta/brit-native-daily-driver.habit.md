@@ -369,3 +369,5 @@ DELTA 2026-12-20 (RED preserved). Derivation fetch refuses an unbound or matchin
 DELTA 2026-12-20 (RED preserved). Shem review #9732 found the optional roster excluded two device shapes. The local key identifies the device across bound, chain-root and self-claimed standing. All 70 gitoxide-core library tests and Clippy passed with sha1, blocking-client and serde. Fetch still refuses the local ref, so restoring it after disk loss needs a separate recovery path.
 
 DELTA 2026-12-21 (RED preserved). ThinkPad reproduced the extended future record failure on 8cc1150d and confirmed holding on the 06cd7b8b CI build, with 9/9 F3 and 30/30 attestation tests passing. The 0.4.4 candidate passed locked offline metadata, delivery source fixtures and 26 publication tests. Its final build awaits CI.
+
+DELTA 2026-12-26 (RED preserved). The v4 checkout engine replayed all 658 paths from 8bf1a4902 to 99506357c with a clean Git worktree and matching index. Linux counted 190,095,360 write_bytes and one sealed plan replaced per-file journal rewrites. Forced recovery passed at 13 checkpoints and in 12 directory-transition cases. The full CLI gate remains unverified.

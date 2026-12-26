@@ -630,7 +630,8 @@ mod linux {
                 _markers: markers,
             };
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !paused._markers.path().join(format!("{point}.reached")).exists() {
+            let name = point.split_once('#').map_or(point, |(name, _)| name);
+            while !paused._markers.path().join(format!("{name}.reached")).exists() {
                 ensure!(
                     paused.child.try_wait()?.is_none(),
                     "switch exited before deterministic checkpoint {point}; BRIT_BIN must enable switch-test-faults"
@@ -730,11 +731,211 @@ mod linux {
         }
 
         #[test]
+        fn edits_during_index_preparation_stop_the_decision() -> Result<()> {
+            let repo = fixture("edit-before-decision")?;
+            let root = repo.path();
+            let before = index(root)?;
+            let head = git(root, &["rev-parse", "HEAD"])?;
+            let mut paused = pause(root, &["switch", "destination"], "index-ready")?;
+            fs::write(root.join("selected"), "later edit")?;
+            fs::write(paused._markers.path().join("index-ready.release"), b"release")?;
+            ensure!(!paused.child.wait()?.success());
+            unchanged(root, &before, &head)?;
+            for action in ["--continue", "--abort"] {
+                ensure!(!run(root, true, &["switch", action])?.status.success());
+                assert_eq!(fs::read(root.join("selected"))?, b"later edit");
+            }
+            fs::write(root.join("selected"), "destination\n")?;
+            success(root, &["switch", "--abort"])?;
+            unchanged(root, &before, &head)?;
+            Ok(())
+        }
+
+        #[test]
+        fn decided_checkout_finishes_metadata_without_replaying_worktree_edits() -> Result<()> {
+            for edit in ["user edit\n", "original\n"] {
+                let repo = fixture("decided-edit")?;
+                let root = repo.path();
+                let target = git(root, &["rev-parse", "destination"])?;
+                let mut paused = pause(root, &["switch", "destination"], "index-published")?;
+                interrupt(&mut paused, "-KILL")?;
+                fs::write(root.join("selected"), edit)?;
+                success(root, &["switch", "--continue"])?;
+                assert_eq!(git(root, &["rev-parse", "HEAD"])?, target);
+                assert_eq!(fs::read_to_string(root.join("selected"))?, edit);
+                ensure!(!journal(root).exists());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn directory_gap_is_recoverable_in_both_directions() -> Result<()> {
+            for directory_first in [false, true] {
+                for abort in [false, true] {
+                    let repo = TestRepo::new("transition-gap")?;
+                    let root = repo.path();
+                    let (source, destination) = if directory_first {
+                        ("shape/child", "shape")
+                    } else {
+                        ("shape", "shape/child")
+                    };
+                    repo.commit_file(source, "source\n")?;
+                    git(root, &["switch", "-c", "destination"])?;
+                    git(root, &["rm", "-r", "shape"])?;
+                    repo.commit_file(destination, "target\n")?;
+                    git(root, &["switch", "main"])?;
+                    let point = if directory_first {
+                        "file-published#2"
+                    } else {
+                        "file-published"
+                    };
+                    let mut paused = pause(root, &["switch", "destination"], point)?;
+                    interrupt(&mut paused, "-KILL")?;
+                    ensure!(!root.join("shape").exists());
+                    success(root, &["switch", if abort { "--abort" } else { "--continue" }])?;
+                    assert_eq!(
+                        fs::read_to_string(root.join(if abort { source } else { destination }))?,
+                        if abort { "source\n" } else { "target\n" }
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn sealed_checkout_keeps_private_index_and_recovers_with_either_copy() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            for damage in ["pack", "index-ready"] {
+                let repo = fixture("index-redundancy")?;
+                let root = repo.path();
+                fs::set_permissions(root.join(".git/index"), fs::Permissions::from_mode(0o600))?;
+                let mut paused = pause(root, &["switch", "destination"], "commit-decision")?;
+                interrupt(&mut paused, "-KILL")?;
+                let dir = journal(root);
+                let plan: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("plan"))?)?;
+                for side in ["before", "after"] {
+                    ensure!(plan["index"][side]["StoredFile"].is_object());
+                }
+                if damage == "pack" {
+                    let hash = plan["index"]["after"]["StoredFile"]["checksum"]
+                        .as_str()
+                        .expect("index checksum");
+                    let offset = plan["payloads"][hash]["offset"].as_u64().expect("index offset");
+                    let mut bytes = fs::read(dir.join("payload-pack"))?;
+                    bytes[offset as usize] ^= 1;
+                    fs::write(dir.join("payload-pack"), bytes)?;
+                } else {
+                    fs::write(dir.join(damage), b"damaged")?;
+                }
+                ensure!(!run(root, true, &["switch", "--abort"])?.status.success());
+                success(root, &["switch", "--continue"])?;
+                assert_eq!(
+                    fs::metadata(root.join(".git/index"))?.permissions().mode() & 0o777,
+                    0o600
+                );
+                assert!(git(root, &["status", "--porcelain"])?.is_empty());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn restart_never_repins_an_edited_index() -> Result<()> {
+            for point in ["payload-intent", "payload-persisted", "index-pinned"] {
+                let repo = fixture("pinned-index")?;
+                let root = repo.path();
+                let mut child = pause(root, &["switch", "destination"], point)?;
+                interrupt(&mut child, "-KILL")?;
+                fs::write(root.join(".git/index"), b"foreign index")?;
+                for action in ["--continue", "--abort"] {
+                    ensure!(!run(root, true, &["switch", action])?.status.success());
+                    assert_eq!(index(root)?, b"foreign index");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn checkout_writes_are_additive_in_index_and_change_count() -> Result<()> {
+            fn measure(args: &[&str], files: usize, changed: usize) -> Result<(u64, u64)> {
+                let repo = TestRepo::new("checkout-write-budget")?;
+                let root = repo.path();
+                for i in 0..files {
+                    fs::write(
+                        root.join(format!("some-longer-file-name-{i:06}.txt")),
+                        format!("source {i}"),
+                    )?;
+                }
+                git(root, &["add", "."])?;
+                git(root, &["commit", "-m", "source"])?;
+                git(root, &["switch", "-c", "destination"])?;
+                for i in 0..changed {
+                    fs::write(
+                        root.join(format!("some-longer-file-name-{i:06}.txt")),
+                        format!("target {i}"),
+                    )?;
+                }
+                git(root, &["commit", "-am", "target"])?;
+                git(root, &["switch", "main"])?;
+                let ix = index(root)?.len() as u64;
+                let trace = tempfile::NamedTempFile::new()?;
+                let out = command(root, true)
+                    .args(args)
+                    .env("BRIT_CHECKOUT_TRACE", trace.path())
+                    .output()?;
+                ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                let mut total = 0u64;
+                let mut plans = 0;
+                let mut controls = 0;
+                let mut visits = 0;
+                for line in fs::read_to_string(trace.path())?.lines() {
+                    let (kind, n) = line.split_once(' ').expect("trace record");
+                    let bytes = n.parse::<u64>()?;
+                    match kind {
+                        "dir-sync" | "file-sync" | "scratch" | "part" => continue,
+                        "visit" => {
+                            visits += bytes;
+                            continue;
+                        }
+                        "control" => controls += 1,
+                        "plan" => plans += 1,
+                        "transition" => anyhow::bail!("ordinary files need no transition markers"),
+                        _ => {}
+                    }
+                    total += bytes;
+                }
+                assert_eq!(plans, 1);
+                ensure!((1..=12).contains(&controls), "expected phase saves, saw {controls}");
+                ensure!(
+                    (1..=200).contains(&visits),
+                    "repeated journal scans visited {visits} entries"
+                );
+                ensure!(total > ix && total < 10_000_000, "{files}/{changed} wrote {total}");
+                Ok((ix, total))
+            }
+            for args in [
+                &["switch", "destination"][..],
+                &["merge", "--ff-only", "destination"][..],
+            ] {
+                let (small_ix, small) = measure(args, 1000, 50)?;
+                let (big_ix, big) = measure(args, 4000, 50)?;
+                ensure!(big <= small + 5 * (big_ix - small));
+                let (_, twice) = measure(args, 1000, 100)?;
+                ensure!(twice <= small + 50 * 2048);
+                let (_, base) = measure(args, 400, 5)?;
+                ensure!(big <= base * 15);
+            }
+            Ok(())
+        }
+
+        #[test]
         fn real_kill_and_interrupt_at_each_publication_boundary_continue_explicitly() -> Result<()> {
             for signal in ["-KILL", "-INT"] {
                 for point in [
                     "payload-intent",
                     "payload-persisted",
+                    "index-pinned",
+                    "plan-durable",
+                    "index-ready",
                     "journal-prepared",
                     "file-published",
                     "commit-decision",
@@ -1334,10 +1535,10 @@ mod linux {
                 let repo = fixture("switch-payload-scratch")?;
                 let mut paused = pause(repo.path(), &["switch", "destination"], "payload-intent")?;
                 interrupt(&mut paused, "-KILL")?;
-                let envelope: serde_json::Value =
-                    serde_json::from_slice(&fs::read(journal(repo.path()).join("manifest.json"))?)?;
-                let bytes: Vec<u8> = serde_json::from_value(envelope["payload"].clone())?;
-                let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let record = fs::read(journal(repo.path()).join("manifest.json"))?;
+                let body = record.splitn(2, |c| *c == b'\n').nth(1).expect("v4 body");
+                let record: serde_json::Value = serde_json::from_slice(body)?;
+                let manifest = &record["Preparing"];
                 let bytes: Vec<u8> = serde_json::from_value(manifest["scratch"]["path"].clone())?;
                 let scratch = std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes));
                 ensure!(
@@ -1370,7 +1571,7 @@ mod linux {
         #[test]
         fn private_journal_corruption_refuses_and_never_deletes_evidence() -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
-            for corrupt in ["manifest", "backup", "payload", "payload-symlink"] {
+            for corrupt in ["manifest", "plan", "payload", "payload-symlink"] {
                 let repo = fixture("switch-corrupt")?;
                 let mut paused = pause(repo.path(), &["switch", "destination"], "journal-prepared")?;
                 interrupt(&mut paused, "-KILL")?;
@@ -1394,6 +1595,8 @@ mod linux {
                         .find(|entry| entry.file_name().as_encoded_bytes().starts_with(b"payload-"))
                         .expect("raw recovery payload")
                         .path()
+                } else if corrupt == "plan" {
+                    dir.join("plan")
                 } else {
                     dir.join("manifest.json")
                 };
@@ -1413,12 +1616,9 @@ mod linux {
                 let corrupted = if matches!(corrupt, "manifest" | "payload") {
                     b"corrupt recovery evidence\n".to_vec()
                 } else {
-                    // The manifest envelope remains checksummed independently of raw file payloads.
-                    let mut envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-                    let payload = envelope["payload"].as_array_mut().expect("journal payload bytes");
-                    let byte = payload.last_mut().expect("nonempty recovery payload");
-                    *byte = serde_json::json!(byte.as_u64().expect("byte") ^ 1);
-                    serde_json::to_vec(&envelope)?
+                    let mut data = fs::read(&path)?;
+                    *data.last_mut().expect("nonempty record") ^= 1;
+                    data
                 };
                 fs::write(&path, &corrupted)?;
                 let before = index(repo.path())?;

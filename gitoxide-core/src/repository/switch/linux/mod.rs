@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use super::super::index::authoring::{read_index, refuse_external_filters, worktree_entry_spooled};
 
 const JOURNAL: &str = "brit-switch";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+mod transaction;
 
 pub(crate) mod payload;
 
@@ -67,7 +68,11 @@ pub(crate) struct Lock {
 struct Manifest {
     version: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    payloads: BTreeMap<String, u64>,
+    payloads: BTreeMap<String, payload::Span>,
+    #[serde(skip)]
+    plan: Option<String>,
+    #[serde(skip)]
+    staging_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scratch: Option<payload::ScratchDirectory>,
     #[serde(skip)]
@@ -172,9 +177,12 @@ struct Pull {
     fetch_metadata: Vec<Change>,
     metadata: Vec<Change>,
     directories: Vec<Change>,
+    inventory: Option<String>,
+    #[serde(skip)]
     objects: Vec<(Vec<u8>, String)>,
     keeps: Vec<Lock>,
 }
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -195,6 +203,8 @@ pub(crate) fn digest(bytes: &[u8]) -> Result<String> {
 }
 
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(feature = "switch-test-faults")]
+    transaction::measure("dir-sync", 1)?;
     io_fault("directory-sync", path)?;
     fs::File::open(path)?
         .sync_all()
@@ -208,6 +218,8 @@ pub(crate) fn sync_path(path: &Path) -> Result<()> {
 }
 /// Synchronize the already-open inode while recording its name for recovery models.
 pub(crate) fn sync_file(file: &fs::File, path: &Path) -> Result<()> {
+    #[cfg(feature = "switch-test-faults")]
+    transaction::measure("file-sync", 1)?;
     io_fault("file-sync", path)?;
     file.sync_all()?;
     #[cfg(test)]
@@ -249,6 +261,17 @@ fn private_output(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) 
         let _ = fs::remove_file(path);
         return Err(error);
     }
+    #[cfg(feature = "switch-test-faults")]
+    transaction::measure(
+        match path.file_name().and_then(|n| n.to_str()) {
+            Some("manifest.next") => "control",
+            Some("publication") => "publication",
+            Some("index-ready") => "index",
+            Some("part.next") => "part",
+            _ => "private",
+        },
+        file.metadata()?.len(),
+    )?;
     sync_file(&file, path)
 }
 
@@ -491,9 +514,7 @@ pub(crate) fn shared_guard(repo: &gix::Repository) -> Result<guard::Held> {
 /// pull journal names: left by a Brit process killed while it held them.
 pub fn scratch_leftovers(git_dir: &Path) -> Result<Vec<PathBuf>> {
     let recorded = (|| -> Option<PathBuf> {
-        let bytes = fs::read(git_dir.join(JOURNAL).join("manifest.json")).ok()?;
-        let envelope: Envelope = serde_json::from_slice(&bytes).ok()?;
-        let state: Manifest = serde_json::from_slice(&envelope.payload).ok()?;
+        let state = transaction::read(&git_dir.join(JOURNAL)).ok()?;
         path(state.scratch?.path()).ok()
     })();
     let mut leftovers = Vec::new();
@@ -654,11 +675,7 @@ pub(crate) fn validate_ancestors(root: &Path, relative: &[u8]) -> Result<()> {
     Ok(())
 }
 fn save(repo: &gix::Repository, state: &Manifest) -> Result<()> {
-    let payload = serde_json::to_vec(state)?;
-    let bytes = serde_json::to_vec(&Envelope {
-        checksum: digest(&payload)?,
-        payload,
-    })?;
+    let bytes = transaction::encode(state)?;
     let root = journal(repo);
     let staged = root.join("manifest.next");
     if staged.exists() {
@@ -688,17 +705,8 @@ fn load(repo: &gix::Repository) -> Result<Manifest> {
         metadata.is_file() && metadata.permissions().mode().trailing_zeros() >= 6,
         "unsafe switch manifest"
     );
-    let envelope: Envelope = serde_json::from_reader(std::io::BufReader::new(fs::File::open(manifest_path)?))?;
-    ensure!(
-        digest(&envelope.payload)? == envelope.checksum,
-        "corrupt switch journal checksum; evidence retained"
-    );
-    let state: Manifest = serde_json::from_slice(&envelope.payload)?;
-    drop(envelope);
-    ensure!(
-        (state.version == 1 && state.pull.is_none()) || matches!(state.version, 2 | VERSION),
-        "unsupported recovery journal version"
-    );
+    let mut state = transaction::read(&root)?;
+    ensure!(state.version == VERSION, "unsupported recovery journal version");
     ensure!(
         state.git_dir == raw(&fs::canonicalize(repo.git_dir())?)?
             && state.common == raw(&fs::canonicalize(repo.common_dir())?)?
@@ -761,12 +769,22 @@ fn load(repo: &gix::Repository) -> Result<Manifest> {
         .map(|name| name.as_bytes().to_vec())
         .collect();
     payload::validate(&root, &state)?;
-    allowed.extend(
-        state
-            .payloads
-            .keys()
-            .map(|checksum| format!("payload-{checksum}").into_bytes()),
-    );
+    allowed.extend(transaction::MEMBERS.iter().map(|name| name.as_bytes().to_vec()));
+    for change in &state.changes {
+        if transient_gap(change) {
+            let name = format!("started-{}", digest(&change.path)?);
+            if present(&root.join(&name))? {
+                let mut bytes = Vec::new();
+                transaction::member(&root, &name)?.read_to_end(&mut bytes)?;
+                ensure!(
+                    Some(bytes.as_slice()) == state.plan.as_deref().map(str::as_bytes),
+                    "foreign transition marker"
+                );
+                state.started.insert(change.path.clone());
+            }
+            allowed.insert(name.into_bytes());
+        }
+    }
     let mut directory_states = BTreeMap::new();
     for (i, change) in state.metadata_directories().iter().enumerate() {
         let name = format!("metadata-dir-{i}").into_bytes();
@@ -1047,10 +1065,7 @@ impl Drop for Preparation {
             use std::os::unix::fs::MetadataExt;
             // Keep ownership evidence if a normal lock release failed or an owned lock
             // was edited in place. A pre-existing contended lock has a different inode.
-            let manifest = fs::read(self.directory.join("manifest.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
-                .and_then(|envelope| serde_json::from_slice::<Manifest>(&envelope.payload).ok());
+            let manifest = transaction::read(&self.directory).ok();
             let Some(manifest) = manifest else {
                 return;
             };
@@ -1195,7 +1210,7 @@ fn execute_locked(
             "pinned switch references changed during preparation recovery"
         );
         ensure!(
-            snapshot(&repo.index_path())? == previous.index.before
+            payload::fingerprint(&repo.index_path())? == previous.index.before
                 && snapshot(&repo.git_dir().join("HEAD"))? == previous.head.before
                 && snapshot(&repo.git_dir().join("logs/HEAD"))? == previous.reflog.before,
             "pinned metadata changed during preparation recovery"
@@ -1206,7 +1221,9 @@ fn execute_locked(
     super::super::authoring::hook_path(&repo, if integrating { "post-merge" } else { "post-checkout" })?;
     let mut state = Manifest {
         version: VERSION,
-        payloads: pinned.as_ref().map(|state| state.payloads.clone()).unwrap_or_default(),
+        payloads: BTreeMap::new(),
+        plan: None,
+        staging_bytes: 0,
         scratch: None,
         budget: None,
         pull: pinned.as_ref().and_then(|state| state.pull.clone()),
@@ -1263,7 +1280,10 @@ fn execute_locked(
         directory: journal(&repo),
         armed: pinned.is_none(),
     };
-    state.index.before = snapshot(&repo.index_path())?;
+    state.index.before = payload::fingerprint(&repo.index_path())?;
+    if let Some(previous) = &pinned {
+        ensure!(state.index.before == previous.index.before, "pinned index changed");
+    }
     state.reflog.before = snapshot(&git_dir.join("logs/HEAD"))?;
     save(&repo, &state)?;
     sync_dir(git_dir)?;
@@ -1290,12 +1310,12 @@ fn execute_locked(
             );
         }
     }
+    transaction::begin_pack(&repo, &mut state)?;
     if merge_no_op {
         state.index.after = state.index.before.clone();
         state.head.after = state.head.before.clone();
         state.reflog.after = state.reflog.before.clone();
-        state.preparing = false;
-        save(&repo, &state)?;
+        transaction::seal(&repo, &mut state)?;
         preparation.armed = false;
         finish(&repo, &mut state, &mut locks)?;
         println!("Already up to date.");
@@ -1356,7 +1376,7 @@ fn execute_locked(
             }
         }
         if let Some((mode, oid)) = previous {
-            let _charge = payload::charge(&budget, &journal(&repo))?;
+            let _charge = budget.charge(state.staging_bytes)?;
             let actual = worktree_entry_spooled(&repo, &index, &BString::from(name.clone()), &budget)?;
             let (kind, expected) = repo
                 .objects
@@ -1416,7 +1436,7 @@ fn execute_locked(
             );
         }
         let after = if let Some((mode, oid)) = destination_entries.get(name) {
-            let _charge = payload::charge(&budget, &journal(&repo))?;
+            let _charge = budget.charge(state.staging_bytes)?;
             let (kind, mut source) = repo
                 .objects
                 .find_stream(oid, &budget, &gix::interrupt::IS_INTERRUPTED)?;
@@ -1477,13 +1497,16 @@ fn execute_locked(
         .into_values()
         .filter(|change| change.before != change.after)
         .collect();
-    let mut index_bytes = Vec::new();
+    ensure!(
+        payload::fingerprint(&repo.index_path())? == state.index.before,
+        "index changed during preparation"
+    );
+    let index_charge = budget.charge(state.staging_bytes)?;
+    let mut index_bytes = budget.spool()?;
     gix::index::File::from_state(new_index, repo.index_path()).write_to(&mut index_bytes, Default::default())?;
-    state.index.before = snapshot(&repo.index_path())?;
-    state.index.after = State::File {
-        mode: file_mode(&state.index.before, 0o644),
-        bytes: index_bytes,
-    };
+    let mode = file_mode(&state.index.before, 0o644);
+    state.index.after = payload::store(&repo, &mut state, index_bytes, mode)?;
+    drop(index_charge);
     state.reflog.before = snapshot(&git_dir.join("logs/HEAD"))?;
     if pulling {
         prepare_pull_metadata(&repo, &mut state)?;
@@ -1537,8 +1560,24 @@ fn execute_locked(
             change.path.as_bstr()
         );
     }
-    // A preparation crash can leave private directories, so persist their reserved names first.
-    save(&repo, &state)?;
+    // Only directory reservations need to survive incomplete preparation.
+    // The full change list and pack offsets are serialized once at seal.
+    if state
+        .changes
+        .iter()
+        .any(|change| matches!(change.after, State::Directory { .. }))
+    {
+        let changes = std::mem::take(&mut state.changes);
+        let payloads = std::mem::take(&mut state.payloads);
+        state.changes = changes
+            .iter()
+            .filter(|c| matches!(c.after, State::Directory { .. }))
+            .cloned()
+            .collect();
+        save(&repo, &state)?;
+        state.changes = changes;
+        state.payloads = payloads;
+    }
     prepare_directories(&journal(&repo), &mut state.changes)?;
     if state.reflog.after != State::Absent && state.log_directory.before == State::Absent {
         let directory = journal(&repo).join("log-directory");
@@ -1546,8 +1585,7 @@ fn execute_locked(
         sync_dir(&directory)?;
         state.log_directory.after = snapshot(&directory)?;
     }
-    state.preparing = false;
-    save(&repo, &state)?;
+    transaction::seal(&repo, &mut state)?;
     sync_dir(git_dir)?;
     preparation.armed = false;
     checkpoint("journal-prepared")?;
@@ -1574,7 +1612,7 @@ pub(crate) fn creation_mode(mode: u32) -> Result<u32> {
 }
 
 fn file_mode(state: &State, fallback: u32) -> u32 {
-    if let State::File { mode, .. } = state {
+    if let State::File { mode, .. } | State::StoredFile { mode, .. } = state {
         *mode
     } else {
         fallback
@@ -1732,11 +1770,14 @@ pub(crate) fn checkpoint(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn transient_gap(change: &Change) -> bool {
+    change.before != State::Absent
+        && change.after != State::Absent
+        && (matches!(change.before, State::Directory { .. }) || matches!(change.after, State::Directory { .. }))
+}
+
 fn expected(actual: &State, change: &Change) -> bool {
-    actual == &change.before
-        || actual == &change.after
-        || (*actual == State::Absent
-            && (matches!(change.before, State::Directory { .. }) || matches!(change.after, State::Directory { .. })))
+    actual == &change.before || actual == &change.after || (*actual == State::Absent && transient_gap(change))
 }
 pub(crate) fn verify_files(root: &Path, changes: &[Change], started: &BTreeSet<Vec<u8>>) -> Result<()> {
     for change in changes {
@@ -1757,16 +1798,23 @@ pub(crate) fn verify_files(root: &Path, changes: &[Change], started: &BTreeSet<V
     }
     Ok(())
 }
-pub(crate) fn publish_file(staging: &Path, root: &Path, change: &Change, desired: &State) -> Result<()> {
-    publish_file_from(staging, staging, root, change, desired)
-}
-
 pub(crate) fn publish_file_from(
     payloads: &Path,
     staging: &Path,
     root: &Path,
     change: &Change,
     desired: &State,
+) -> Result<()> {
+    publish_image(payloads, staging, root, change, desired, None)
+}
+
+fn publish_image(
+    payloads: &Path,
+    staging: &Path,
+    root: &Path,
+    change: &Change,
+    desired: &State,
+    pack: Option<&BTreeMap<String, payload::Span>>,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     validate_ancestors(root, &change.path)?;
@@ -1822,12 +1870,12 @@ pub(crate) fn publish_file_from(
             sync_dir(staging)?;
             sync_dir(&absolute)?;
         }
-        State::StoredFile { mode, size, checksum } => {
+        State::StoredFile { .. } => {
             ensure!(
                 !matches!(actual, State::Directory { .. }),
                 "directory transition was not prepared"
             );
-            payload::publish(payloads, staging, &absolute, *mode, *size, checksum, &actual)?;
+            payload::publish(payloads, staging, &absolute, desired, &actual, pack)?;
         }
         State::File { mode, bytes } => {
             ensure!(
@@ -1880,21 +1928,40 @@ fn apply_files(repo: &gix::Repository, state: &mut Manifest) -> Result<()> {
     let root = path(&state.root)?;
     verify_files(&root, &state.changes, &state.started)?;
     let aborting = state.aborting;
+    let staging = journal(repo);
+    // Publication reuses one scratch name. Account for all possible private
+    // transition markers once, even when many directory changes are pending.
+    let mut peak = 0u64;
+    let mut markers = 0u64;
+    for change in &state.changes {
+        if transient_gap(change) && !state.started.contains(&change.path) {
+            markers += 40;
+        }
+        if let State::StoredFile { size, .. } = if aborting { &change.before } else { &change.after } {
+            peak = peak.max(*size);
+        }
+    }
+    payload::check_growth(&staging, peak.saturating_add(markers))?;
     let mut ordered: Vec<_> = state.changes.iter().collect();
     ordered.sort_by_key(|change| std::cmp::Reverse(change.path.len()));
     // Remove obsolete entries from children to parents. Empty-directory-only removal never
     // discards untracked children that arrived after preflight.
     for change in &ordered {
         let target = if aborting { &change.before } else { &change.after };
-        let actual = snapshot(&root.join(path(&change.path)?))?;
+        let actual = payload::fingerprint(&root.join(path(&change.path)?))?;
         let must_remove = *target == State::Absent
             || (actual != State::Absent
                 && ((matches!(target, State::Directory { .. })) != (matches!(actual, State::Directory { .. }))));
         if must_remove && actual != State::Absent {
-            if state.started.insert(change.path.clone()) {
-                save(repo, state)?;
+            if transient_gap(change) && state.started.insert(change.path.clone()) {
+                transaction::write_reserved(
+                    &staging,
+                    &format!("started-{}", digest(&change.path)?),
+                    state.plan.as_ref().context("missing plan")?.as_bytes(),
+                )?;
+                checkpoint("transition-started")?;
             }
-            publish_file(&journal(repo), &root, change, &State::Absent)?;
+            publish_image(&staging, &staging, &root, change, &State::Absent, Some(&state.payloads))?;
             checkpoint(if state.aborting { "abort-file" } else { "file-published" })?;
         }
     }
@@ -1902,22 +1969,24 @@ fn apply_files(repo: &gix::Repository, state: &mut Manifest) -> Result<()> {
     for change in &ordered {
         let target = if aborting { &change.before } else { &change.after };
         if *target != State::Absent {
-            if state.started.insert(change.path.clone()) {
-                save(repo, state)?;
-            }
-            publish_file(&journal(repo), &root, change, target)?;
+            publish_image(&staging, &staging, &root, change, target, Some(&state.payloads))?;
             checkpoint(if state.aborting { "abort-file" } else { "file-published" })?;
         }
     }
-    // Any fresh external edit before the durable decision is a conflict.
+    sync_dir(&root)?;
+    if !aborting {
+        transaction::prepare_commit(repo, state)?;
+    }
+    // The index copy and plan verification can take time. Check for fresh
+    // worktree edits after both, immediately before deciding or ending abort.
     for change in &state.changes {
         ensure!(
-            snapshot(&root.join(path(&change.path)?))? == *if aborting { &change.before } else { &change.after },
+            payload::fingerprint(&root.join(path(&change.path)?))?
+                == *if aborting { &change.before } else { &change.after },
             "filesystem changed during switch: {}",
             change.path.as_bstr()
         );
     }
-    sync_dir(&root)?;
     Ok(())
 }
 fn publish_metadata(repo: &gix::Repository, change: &Change, locks: &mut [HeldLock]) -> Result<()> {
@@ -1968,8 +2037,12 @@ pub(crate) fn publish_metadata_at(
         fs::remove_file(&resource)?;
         return sync_dir(resource.parent().context("metadata parent")?);
     }
-    if let State::StoredFile { mode, size, checksum } = &change.after {
-        payload::publish(payload_root, staging, &resource, *mode, *size, checksum, &actual)?;
+    if matches!(change.after, State::StoredFile { .. }) {
+        if resource == absolute(repo, &repo.index_path()) && staging == journal(repo) {
+            transaction::publish_index(staging, &resource, change, &actual)?;
+        } else {
+            payload::publish(payload_root, staging, &resource, &change.after, &actual, None)?;
+        }
         return sync_dir(resource.parent().context("metadata parent")?);
     }
     let State::File { mode, bytes } = &change.after else {
@@ -2029,13 +2102,13 @@ fn cleanup(repo: &gix::Repository, state: &Manifest) -> Result<()> {
     checkpoint("keeps-cleaned")?;
     // Once the rename is durable, partial garbage collection is never mistaken for an active journal.
     fs::remove_file(completed.join("manifest.json"))?;
-    for checksum in state.payloads.keys() {
-        let path = completed.join(format!("payload-{checksum}"));
-        if present(&path)? {
-            fs::remove_file(path)?;
-        }
+    for path in &state.started {
+        fs::remove_file(completed.join(format!("started-{}", digest(path)?)))?;
     }
-    for name in ["manifest.next", "publication"] {
+    for &name in transaction::MEMBERS
+        .iter()
+        .chain(["manifest.next", "publication"].iter())
+    {
         if fs::symlink_metadata(completed.join(name)).is_ok() {
             fs::remove_file(completed.join(name))?;
         }
@@ -2109,7 +2182,7 @@ fn finish(repo: &gix::Repository, state: &mut Manifest, locks: &mut Vec<HeldLock
         .into_iter()
         .chain(state.integration_metadata())
     {
-        let actual = snapshot(&path(&change.path)?)?;
+        let actual = payload::fingerprint(&path(&change.path)?)?;
         ensure!(
             actual == change.before || (state.decision && actual == change.after),
             "foreign metadata state at {}",
@@ -2120,7 +2193,11 @@ fn finish(repo: &gix::Repository, state: &mut Manifest, locks: &mut Vec<HeldLock
     if let Some(pull) = &state.pull {
         pull::validate_objects(repo, pull)?;
     }
-    apply_files(repo, state)?;
+    // The decision certifies a synchronized destination. Later worktree
+    // edits belong to the user, including edits equal to the original.
+    if !state.decision {
+        apply_files(repo, state)?;
+    }
     if state.aborting {
         release_locks(repo, locks)?;
         cleanup(repo, state)?;
@@ -2138,6 +2215,7 @@ fn finish(repo: &gix::Repository, state: &mut Manifest, locks: &mut Vec<HeldLock
         pull::validate_objects(repo, pull)?;
     }
     refs_match(repo, state)?;
+    transaction::ensure_index(repo, state)?;
     publish_metadata(repo, &state.index, locks)?;
     checkpoint("index-published")?;
     refs_match(repo, state)?;
@@ -2339,7 +2417,7 @@ fn recover_operation(repo: gix::Repository, abort: bool, pulling: bool) -> Resul
     if state.preparing {
         for change in [&state.index, &state.head, &state.reflog] {
             ensure!(
-                snapshot(&path(&change.path)?)? == change.before,
+                payload::fingerprint(&path(&change.path)?)? == change.before,
                 "metadata changed during interrupted preparation"
             );
         }

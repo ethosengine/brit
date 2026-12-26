@@ -85,6 +85,29 @@ Local merge and fast-forward pull update moved submodule pins in the index while
 submodule worktrees alone. Use `brit switch --status` to inspect an interrupted local merge
 and `brit switch --continue` or `brit switch --abort` to recover it.
 
+### Upgrading the checkout journal
+
+Before changing binaries, check each worktree for a pending `brit-switch` directory.
+Finish or abort a v3 operation with Brit 0.4.4 in its owning worktree. Keep that
+binary available until every worktree is clear. Version 4 uses the same directory
+so both generations see unfinished work. Each refuses the other format. Never
+delete the directory to get past a refusal.
+
+For switch, fast-forward merge and pull, Brit pins the source and target, stores
+the index and file images in a private pack, then seals a checksummed plan. A pull
+also records its fetched object inventory once. Recovery checks the plan and
+compares each affected path with both images. Only a file-to-directory or
+directory-to-file replacement needs a marker to explain a temporarily missing path.
+
+Before the commit decision, a conflicting edit stops recovery and Brit keeps
+the evidence. Once the decision is durable, use `--continue`. Brit finishes
+publishing the index, references and logs without reapplying worktree files,
+so edits made after that decision survive. If both copies of the destination
+index are damaged, keep the journal and restore the exact damaged bytes from
+a backup before continuing.
+
+### Interrupted preparation and recovery limits
+
 - A `switch`, fast-forward merge or `pull` stopped after creating its journal directory and before publishing its
   first record leaves `brit-switch` with no `manifest.json`. Each publishes that record before
   taking ordinary Git locks or updating live files, so nothing was changed. `brit switch --status`
